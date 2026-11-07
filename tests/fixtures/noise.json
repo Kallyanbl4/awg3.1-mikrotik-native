@@ -1,0 +1,103 @@
+[
+  {
+    "expected": {
+      "reply": "efcdab8998badcfec1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8fa3ad10d3612fa90068b662d02ae9b61083707e6a0be0a456e133d8d69491009",
+      "retry": "d4c3b2a198badcfe5869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b1b1b8b3abfce586d86ae0c4be9ee9c94d93a6173fb7f649fb0920d78d85bd12db0cb98342ab9563e9f9b86897ee5c406aa20da7236c9722f4551d1c8854b0be0480a62e7711f0c36137b743e326f7183aaedade8ede6f8955ba7aba31b4c39d09b393fc1c06d584671a332fe"
+    },
+    "input": {
+      "nonce": "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8",
+      "secret": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+      "src": "c63364073930"
+    },
+    "name": "noise-cookie",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Noise; CookieChecker; CookieGenerator; tai64n.Now"
+  },
+  {
+    "expected": {
+      "cipher_rx": "5f4cc67a167e5fd8db33f795c58ea533204cbe96",
+      "cipher_tx": "51ca5c51e8a2ab3dca29cb298c2a408bdc645352",
+      "init_chain": "618fde138916526b13eb00961361d52d6dca446086436762acdd011f8d43483d",
+      "init_hash": "8b4370bcb81be9c18e736d736054d3a20cb8eff3ec744c934edf874ee03a0a2f",
+      "initiation": "d4c3b2a198badcfe5869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b1b1b8b3abfce586d86ae0c4be9ee9c94d93a6173fb7f649fb0920d78d85bd12db0cb98342ab9563e9f9b86897ee5c406aa20da7236c9722f4551d1c8854b0be0480a62e7711f0c36137b743e326f7183aaedade8ede6f8955ba7aba300000000000000000000000000000000",
+      "limit": 18446744073709543423,
+      "response": "674523f1674523f198badcfe244fe3b963e899dd295baffce248d3530f3a9a7479ba063002680ebfe7adad4967a71c4529bc7b75da8bbe284f87d554065466f6b38669c26d43b5522a5e937e00000000000000000000000000000000",
+      "response_chain": "8bf7c2b5f24f4cdea5425a5eeb982db1fe9a471e8c8406a2c8554feaa9a73de9",
+      "response_hash": "260de4b9710f31ab13e80448781061a1aa746ac941bc4ff8046b3aa03e9f66b9",
+      "rx": "1bf4da1fd2cd6ae5c646ab9f087f84ea8ac8082d1bb593b6bd8e05b9d1ef0dce",
+      "timestamp": "400000006553f10a3a000000",
+      "tx": "3acb2a4253152f0d50cac96c173aef86131209a9f1135e7945fe07feba6f14ac"
+    },
+    "input": {
+      "ephemeral_a": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+      "ephemeral_b": "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80",
+      "h_a": 2712847316,
+      "h_b": 4045620583,
+      "index_a": 4275878552,
+      "index_b": 4045620583,
+      "plain": "45000004",
+      "q": "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0",
+      "sk_a": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "sk_b": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+      "unix_nsec": 987654321,
+      "unix_sec": 1700000000
+    },
+    "name": "noise-psk",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Noise; CookieChecker; CookieGenerator; tai64n.Now"
+  },
+  {
+    "expected": {
+      "stamps": [
+        "400000006553f10a00000000",
+        "400000006553f10a00000000",
+        "400000006553f10a01000000",
+        "400000006553f10a3a000000"
+      ]
+    },
+    "input": {
+      "nsec": [
+        0,
+        16777215,
+        16777216,
+        987654321
+      ]
+    },
+    "name": "noise-timestamps",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Noise; CookieChecker; CookieGenerator; tai64n.Now"
+  },
+  {
+    "expected": {
+      "cipher_rx": "f43d724c3962032e4f1fe53eb09557e77fa39f11",
+      "cipher_tx": "3af92b2f9f63f2f4d806854366f6a9d5b7973ba3",
+      "init_chain": "618fde138916526b13eb00961361d52d6dca446086436762acdd011f8d43483d",
+      "init_hash": "8b4370bcb81be9c18e736d736054d3a20cb8eff3ec744c934edf874ee03a0a2f",
+      "initiation": "d4c3b2a198badcfe5869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b1b1b8b3abfce586d86ae0c4be9ee9c94d93a6173fb7f649fb0920d78d85bd12db0cb98342ab9563e9f9b86897ee5c406aa20da7236c9722f4551d1c8854b0be0480a62e7711f0c36137b743e326f7183aaedade8ede6f8955ba7aba300000000000000000000000000000000",
+      "limit": 18446744073709543423,
+      "response": "674523f1674523f198badcfe244fe3b963e899dd295baffce248d3530f3a9a7479ba063002680ebfe7adad498351aedba06d1e47a9d7ba3696f0bc32b7e32fe0337f7700cb0b7b7055e282b800000000000000000000000000000000",
+      "response_chain": "57940d3bc2a9c5766585c050d52013675389913f15a87c180be7dc50c41e0dbf",
+      "response_hash": "621822c07fa62e4521fe3b5fb210f15b89356460fa4799bb3991150df6abfb43",
+      "rx": "48b90b581bdaed16634dbe95b2b9069373794acb4a3af1d31eb1d0a667752dd6",
+      "timestamp": "400000006553f10a3a000000",
+      "tx": "0d84b4a54c412ac14f54f7d9db56e31f62e2f714e8cafb80a1a8931fb245e89a"
+    },
+    "input": {
+      "ephemeral_a": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+      "ephemeral_b": "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80",
+      "h_a": 2712847316,
+      "h_b": 4045620583,
+      "index_a": 4275878552,
+      "index_b": 4045620583,
+      "plain": "45000004",
+      "q": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sk_a": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "sk_b": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+      "unix_nsec": 987654321,
+      "unix_sec": 1700000000
+    },
+    "name": "noise-zero-psk",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Noise; CookieChecker; CookieGenerator; tai64n.Now"
+  }
+]

@@ -1,0 +1,726 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="color-scheme" content="light dark">
+<title>Установка AWG · MikroTik</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f6f8;--surface:#fff;--ink:#172332;--muted:#536275;--line:#d8e0e7;--accent:#135bc4;--soft:#eaf1fd;--warn:#725010;--warn-bg:#fff6df;--bad:#b12636;--radius:18px;font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink)}main{max-width:1000px;margin:auto;padding:42px 22px 64px;min-width:0}header{margin-bottom:28px}.eyebrow{font-size:.75rem;font-weight:750;letter-spacing:.13em;color:var(--accent);text-transform:uppercase}h1{font-size:clamp(2rem,6vw,3.2rem);line-height:1.15;letter-spacing:-.04em;margin:10px 0 16px}h2{font-size:1.25rem;line-height:1.3;margin:0 0 16px}h3{font-size:1rem;margin:0}p{margin:8px 0 14px}header p{max-width:760px;color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:50px;padding:4px 10px;font-size:.78rem;color:var(--muted)}.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:25px;margin:18px 0;min-width:0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 22px}.wide{grid-column:1/-1}.field{display:flex;flex-direction:column;gap:6px;min-width:0}label,.label{font-size:.88rem;font-weight:650}input,textarea,select,button{font:inherit}input,textarea,select{width:100%;min-width:0;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink);padding:10px 12px}input:focus,textarea:focus,select:focus,button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}textarea{resize:vertical;tab-size:4}#config{min-height:220px;font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}small,.note{font-size:.82rem;color:var(--muted)}.note{margin-top:10px}.notice{border-left:3px solid var(--accent);background:var(--soft);padding:12px 15px;border-radius:0 9px 9px 0;font-size:.88rem}.warning{border-color:#b57a11;background:var(--warn-bg);color:var(--warn)}.error{color:var(--bad);font-weight:650;overflow-wrap:anywhere}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:20px}button{border:1px solid var(--line);border-radius:9px;padding:10px 16px;cursor:pointer;color:var(--ink);background:var(--surface);font-weight:650}button.primary{background:var(--accent);color:white;border-color:var(--accent)}button:disabled{opacity:.6;cursor:wait}.output-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}.output-head button{font-size:.8rem;padding:7px 11px}.commands{font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;min-height:150px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all}.config-line{min-height:95px}code{font: .9em ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}details{margin-top:18px}summary{cursor:pointer;font-weight:650}footer{font-size:.8rem;color:var(--muted);margin-top:25px}#warnings p{margin:8px 0}[hidden]{display:none!important}#status{font-size:.85rem;color:var(--muted)}.steps{margin:10px 0;padding-left:22px}.steps li{margin:6px 0}
+@media(prefers-color-scheme:dark){:root{--bg:#10161e;--surface:#18212c;--ink:#e7edf5;--muted:#a6b4c6;--line:#354455;--accent:#81b5ff;--soft:#202e45;--warn:#f5d28c;--warn-bg:#332b1c;--bad:#ff95a1}button.primary{background:#306cc6;color:#fff;border-color:#306cc6}}
+@media(max-width:600px){main{padding:26px 14px 42px}.card{padding:18px 15px;border-radius:13px}.grid{grid-template-columns:minmax(0,1fr);gap:16px}.output-head{align-items:flex-start}h1{font-size:2.2rem}.commands{font-size:11px}button{max-width:100%}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="eyebrow">Нативный клиент AmneziaWG</div>
+<h1>Подключение на MikroTik</h1>
+<p>Вставьте конфиг и выберите трафик. Форма выдаст короткие команды для менеджера <code>$awg</code>; на роутере он проверит подключение перед применением профиля.</p>
+<span class="badge">Локально в браузере · без отправки конфига</span>
+</header>
+<noscript><p class="notice warning">Для проверки и генерации команд включите JavaScript. Странице не нужен доступ к сети.</p></noscript>
+<form id="installer" autocomplete="off">
+<section class="card" aria-labelledby="source-title">
+<h2 id="source-title">1. Конфигурация</h2>
+<div class="field"><label for="config">Текст .conf или ссылка vpn://</label><textarea id="config" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="[Interface]&#10;PrivateKey = …&#10;Address = …&#10;MTU = 1420&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 0.0.0.0/0&#10;Endpoint = IP:порт" required></textarea></div>
+<p class="note">Конфиг остаётся в памяти вкладки: страница не отправляет его, не сохраняет в хранилище и не добавляет в URL. Формат определяется автоматически.</p>
+<p class="notice">Проверка в браузере не заменяет настоящий запуск <code>--check-connect</code> на роутере: он проверяет аутентифицированный ответ сервера, а передачу данных нужно проверить отдельно.</p>
+<details><summary>Какие профили подходят</summary><p class="note">Один пир, один IPv4-адрес <code>Address</code> с маской <code>/32</code>, в <code>AllowedIPs</code> есть <code>0.0.0.0/0</code>. Имя сервера нужно заменить числовым IPv4. Эта форма настраивает только IPv4; IPv6 и DNS роутера она не переключает.</p><p class="note">Для MTU 1420 явно укажите <code>MTU = 1420</code> в конфиге: MSS будет 1380. Без этого поля текущий C-клиент использует MTU 1280, поэтому менеджер выберет MSS 1240. Остальные поля конфигурации не дописываются.</p><p class="note">Импорт <code>vpn://</code> принимает сжатый и несжатый JSON и извлекает готовый .conf из <code>awg.last_config</code> или <code>wireguard.last_config</code>. Ссылка с логином, паролем или ключом доступа к серверу отклоняется: форма и клиент не создают из неё подключение. В AmneziaVPN экспортируйте подключение для пользователя, без полного доступа к серверу, либо файл .conf. На настоящей ссылке импорт пока не проверен.</p></details>
+</section>
+<section class="card" aria-labelledby="policy-title">
+<h2 id="policy-title">2. Маршрутизация</h2>
+<div class="grid">
+<div class="field"><label for="mode">Что направить в туннель</label><select id="mode"><option value="list">Адреса из списка</option><option value="all">Весь IPv4-интернет из LAN</option><option value="off">Оставить туннель без правил</option></select></div>
+<div class="field" id="list-field"><label for="addressList">Имя address-list</label><input id="addressList" placeholder="vpn_addresses" required><small>Список уже должен существовать на роутере и содержать адреса.</small></div>
+</div>
+<p class="note">Менеджер использует LAN-интерфейс <code>bridge</code>, его IPv4-подсеть и диск <code>disk1</code>; свободную подсеть veth и архитектуру определяет сам. Для другой сети или диска задайте <code>$awg config</code> перед <code>$awg peer</code>; параметры описаны в <a href="configuration.md#менеджер-awg-для-routeros">документации</a>.</p>
+<p class="notice">Образ скачивает MikroTik по HTTPS из GitHub Releases. Если релиз недоступен, менеджер остановится с ошибкой загрузки. Собственный URL образа задаётся командой <code>$awg config image=URL</code>.</p>
+<p class="note">Перед выполнением сохраните резервную копию конфигурации роутера в защищённом месте. Нужны RouterOS 7, архитектура arm или arm64, включённый пакет container и разрешённые container, fetch и scheduler в device-mode. Установка не включает их и не перезагружает роутер.</p>
+<div class="actions"><button type="submit" class="primary" id="generate">Проверить и получить команды</button><button type="button" id="clear">Очистить конфиг</button><span id="status" role="status" aria-live="polite"></span></div>
+<p id="error" class="error" role="alert" hidden></p>
+<div id="warnings" class="notice warning" hidden></div>
+</section>
+</form>
+<section id="results" hidden aria-label="Готовые команды">
+<div class="card">
+<div class="output-head"><h2>Установка</h2><button type="button" data-copy="install">Копировать</button></div>
+<p class="note">Выполните команды по порядку в терминале MikroTik. Первые две строки устанавливают менеджер; если он уже установлен, начните с <code>$awg peer</code>. Следующую команду выполняйте только после сообщения об успехе предыдущей.</p>
+<textarea id="install" class="commands" readonly spellcheck="false" aria-label="Команды установки" rows="6" wrap="soft"></textarea>
+<p class="note">Менеджер проверяет конфигурацию и подключение во временном контейнере. При отказе проверки работающий туннель сохраняется. После применения профиля команда <code>$awg route</code> включает выбранный режим.</p>
+<p class="note">Переключаются новые соединения IPv4. Старые соединения и правила других VPN не удаляются. Проверьте нужные сайты и двустороннюю передачу данных из LAN после установки.</p>
+</div>
+<div class="card">
+<div class="output-head"><h2>Строка конфигурации</h2><button type="button" data-copy="configLine">Копировать</button></div>
+<textarea id="configLine" class="commands config-line" readonly spellcheck="false" aria-label="Строка awg1" rows="4" wrap="soft"></textarea>
+<p class="notice warning">Значения <code>/container/envs</code> видны в обычном <code>/export</code>. Вместе со строкой виден приватный ключ: перед публикацией экспорта эту строку нужно вырезать. Сжатие не шифрует ключ.</p>
+</div>
+</section>
+<footer>Экспериментальная форма для нативного C-клиента AWG. Проверяйте сгенерированные команды перед выполнением. Проверка браузера и рукопожатие не подтверждают полную совместимость или готовность клиента.</footer>
+</main>
+<script id="core">
+'use strict';
+// Strict config grammar mirrors src/config.c and src/codec/cps.c.
+class ConfigError extends Error {
+  constructor(message, line = 0, field = 'file') {
+    super(`Строка ${line}: ${message}`);
+    this.name = 'ConfigError';
+    this.line = line;
+    this.field = field;
+  }
+}
+
+function configByteLength(text) {
+  let bytes = 0;
+  for (const char of text) {
+    const point = char.codePointAt(0);
+    bytes += point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+function normalizeConfig(text) {
+  if (typeof text !== 'string') throw new ConfigError('ожидается текст конфигурации.');
+  // A bare CR is config whitespace, not a line separator in the native parser.
+  return text.replace(/\r\n/g, '\n').split('\n').map(line => line.replace(/[ \t\r]+$/g, '')).join('\n');
+}
+
+function configTrim(text) { return text.replace(/^[ \t\r]+|[ \t\r]+$/g, ''); }
+
+function configDecimal(text, maximum) {
+  if (!/^[0-9]+$/.test(text)) return null;
+  let n = 0;
+  for (const digit of text) {
+    n = n * 10 + digit.charCodeAt(0) - 48;
+    if (n > maximum) return null;
+  }
+  return n;
+}
+
+function configIPv4(text) {
+  const parts = text.split('.');
+  return parts.length === 4 && parts.every(part => /^(?:0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+function configIPv6(text) {
+  if (!text || text.length >= 46 || /[^0-9a-fA-F:.]/.test(text)) return false;
+  let candidate = text;
+  if (candidate.includes('.')) {
+    const colon = candidate.lastIndexOf(':');
+    if (colon < 0 || !configIPv4(candidate.slice(colon + 1))) return false;
+    candidate = candidate.slice(0, colon + 1) + 'ffff:ffff';
+  }
+  const halves = candidate.split('::');
+  if (halves.length > 2) return false;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (![...left, ...right].every(piece => /^[0-9a-fA-F]{1,4}$/.test(piece))) return false;
+  return halves.length === 2 ? left.length + right.length < 8 : left.length === 8;
+}
+
+function configCIDR(text) {
+  const parts = text.split('/');
+  if (parts.length !== 2) return null;
+  const family = parts[0].includes(':') ? 6 : 4;
+  const prefix = configDecimal(parts[1], family === 6 ? 128 : 32);
+  if (prefix === null || !(family === 6 ? configIPv6(parts[0]) : configIPv4(parts[0]))) return null;
+  return {family, prefix, address: parts[0]};
+}
+
+function configRange(text, maximum) {
+  const parts = text.split('-');
+  if (parts.length > 2) return null;
+  const lo = configDecimal(parts[0], maximum);
+  const hi = parts.length === 1 ? lo : configDecimal(parts[1], maximum);
+  return lo === null || hi === null || lo > hi ? null : {lo, hi};
+}
+
+function configKey(text, nonzero) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  return /^[A-Za-z0-9+/]{43}=$/.test(text) && (alphabet.indexOf(text[42]) & 3) === 0 && (!nonzero || !/^A{43}=$/.test(text));
+}
+
+function configCPS(text) {
+  let rest = text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  let length = 0;
+  while (rest.length) {
+    if (rest[0] !== '<') return {error: 'syntax'};
+    const end = rest.indexOf('>', 1);
+    if (end < 0) return {error: 'syntax'};
+    const tag = rest.slice(1, end).replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+    const match = /^([^ \t\r\n]*)([\s\S]*)$/.exec(tag);
+    const key = match[1];
+    let argument = match[2].replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+    let size;
+    if (key === 't') {
+      if (argument.length) return {error: 'syntax'};
+      size = 4;
+    } else if (key === 'b') {
+      if (argument.startsWith('0x')) argument = argument.slice(2);
+      if (!argument.length || argument.length % 2 || !/^[0-9A-Fa-f]+$/.test(argument)) return {error: 'syntax'};
+      size = argument.length / 2;
+    } else if (key === 'r' || key === 'rc' || key === 'rd') {
+      size = configDecimal(argument, 0xffffffff);
+      if (size === null) return {error: 'syntax'};
+    } else return {error: 'syntax'};
+    if (size > 65507 - length) return {error: 'limit'};
+    length += size;
+    rest = rest.slice(end + 1).replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  }
+  return {length};
+}
+
+const CONFIG_FIELDS = Object.freeze({
+  PrivateKey: ['Interface', 'key'], Address: ['Interface', 'list', 8],
+  ListenPort: ['Interface', 'number', 65535], MTU: ['Interface', 'number', 65535],
+  DNS: ['Interface', 'meta'], Jc: ['Interface', 'number', 0xffffffff],
+  Jmin: ['Interface', 'number', 65507], Jmax: ['Interface', 'number', 65507],
+  S1: ['Interface', 'number', 65535], S2: ['Interface', 'number', 65535],
+  S3: ['Interface', 'number', 65535], S4: ['Interface', 'number', 65535],
+  H1: ['Interface', 'range', 0xffffffff], H2: ['Interface', 'range', 0xffffffff],
+  H3: ['Interface', 'range', 0xffffffff], H4: ['Interface', 'range', 0xffffffff],
+  HeaderProtectionKey: ['Interface', 'key'], ContentPaddingAddition: ['Interface', 'range', 65535],
+  RekeyAfterTime: ['Interface', 'range', 65535], RekeyTimeout: ['Interface', 'range', 65535],
+  RejectAfterTime: ['Interface', 'range', 65535], KeepaliveTimeout: ['Interface', 'range', 65535],
+  MaxHandshakeAttempts: ['Interface', 'range', 65535],
+  RandomTrailers: ['Interface', 'boolean'], DisableCookies: ['Interface', 'boolean'],
+  I1: ['Interface', 'cps'], I2: ['Interface', 'cps'], I3: ['Interface', 'cps'],
+  I4: ['Interface', 'cps'], I5: ['Interface', 'cps'],
+  PublicKey: ['Peer', 'key'], PresharedKey: ['Peer', 'key'],
+  AllowedIPs: ['Peer', 'list', 64], Endpoint: ['Peer', 'endpoint'],
+  PersistentKeepalive: ['Peer', 'number', 65535]
+});
+
+function parseConfig(text) {
+  if (typeof text !== 'string') throw new ConfigError('ожидается текст конфигурации.');
+  if (configByteLength(text) > 65536) throw new ConfigError('конфигурация превышает 65536 байт.');
+  const result = {text: '', interface: {}, peer: {}, lines: {}, cidrs: {addresses: [], allowed: []}, settings: {mtu: 1280}};
+  const sections = new Set();
+  let section = '';
+  const source = text.split('\n');
+  for (let index = 0; index < source.length; index++) {
+    if (index === source.length - 1 && source[index] === '') break;
+    const line = index + 1;
+    const original = source[index];
+    if (configByteLength(original) > 4096) throw new ConfigError('строка превышает 4096 байт.', line, 'line');
+    if (original.includes('\0')) throw new ConfigError('нулевой байт в строке запрещён.', line, 'line');
+    const item = configTrim(original);
+    if (!item || item[0] === '#' || item[0] === ';') continue;
+    if (item[0] === '[') {
+      if (item !== '[Interface]' && item !== '[Peer]') throw new ConfigError('неизвестная или неверно оформленная секция.', line, 'section');
+      section = item.slice(1, -1);
+      if (sections.has(section)) throw new ConfigError(`секция ${section} указана повторно; поддерживается один peer.`, line, section);
+      sections.add(section);
+      continue;
+    }
+    if (!section) throw new ConfigError('поле находится вне секции.', line, 'section');
+    const equal = item.indexOf('=');
+    if (equal < 0) throw new ConfigError('ожидается запись «поле = значение».', line, 'line');
+    const name = configTrim(item.slice(0, equal));
+    const value = configTrim(item.slice(equal + 1));
+    if (!Object.hasOwn(CONFIG_FIELDS, name)) {
+      if (['PreUp', 'PostUp', 'PreDown', 'PostDown'].includes(name)) throw new ConfigError('PreUp/PostUp/PreDown/PostDown запускают команды и не поддерживаются клиентом; удалите эти директивы.', line, 'key');
+      throw new ConfigError('неизвестное поле конфигурации.', line, 'key');
+    }
+    const [expected, kind, maximum] = CONFIG_FIELDS[name];
+    if (expected !== section) throw new ConfigError(`поле ${name} должно находиться в секции ${expected}.`, line, name);
+    if (Object.hasOwn(result.lines, name)) throw new ConfigError(`поле ${name} указано повторно.`, line, name);
+    result.lines[name] = line;
+    const invalid = message => { throw new ConfigError(message, line, name); };
+    if (kind === 'key') {
+      if (!configKey(value, name === 'PrivateKey' || name === 'PublicKey')) invalid(`поле ${name}: требуется корректный base64-ключ длиной 32 байта${name === 'PrivateKey' || name === 'PublicKey' ? ', отличный от нуля' : ''}.`);
+    } else if (kind === 'number') {
+      if (configDecimal(value, maximum) === null) invalid(`поле ${name}: требуется целое число от 0 до ${maximum}.`);
+    } else if (kind === 'range') {
+      if (!configRange(value, maximum)) invalid(`поле ${name}: требуется число или диапазон «минимум-максимум» от 0 до ${maximum}.`);
+    } else if (kind === 'boolean') {
+      if (!['on', 'true', 'off', 'false'].includes(value)) invalid(`поле ${name}: допустимы только on, off, true, false.`);
+    } else if (kind === 'cps') {
+      const cps = configCPS(value);
+      if (cps.error === 'limit') invalid(`поле ${name}: суммарная длина CPS превышает 65507 байт.`);
+      if (cps.error) invalid(`поле ${name}: неверный CPS; допустимы теги <b HEX>, <r N>, <rc N>, <rd N>, <t>.`);
+    } else if (kind === 'list') {
+      const items = value.split(',');
+      const cidrs = [];
+      for (const item of items) {
+        const cidr = configCIDR(configTrim(item));
+        if (!cidr) invalid(`поле ${name}: требуется список IPv4/IPv6-адресов с префиксом CIDR.`);
+        if (cidrs.length === maximum) invalid(`поле ${name}: допускается не более ${maximum} адресов.`);
+        cidrs.push(cidr);
+      }
+      result.cidrs[name === 'Address' ? 'addresses' : 'allowed'] = cidrs;
+    } else if (kind === 'endpoint') {
+      const colon = value.indexOf(':');
+      if (colon < 0) invalid('Endpoint: требуется числовой IPv4-адрес и порт через двоеточие.');
+      if (value[0] === '[') invalid('Endpoint: клиент поддерживает только числовой IPv4-адрес, IPv6 не поддерживается.');
+      const host = value.slice(0, colon);
+      const port = configDecimal(value.slice(colon + 1), 65535);
+      if (port === null || port === 0) invalid('Endpoint: порт должен быть целым числом от 1 до 65535.');
+      if (!configIPv4(host)) {
+        if (/[A-Za-z]/.test(host)) invalid('Endpoint: клиент не разрешает имена, укажите IP-адрес.');
+        invalid('Endpoint: требуется корректный числовой IPv4-адрес.');
+      }
+    }
+    result[expected === 'Interface' ? 'interface' : 'peer'][name] = value;
+  }
+  for (const sectionName of ['Interface', 'Peer']) {
+    if (!sections.has(sectionName)) throw new ConfigError(`отсутствует обязательная секция ${sectionName}.`, 0, sectionName);
+  }
+  for (const name of ['PrivateKey', 'Address', 'PublicKey', 'AllowedIPs', 'Endpoint']) {
+    if (!Object.hasOwn(result.lines, name)) throw new ConfigError(`отсутствует обязательное поле ${name}.`, 0, name);
+  }
+  const iface = result.interface;
+  const headers = [1, 2, 3, 4].map(i => Object.hasOwn(iface, `H${i}`) ? configRange(iface[`H${i}`], 0xffffffff) : {lo: i, hi: i});
+  for (let i = 0; i < 4; i++) {
+    for (let j = i + 1; j < 4; j++) {
+      if (headers[i].lo <= headers[j].hi && headers[j].lo <= headers[i].hi) throw new ConfigError(`диапазон H${i + 1} пересекается с H${j + 1}, включая значения по умолчанию 1–4.`, result.lines[`H${i + 1}`] || 0, `H${i + 1}`);
+    }
+  }
+  const padding = [1, 2, 3, 4].map(i => configDecimal(iface[`S${i}`] || '0', 65535));
+  if (iface.HeaderProtectionKey && !/^A{43}=$/.test(iface.HeaderProtectionKey)) {
+    for (let i = 0; i < 4; i++) {
+      if (padding[i] < 12) throw new ConfigError(`поле S${i + 1} должно быть не меньше 12 при включённом HeaderProtectionKey.`, result.lines[`S${i + 1}`] || result.lines.HeaderProtectionKey, `S${i + 1}`);
+    }
+  }
+  if (Number(iface.Jc || 0) && Number(iface.Jmin || 0) > Number(iface.Jmax || 0)) throw new ConfigError('Jmin не должен превышать Jmax при ненулевом Jc.', result.lines.Jmin || 0, 'Jmin');
+  const ipv6 = [...result.cidrs.addresses, ...result.cidrs.allowed].some(cidr => cidr.family === 6);
+  const mtu = Number(iface.MTU === undefined ? 1280 : iface.MTU);
+  result.settings.mtu = mtu;
+  if (mtu < (ipv6 ? 1280 : 68)) throw new ConfigError(`MTU должен быть не меньше ${ipv6 ? 1280 : 68}.`, result.lines.MTU || 0, 'MTU');
+  for (let i = 0; i < 3; i++) {
+    if (padding[i] + [148, 92, 64][i] > 65507) throw new ConfigError(`поле S${i + 1}: размер пакета превышает предел UDP 65507 байт.`, result.lines[`S${i + 1}`] || 0, `S${i + 1}`);
+  }
+  if (padding[3] + 32 + mtu > 65507) throw new ConfigError('MTU и S4 дают пакет больше предела UDP 65507 байт.', result.lines.MTU || 0, 'MTU');
+  result.text = normalizeConfig(text);
+  return result;
+}
+
+// awg1 dictionary is immutable: byte-for-byte copy from src/config_line.c.
+const DICTIONARY =
+    "DNS = \nListenPort = 0\nMTU = 1280\n" +
+    "HeaderProtectionKey = \nContentPaddingAddition = 0-32\n" +
+    "RekeyAfterTime = 120\nRekeyTimeout = 5\nRejectAfterTime = 180\n" +
+    "KeepaliveTimeout = 10\nMaxHandshakeAttempts = 18\n" +
+    "RandomTrailers = false\nDisableCookies = false\n" +
+    "I1 = <b 0x><rc 12><r 80><t>\nI2 = \nI3 = <rd 4>\nI4 = \nI5 = \n" +
+    "Jc = 3\nJmin = 40\nJmax = 70\n" +
+    "S1 = 0\nS2 = 0\nS3 = 0\nS4 = 0\n" +
+    "H1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\n" +
+    "PersistentKeepalive = 25\nPresharedKey = \n" +
+    "[Peer]\nPublicKey = \nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = :51820\n" +
+    "[Interface]\nPrivateKey = \nAddress = /32\n" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n";
+
+function crc32(bytes) {
+    let crc = 0xffffffff;
+    for (const byte of bytes) {
+        crc ^= byte;
+        for (let i = 0; i < 8; ++i) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
+const BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+function base64urlEncode(bytes) {
+    let out = '', acc = 0, bits = 0;
+    for (const byte of bytes) {
+        acc = (acc << 8) | byte; bits += 8;
+        while (bits >= 6) { bits -= 6; out += BASE64URL[(acc >>> bits) & 63]; }
+    }
+    if (bits) out += BASE64URL[(acc << (6 - bits)) & 63];
+    return out;
+}
+
+function base64urlDecode(text) {
+    // Also accept conventional optional padding in Amnezia share links.
+    if (typeof text !== 'string' || !/^[A-Za-z0-9_-]+={0,2}$/.test(text))
+        throw new Error('Некорректное кодирование ссылки vpn://. Вставьте .conf из AmneziaVPN.');
+    const bare = text.replace(/=+$/, '');
+    if (bare.length % 4 === 1 || (text.includes('=') && text.length % 4 !== 0))
+        throw new Error('Некорректная длина ссылки vpn://. Вставьте .conf из AmneziaVPN.');
+    const bytes = new Uint8Array(Math.floor(bare.length * 6 / 8));
+    let acc = 0, bits = 0, at = 0;
+    for (const char of bare) {
+        acc = (acc << 6) | BASE64URL.indexOf(char); bits += 6;
+        if (bits >= 8) { bits -= 8; bytes[at++] = (acc >>> bits) & 255; }
+    }
+    if (bits && (acc & ((1 << bits) - 1)))
+        throw new Error('Некорректный конец ссылки vpn://. Вставьте .conf из AmneziaVPN.');
+    return bytes;
+}
+
+function encodeConfigLine(text) {
+    const bytes = new TextEncoder().encode(normalizeConfig(text));
+    if (bytes.length > 65536) throw new ConfigError('Конфиг превышает 65536 байт.', 0, 'file');
+    const dict = new TextEncoder().encode(DICTIONARY);
+    const input = new Uint8Array(dict.length + bytes.length);
+    input.set(dict); input.set(bytes, dict.length);
+    const output = []; let acc = 0, bits = 0;
+    function put(value, count) {
+        acc |= value << bits; bits += count;
+        while (bits >= 8) { output.push(acc & 255); acc >>>= 8; bits -= 8; }
+    }
+    function reverse(value, count) {
+        let reversed = 0;
+        for (let i = 0; i < count; ++i) { reversed = (reversed << 1) | (value & 1); value >>>= 1; }
+        return reversed;
+    }
+    function symbol(value) {
+        const count = value < 144 ? 8 : value < 256 ? 9 : value < 280 ? 7 : 8;
+        const code = value < 144 ? 0x30 + value : value < 256 ? 0x190 + value - 144 : value < 280 ? value - 256 : 0xc0 + value - 280;
+        put(reverse(code, count), count);
+    }
+    const lengthBase = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+    const lengthBits = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+    const distanceBase = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+    const distanceBits = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+    // Greedy LZ77, a 32 KiB history and bounded hash chains. The preset
+    // dictionary occupies the initial history, without being emitted itself.
+    const head = new Int32Array(65536).fill(-1);
+    const prev = new Int32Array(input.length).fill(-1);
+    const hash = p => ((input[p] * 251 + input[p + 1]) * 251 + input[p + 2]) & 65535;
+    function insert(p) {
+        if (p + 2 >= input.length) return;
+        const h = hash(p); prev[p] = head[h]; head[h] = p;
+    }
+    for (let p = 0; p < dict.length; ++p) insert(p);
+    put(3, 3); // BFINAL=1, BTYPE=01: one block with fixed Huffman codes.
+    for (let p = dict.length; p < input.length;) {
+        let best = 0, distance = 0;
+        if (p + 2 < input.length) {
+            let candidate = head[hash(p)], budget = 256;
+            const limit = Math.min(258, input.length - p);
+            while (candidate >= 0 && p - candidate <= 32768 && budget-- > 0) {
+                let n = 0;
+                while (n < limit && input[candidate + n] === input[p + n]) ++n;
+                if (n >= 3 && n > best) { best = n; distance = p - candidate; if (n === limit) break; }
+                candidate = prev[candidate];
+            }
+        }
+        if (best >= 3) {
+            let li = 28; while (lengthBase[li] > best) --li;
+            symbol(257 + li); put(best - lengthBase[li], lengthBits[li]);
+            let di = 29; while (distanceBase[di] > distance) --di;
+            put(reverse(di, 5), 5); put(distance - distanceBase[di], distanceBits[di]);
+            for (let n = 0; n < best; ++n) insert(p++);
+        } else { symbol(input[p]); insert(p++); }
+    }
+    symbol(256);
+    if (bits) output.push(acc & 255);
+    const crc = crc32(bytes);
+    output.push(crc >>> 24, (crc >>> 16) & 255, (crc >>> 8) & 255, crc & 255);
+    const line = 'awg1:' + base64urlEncode(output);
+    if (line.length > 87384) throw new ConfigError('Сжатый конфиг превышает предел строки awg1.', 0, 'config_line');
+    return line;
+}
+
+// A bounded JSON parser rejects ambiguous duplicate keys before using a link.
+// Object.create(null) keeps JSON names such as __proto__ ordinary data.
+function parseVpnJson(source) {
+    let at = 0;
+    const invalid = reason => { const error = new Error('Некорректная структура JSON в vpn://. Вставьте .conf из AmneziaVPN.'); error.reason = reason; throw error; };
+    const space = () => { while (at < source.length && /[ \t\r\n]/.test(source[at])) ++at; };
+    function string() {
+        const start = at++;
+        while (at < source.length) {
+            const code = source.charCodeAt(at++);
+            if (code === 34) {
+                let value;
+                try { value = JSON.parse(source.slice(start, at)); } catch { invalid('json'); }
+                for (let i = 0; i < value.length; ++i) {
+                    const point = value.charCodeAt(i);
+                    if (point >= 0xd800 && point <= 0xdbff) {
+                        const low = value.charCodeAt(++i);
+                        if (!(low >= 0xdc00 && low <= 0xdfff)) invalid('json');
+                    } else if (point >= 0xdc00 && point <= 0xdfff) invalid('json');
+                }
+                return value;
+            }
+            if (code < 32) invalid('json');
+            if (code === 92) {
+                if (at >= source.length) invalid('json');
+                const escape = source[at++];
+                if (escape === 'u') {
+                    if (!/^[0-9a-fA-F]{4}$/.test(source.slice(at, at + 4))) invalid('json');
+                    at += 4;
+                } else if (!'"\\/bfnrt'.includes(escape)) invalid('json');
+            }
+        }
+        invalid('json');
+    }
+    function value(depth) {
+        space();
+        if (source[at] === '"') return string();
+        if (source[at] === '{' || source[at] === '[') {
+            if (depth === 16) invalid('json_depth');
+            const object = source[at++] === '{';
+            const end = object ? '}' : ']';
+            const result = object ? Object.create(null) : [];
+            space();
+            if (source[at] === end) { ++at; return result; }
+            for (;;) {
+                let key;
+                if (object) {
+                    if (source[at] !== '"') invalid('json');
+                    key = string(); space();
+                    if (Object.hasOwn(result, key)) invalid('json_duplicate');
+                    if (source[at++] !== ':') invalid('json');
+                }
+                const child = value(depth + 1);
+                if (object) result[key] = child; else result.push(child);
+                space();
+                if (source[at] === end) { ++at; return result; }
+                if (source[at++] !== ',') invalid('json');
+                space();
+            }
+        }
+        for (const [literal, result] of [['true', true], ['false', false], ['null', null]]) {
+            if (source.startsWith(literal, at)) { at += literal.length; return result; }
+        }
+        const number = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(source.slice(at));
+        if (!number) invalid('json');
+        at += number[0].length;
+        return Number(number[0]);
+    }
+    const result = value(0); space();
+    if (at !== source.length) invalid('json');
+    return result;
+}
+
+async function decodeVpnLink(link) {
+    const fallback = 'Не найден готовый текст .conf в контейнере AmneziaWG. Вставьте .conf из AmneziaVPN.';
+    const reject = (reason, message = fallback, warnings = []) => { const error = new Error(message); error.reason = reason; error.warnings = warnings; throw error; };
+    if (typeof link !== 'string' || !link.trim().startsWith('vpn://')) reject('prefix', 'Ожидается ссылка vpn:// или текст .conf.');
+    if (link.trim().length > 87384) reject('line_limit', 'Ссылка vpn:// превышает 87384 символа. Вставьте .conf из AmneziaVPN.');
+    const payload = base64urlDecode(link.trim().slice(6));
+    let json;
+    const chunks = [];
+    let bytes;
+    try {
+        let first = 0;
+        while (first < payload.length && [9, 10, 13, 32].includes(payload[first])) ++first;
+        if (payload[first] === 123) {
+            bytes = payload;
+        } else {
+            if (payload.length < 10) reject('truncated', 'Неполная ссылка vpn://. Вставьте .conf из AmneziaVPN.');
+            const declared = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, false);
+            if (!declared || declared > 262144) reject('output_limit', 'Недопустимый размер данных vpn://. Вставьте .conf из AmneziaVPN.');
+            const cmf = payload[4], flg = payload[5];
+            if ((cmf & 15) !== 8 || (cmf >>> 4) > 7 || ((cmf << 8) + flg) % 31 || (flg & 32)) reject('zlib_header', 'Некорректное сжатие vpn://. Вставьте .conf из AmneziaVPN.');
+            if (typeof DecompressionStream !== 'function') reject('decompression', 'Этот браузер не поддерживает распаковку vpn://. Вставьте .conf из AmneziaVPN.');
+            const reader = new Blob([payload.subarray(4)]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+            let size = 0;
+            try {
+                while (true) {
+                    const {value, done} = await reader.read();
+                    if (done) break;
+                    chunks.push(value);
+                    size += value.byteLength;
+                    if (size > declared || size > 262144) reject('output_limit');
+                }
+            } finally { await reader.cancel().catch(() => {}); }
+            if (size !== declared) reject('length');
+            bytes = new Uint8Array(size); let offset = 0;
+            for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+            // Also require the checksum at the end of this envelope, so extra
+            // data accepted by a browser decompressor cannot hide a suffix.
+            let a = 1, b = 0;
+            for (const byte of bytes) { a = (a + byte) % 65521; b = (b + a) % 65521; }
+            if (((b * 65536 + a) >>> 0) !== new DataView(payload.buffer, payload.byteOffset + payload.length - 4, 4).getUint32(0, false)) reject('adler');
+        }
+        if (bytes.length > 262144) reject('output_limit');
+        json = parseVpnJson(new TextDecoder('utf-8', {fatal:true, ignoreBOM:true}).decode(bytes));
+    } catch (error) {
+        if (error.reason) throw error;
+        reject('json', 'Не удалось распаковать vpn:// или прочитать JSON. Вставьте .conf из AmneziaVPN.');
+    } finally {
+        payload.fill(0); if (bytes) bytes.fill(0);
+        for (const chunk of chunks) chunk.fill(0);
+    }
+    const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    if (!isObject(json)) reject('json');
+    // Only top-level access credentials identify a full server-access link.
+    // Endpoint hostName/port alone also occur in connection-only exports.
+    for (const [key, value] of Object.entries(json)) {
+        const name = key.replace(/[-_]/g, '').replace(/[A-Z]/g, char => char.toLowerCase());
+        if (/^(user|username|login|sshuser|sshusername|sshlogin|password|sshpassword|passphrase|sshpassphrase|privatekey|sshkey|sshprivatekey|keypassword|privatekeypassword)$/.test(name) && value !== null && value !== '') {
+            const warning = 'Такая ссылка даёт полный доступ к серверу. Она отклонена: команды не создаются. Экспортируйте ссылку только для подключения или файл .conf без данных доступа к серверу.';
+            reject('server_access', 'Ссылка с данными доступа к серверу отклонена (server_access).', [warning]);
+        }
+    }
+    if (Object.hasOwn(json, 'defaultContainer') && typeof json.defaultContainer !== 'string') reject('json');
+    const containers = Array.isArray(json.containers) ? json.containers.filter(isObject) : [];
+    for (const container of containers) for (const name of ['awg', 'wireguard']) {
+        if (Object.hasOwn(container, name) && !isObject(container[name])) reject('json');
+    }
+    const hasProtocol = (container, name) => Object.hasOwn(container, name) && isObject(container[name]);
+    const selected = containers.find(container => typeof json.defaultContainer === 'string' && container.container === json.defaultContainer && (hasProtocol(container, 'awg') || hasProtocol(container, 'wireguard')))
+        || containers.find(container => hasProtocol(container, 'awg'))
+        || containers.find(container => hasProtocol(container, 'wireguard'));
+    if (!selected) reject('no_awg_container');
+    const protocol = hasProtocol(selected, 'awg') ? selected.awg : selected.wireguard;
+    if (typeof protocol.last_config !== 'string') reject('last_config');
+    let nested;
+    try { nested = parseVpnJson(protocol.last_config); } catch (error) { reject(error.reason || 'json'); }
+    if (!isObject(nested)) reject('json');
+    if (typeof nested.config !== 'string') reject('config_missing');
+    const text = nested.config;
+    if (configByteLength(text) > 65536) reject('output_limit', 'Готовый .conf превышает 65536 байт.');
+    for (const line of text.split('\n')) {
+        if (!line.includes('$')) continue;
+        const equal = line.indexOf('=');
+        if (equal < 0 || configTrim(line.slice(0, equal)) !== 'DNS' || /\$/.test(line.slice(equal + 1).replace(/\$(?:PRIMARY_DNS|SECONDARY_DNS)(?![A-Za-z0-9_])/g, ''))) reject('config_placeholder', 'В .conf остался неподдерживаемый заполнитель (config_placeholder).');
+    }
+    return {text,warnings:[]};
+}
+
+async function prepare(input, options) {
+    const source = typeof input === 'string' && input.trim().startsWith('vpn://')
+        ? await decodeVpnLink(input) : {text:input,warnings:[]};
+    try {
+        const config = parseConfig(source.text);
+        const line = encodeConfigLine(config.text);
+        const commands = generateCommands(config, options, line);
+        return {config, line, ...commands, warnings:[...source.warnings,...commands.warnings]};
+    } catch (error) {
+        error.warnings = [...new Set([...source.warnings, ...(error.warnings || [])])];
+        throw error;
+    }
+}
+
+// RouterOS values are either validated tokens or double-quoted with interpolation escaped.
+function rQuote(value) {
+  return '"' + String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$').replace(/\r/g, '\\r').replace(/\n/g, '\\n') + '"';
+}
+function rIPv4(text, label = 'IPv4') {
+  if (typeof text !== 'string' || !/^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/.test(text))
+    throw new Error(label + ': нужен числовой IPv4-адрес.');
+  const parts = text.split('.').map(Number);
+  if (parts.some(n => n > 255)) throw new Error(label + ': неверный IPv4-адрес.');
+  return parts.reduce((n, b) => n * 256 + b, 0);
+}
+function rIPText(n) {
+  return [24, 16, 8, 0].map(s => (n >>> s) & 255).join('.');
+}
+function rCIDR(text, label) {
+  if (typeof text !== 'string' || !/^([^/]+)\/[0-9]+$/.test(text))
+    throw new Error(label + ': нужна IPv4-подсеть с длиной префикса.');
+  const [ip, p] = text.split('/'), bits = Number(p), n = rIPv4(ip, label);
+  if (bits > 32) throw new Error(label + ': неверная длина префикса.');
+  const size = 2 ** (32 - bits), start = Math.floor(n / size) * size;
+  return {text: rIPText(start) + '/' + bits, ip: n, bits, start, end: start + size - 1};
+}
+function rUnicast(n) { const first = Math.floor(n / 16777216); return first !== 0 && first !== 127 && first < 224; }
+function validateOptions(input = {}) {
+  const o = {mode: 'list', addressList: '', ...input};
+  if (Object.keys(o).some(name => !['mode', 'addressList'].includes(name)))
+    throw new Error('Неизвестный параметр формы.');
+  if (typeof o.mode !== 'string' || typeof o.addressList !== 'string')
+    throw new Error('Параметры формы должны быть текстом.');
+  if (!['list', 'all', 'off'].includes(o.mode)) throw new Error('Выберите режим маршрутизации.');
+  if ((o.mode === 'list' || o.addressList) && !/^[A-Za-z0-9_.:-]{1,64}$/.test(o.addressList))
+    throw new Error('Укажите имя непустого address-list: буквы, цифры, точка, дефис, подчёркивание или двоеточие.');
+  return o;
+}
+function generateCommands(config, input = {}, configLine) {
+  const o = validateOptions(input);
+  if (typeof configLine !== 'string' || !/^awg1:[A-Za-z0-9_-]+$/.test(configLine) || configLine.length > 87384)
+    throw new Error('Нужна проверенная строка awg1.');
+  const addressText = String(config.interface.Address || '').trim();
+  if (addressText.includes(',') || !/^[0-9.]+\/[0-9]+$/.test(addressText))
+    throw new Error('Для менеджера нужен единственный IPv4 Address /32.');
+  const source = rCIDR(addressText, 'Address');
+  const allowed = String(config.peer.AllowedIPs || '').split(',').map(s => s.trim());
+  if (source.bits !== 32 || !rUnicast(source.ip) || !allowed.some(cidr => /^0\.0\.0\.0\/0+$/.test(cidr)))
+    throw new Error('Для этой IPv4-политики нужен IPv4 Address unicast и AllowedIPs с 0.0.0.0/0.');
+  const endpoint = /^([0-9.]+):([0-9]+)$/.exec(String(config.peer.Endpoint || ''));
+  if (!endpoint || !rUnicast(rIPv4(endpoint[1], 'Endpoint')))
+    throw new Error('Endpoint: нужен числовой IPv4 unicast и порт.');
+  if (source.ip === rIPv4(endpoint[1])) throw new Error('Address должен отличаться от Endpoint.');
+  const warnings = [];
+  if (config.interface.MTU === undefined)
+    warnings.push('MTU не указан: текущий C-клиент использует 1280, поэтому MSS равен 1240. Для MTU 1420 и MSS 1380 добавьте MTU = 1420 в [Interface].');
+  if (o.mode === 'all') warnings.push('Переключается весь IPv4-интернет из LAN; IPv6 этой командой не направляется.');
+  const install = [
+    '/tool/fetch url="https://kallyanbl4.github.io/awg3.1-mikrotik-native/install.rsc" dst-path="install.rsc" check-certificate=yes',
+    '/import install.rsc',
+    '$awg peer ' + rQuote(configLine),
+    '$awg route ' + o.mode + (o.mode === 'list' ? ' ' + rQuote(o.addressList) : ''),
+  ].join('\n');
+  return {install, warnings};
+}
+
+globalThis.Configurator = Object.freeze({parseConfig, normalizeConfig, encodeConfigLine, DICTIONARY, decodeVpnLink, validateOptions, generateCommands, prepare});
+</script>
+<script id="ui">
+'use strict';
+(() => {
+    const byId = id => document.getElementById(id);
+    const fields = ['mode','addressList'];
+    const outputs = ['install','configLine'];
+    let revision = 0;
+    function forgetResults() {
+        ++revision;
+        byId('results').hidden = true;
+        for (const id of outputs) byId(id).value = '';
+        byId('warnings').hidden = true;
+        byId('warnings').replaceChildren();
+        byId('error').hidden = true;
+        byId('error').textContent = '';
+        byId('status').textContent = '';
+    }
+    function showWarnings(warnings) {
+        byId('warnings').replaceChildren();
+        for (const warning of warnings || []) {
+            const p = document.createElement('p'); p.textContent = warning; byId('warnings').append(p);
+        }
+        byId('warnings').hidden = !(warnings && warnings.length);
+    }
+    function adaptForm() {
+        const listMode = byId('mode').value === 'list';
+        byId('list-field').hidden = !listMode;
+        byId('addressList').required = listMode;
+    }
+    byId('installer').addEventListener('input', () => { forgetResults(); adaptForm(); });
+    byId('installer').addEventListener('change', () => { forgetResults(); adaptForm(); });
+    byId('clear').addEventListener('click', () => { byId('config').value = ''; forgetResults(); byId('config').focus(); });
+    byId('installer').addEventListener('submit', async event => {
+        event.preventDefault(); forgetResults();
+        const ticket = revision;
+        byId('generate').disabled = true;
+        byId('status').textContent = 'Проверка…';
+        try {
+            const options = Object.fromEntries(fields.map(id => [id,byId(id).value]));
+            const result = await Configurator.prepare(byId('config').value, options);
+            if (ticket !== revision) return;
+            byId('install').value = result.install;
+            byId('configLine').value = result.line;
+            showWarnings(result.warnings);
+            byId('results').hidden = false;
+            byId('status').textContent = 'Проверка пройдена. Команды готовы.';
+        } catch (error) {
+            if (ticket !== revision) return;
+            byId('error').textContent = error instanceof Error ? error.message : 'Не удалось обработать конфигурацию.';
+            byId('error').hidden = false;
+            showWarnings(error && error.warnings);
+            byId('status').textContent = 'Исправьте ввод: команды скрыты.';
+        } finally { byId('generate').disabled = false; }
+    });
+    for (const button of document.querySelectorAll('[data-copy]')) button.addEventListener('click', async () => {
+        const target = byId(button.dataset.copy);
+        if (!target.value) return;
+        try {
+            if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(target.value);
+            else { target.focus(); target.select(); if (!document.execCommand('copy')) throw new Error('copy'); }
+            byId('status').textContent = 'Скопировано. Буфер обмена содержит конфигурацию; очистите его после работы.';
+        } catch { target.focus(); target.select(); byId('status').textContent = 'Текст выделен. Скопируйте его вручную.'; }
+    });
+    window.addEventListener('pagehide', () => { byId('config').value = ''; forgetResults(); });
+    adaptForm();
+})();
+</script>
+</body>
+</html>

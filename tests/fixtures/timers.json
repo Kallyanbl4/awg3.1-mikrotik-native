@@ -1,0 +1,369 @@
+[
+  {
+    "expected": {
+      "hi": 4294967295,
+      "is_zero": false,
+      "lo": 4294967295,
+      "pick_bounds": [
+        4294967295,
+        4294967295
+      ],
+      "width_uint32": 1
+    },
+    "input": {
+      "hi": 4294967295,
+      "lo": 4294967295
+    },
+    "name": "range-equal-max",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.UintRange.PickOne"
+  },
+  {
+    "expected": {
+      "hi": 4294967295,
+      "is_zero": false,
+      "lo": 0,
+      "pick_bounds": [
+        0,
+        0
+      ],
+      "width_uint32": 0
+    },
+    "input": {
+      "hi": 4294967295,
+      "lo": 0
+    },
+    "name": "range-full-domain",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.UintRange.PickOne"
+  },
+  {
+    "expected": {
+      "hi": 3,
+      "is_zero": false,
+      "lo": 0,
+      "pick_bounds": [
+        0,
+        3
+      ],
+      "width_uint32": 4
+    },
+    "input": {
+      "hi": 3,
+      "lo": 0
+    },
+    "name": "range-zero-inclusive",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.UintRange.PickOne"
+  },
+  {
+    "expected": {
+      "hi": 0,
+      "is_zero": true,
+      "lo": 0,
+      "pick_bounds": [
+        0,
+        0
+      ],
+      "width_uint32": 1
+    },
+    "input": {
+      "hi": 0,
+      "lo": 0
+    },
+    "name": "range-zero",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.UintRange.PickOne"
+  },
+  {
+    "expected": {
+      "another_keepalive_ms": 8000,
+      "new_ms": [
+        15000,
+        19333,
+        15000,
+        19333
+      ],
+      "receive_ms": [
+        139000,
+        179000,
+        139000,
+        179000
+      ],
+      "retry_ms": [
+        3000,
+        7333,
+        3000,
+        7333
+      ]
+    },
+    "input": {
+      "keepalive_hi": 12,
+      "keepalive_lo": 8,
+      "reject_hi": 190,
+      "reject_lo": 150,
+      "rekey_hi": 7,
+      "rekey_lo": 3
+    },
+    "name": "timers-callsite-ranges",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.timers; send/receive key freshness; extracted pinned call sites"
+  },
+  {
+    "expected": {
+      "attempts": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        19
+      ],
+      "flushes": 1,
+      "transmissions": 20,
+      "zero_ms": 540000
+    },
+    "input": {
+      "jitter_ms": 0,
+      "max_attempts": 18
+    },
+    "name": "timers-callsite-retries",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.timers; send/receive key freshness; extracted pinned call sites"
+  },
+  {
+    "expected": {
+      "refresh": [
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+      ]
+    },
+    "input": {
+      "nonce": 1152921504606846976,
+      "receive_ms": 165000,
+      "send_ms": 1000
+    },
+    "name": "timers-callsite-strict-refresh",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.timers; send/receive key freshness; extracted pinned call sites"
+  },
+  {
+    "expected": {
+      "attempts": [
+        18,
+        18
+      ],
+      "expire_ms": [
+        180000,
+        180000
+      ],
+      "jitter_ms": [
+        0,
+        333
+      ],
+      "keepalive_ms": [
+        10000,
+        10000
+      ],
+      "new_handshake_ms": [
+        15000,
+        15000
+      ],
+      "rekey_min_ms": [
+        5000,
+        5000
+      ],
+      "rekey_receiving_ms": [
+        165000,
+        165000
+      ],
+      "rekey_sending_ms": [
+        120000,
+        120000
+      ],
+      "retransmit_ms": [
+        5000,
+        5000
+      ]
+    },
+    "input": {
+      "ranges": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          0
+        ]
+      ]
+    },
+    "name": "timers-defaults",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.timer helpers"
+  },
+  {
+    "expected": {
+      "attempts": [
+        2,
+        4
+      ],
+      "expire_ms": [
+        190000,
+        190000
+      ],
+      "jitter_ms": [
+        0,
+        333
+      ],
+      "keepalive_ms": [
+        8000,
+        12000
+      ],
+      "new_handshake_ms": [
+        15000,
+        19000
+      ],
+      "rekey_min_ms": [
+        3000,
+        3000
+      ],
+      "rekey_receiving_ms": [
+        139000,
+        179000
+      ],
+      "rekey_sending_ms": [
+        100000,
+        110000
+      ],
+      "retransmit_ms": [
+        3000,
+        7000
+      ]
+    },
+    "input": {
+      "ranges": [
+        [
+          100,
+          110
+        ],
+        [
+          3,
+          7
+        ],
+        [
+          150,
+          190
+        ],
+        [
+          8,
+          12
+        ],
+        [
+          2,
+          4
+        ]
+      ]
+    },
+    "name": "timers-ranges",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.timer helpers"
+  },
+  {
+    "expected": {
+      "attempts": [
+        1,
+        1
+      ],
+      "expire_ms": [
+        2000,
+        2000
+      ],
+      "jitter_ms": [
+        0,
+        333
+      ],
+      "keepalive_ms": [
+        8000,
+        12000
+      ],
+      "new_handshake_ms": [
+        19000,
+        21000
+      ],
+      "rekey_min_ms": [
+        7000,
+        7000
+      ],
+      "rekey_receiving_ms": [
+        0,
+        0
+      ],
+      "rekey_sending_ms": [
+        1000,
+        1000
+      ],
+      "retransmit_ms": [
+        7000,
+        9000
+      ]
+    },
+    "input": {
+      "ranges": [
+        [
+          1,
+          1
+        ],
+        [
+          7,
+          9
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          8,
+          12
+        ],
+        [
+          1,
+          1
+        ]
+      ]
+    },
+    "name": "timers-saturating",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.timer helpers"
+  }
+]

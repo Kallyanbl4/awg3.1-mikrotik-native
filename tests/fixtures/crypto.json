@@ -1,0 +1,274 @@
+[
+  {
+    "expected": {
+      "digest": "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+    },
+    "input": {
+      "message": "616263"
+    },
+    "name": "blake2s-abc",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "RFC7693 Appendix B; blake2s.New256"
+  },
+  {
+    "expected": {
+      "digest": "89df0fac9269f8a9e72e9dcc151015c7"
+    },
+    "input": {
+      "key": "4141414141414141414141414141414141414141414141414141414141414141",
+      "message": "6e61746976652d63207075626c69632074657374"
+    },
+    "name": "blake2s-mac128",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "blake2s.New128"
+  },
+  {
+    "expected": {
+      "ciphertext": "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
+    },
+    "input": {
+      "counter": 1,
+      "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "nonce": "000000090000004a00000000",
+      "plaintext": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "name": "chacha20-rfc8439",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "RFC8439 section 2.3.2; chacha20.NewUnauthenticatedCipher"
+  },
+  {
+    "expected": {
+      "ciphertext": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+    },
+    "input": {
+      "aad": "50515253c0c1c2c3c4c5c6c7",
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "nonce": "070000004041424344454647",
+      "plaintext": "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"
+    },
+    "name": "chachapoly-rfc8439",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "RFC8439 section 2.8.2; chacha20poly1305.New"
+  },
+  {
+    "expected": {
+      "digest": "ddd1f10489ff4da109fed7027a5260f040e1b7b5916c330cbf10d0c6b11f8ba4"
+    },
+    "input": {
+      "key": "4141414141414141414141414141414141414141414141414141414141414141",
+      "message": "6e61746976652d63207075626c69632074657374"
+    },
+    "name": "hmac1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HMAC1"
+  },
+  {
+    "expected": {
+      "a": "b69543a878095035c8334a3a3d3b4e5cc5501b32cad0277851964ec846acd0d4"
+    },
+    "input": {
+      "key": "4141414141414141414141414141414141414141414141414141414141414141",
+      "message": "6e61746976652d63207075626c69632074657374"
+    },
+    "name": "kdf1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.KDF1"
+  },
+  {
+    "expected": {
+      "a": "b69543a878095035c8334a3a3d3b4e5cc5501b32cad0277851964ec846acd0d4",
+      "b": "5da90fe29cb33c19ad5209bab9a052c1950ac00f8bba04a50a2057f5c3d2c221"
+    },
+    "input": {
+      "key": "4141414141414141414141414141414141414141414141414141414141414141",
+      "message": "6e61746976652d63207075626c69632074657374"
+    },
+    "name": "kdf2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.KDF2"
+  },
+  {
+    "expected": {
+      "a": "b69543a878095035c8334a3a3d3b4e5cc5501b32cad0277851964ec846acd0d4",
+      "b": "5da90fe29cb33c19ad5209bab9a052c1950ac00f8bba04a50a2057f5c3d2c221",
+      "c": "303dd8889dcdab9e0d251c51623b5e1f01d1fd0a4493afaf4c0f4098176c643e"
+    },
+    "input": {
+      "key": "4141414141414141414141414141414141414141414141414141414141414141",
+      "message": "6e61746976652d63207075626c69632074657374"
+    },
+    "name": "kdf3",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.KDF3"
+  },
+  {
+    "expected": {
+      "bad_tag_plaintext": "",
+      "bad_tag_rejected": true,
+      "ciphertext": "3ae5d3f2a376d317eaea5aef0215ba54",
+      "nonce": "000000000000000000000000"
+    },
+    "input": {
+      "aad": "",
+      "counter": 0,
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "plaintext": ""
+    },
+    "name": "transport-empty-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "chacha20poly1305.New"
+  },
+  {
+    "expected": {
+      "bad_tag_plaintext": "",
+      "bad_tag_rejected": true,
+      "ciphertext": "2c8bcc023498fb4795f009bc2b0bd49a",
+      "nonce": "000000000100000000000000"
+    },
+    "input": {
+      "aad": "",
+      "counter": 1,
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "plaintext": ""
+    },
+    "name": "transport-empty-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "chacha20poly1305.New"
+  },
+  {
+    "expected": {
+      "bad_tag_plaintext": "",
+      "bad_tag_rejected": true,
+      "ciphertext": "49a62a7b4040dff650b93e7ffac7e24c",
+      "nonce": "00000000ffdfffffffffffff"
+    },
+    "input": {
+      "aad": "",
+      "counter": 18446744073709543423,
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "plaintext": ""
+    },
+    "name": "transport-empty-18446744073709543423",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "chacha20poly1305.New"
+  },
+  {
+    "expected": {
+      "bad_tag_plaintext": "",
+      "bad_tag_rejected": true,
+      "ciphertext": "677e52f8ee8e91f2297be89ed2762334",
+      "nonce": "00000000ffffffff00000000"
+    },
+    "input": {
+      "aad": "",
+      "counter": 4294967295,
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "plaintext": ""
+    },
+    "name": "transport-empty-4294967295",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "chacha20poly1305.New"
+  },
+  {
+    "expected": {
+      "bad_tag_plaintext": "",
+      "bad_tag_rejected": true,
+      "ciphertext": "be8175654017cc1c68cf224f218414e3",
+      "nonce": "000000000000000001000000"
+    },
+    "input": {
+      "aad": "",
+      "counter": 4294967296,
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "plaintext": ""
+    },
+    "name": "transport-empty-4294967296",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "chacha20poly1305.New"
+  },
+  {
+    "expected": {
+      "ciphertext": "278d054b672441a3b99938551a1b2e8fe18ccea3aacd7fe865e72bac645353ee04c34fb9"
+    },
+    "input": {
+      "aad": "50515253c0c1c2c3c4c5c6c7",
+      "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "nonce": "070000004041424344454647",
+      "plaintext": "6e61746976652d63207075626c69632074657374"
+    },
+    "name": "transport-direction",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "chacha20poly1305.New"
+  },
+  {
+    "expected": {
+      "ciphertext": "6f5554a2f8b355df5d39b70ac37704f4"
+    },
+    "input": {
+      "aad": "",
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "nonce": "07000000404142434445464748494a4b4c4d4e4f50515253",
+      "plaintext": ""
+    },
+    "name": "xchacha-empty",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "chacha20poly1305.NewX"
+  },
+  {
+    "expected": {
+      "public_a": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+      "public_b": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+      "shared": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    },
+    "input": {
+      "scalar_a": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+      "scalar_b": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+    },
+    "name": "x25519-rfc7748",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "RFC7748 section 6.1; device.NoisePrivateKey"
+  },
+  {
+    "expected": {
+      "rejected": true,
+      "shared": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "input": {
+      "public": "0000000000000000000000000000000000000000000000000000000000000000",
+      "scalar": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+    },
+    "name": "x25519-zero",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.NoisePrivateKey.sharedSecret"
+  },
+  {
+    "expected": {
+      "bad_aad_plaintext": "",
+      "bad_aad_rejected": true,
+      "ciphertext": "94abac0234524620ba5b206a4da22bbd907612c91516b4bb898b773cddf31e34"
+    },
+    "input": {
+      "aad": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "nonce": "07000000404142434445464748494a4b4c4d4e4f50515253",
+      "plaintext": "202122232425262728292a2b2c2d2e2f"
+    },
+    "name": "xchacha-cookie",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "chacha20poly1305.NewX"
+  },
+  {
+    "expected": {
+      "ciphertext": "f8ebea4875044066fc162a0604e171feecfb3d20425248563bcfd5a155dcc47bbda70b86e5ab9b55002bd1274c02db35321acd7af8b2e2d25015e136b7679458e9f43243bf719d639badb5feac03f80a19a96ef10cb1d15333a837b90946ba3854ee74da3f2585efc7e1e170e17e15e563e77601f4f85cafa8e5877614e143e68420"
+    },
+    "input": {
+      "aad": "50515253c0c1c2c3c4c5c6c7",
+      "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "nonce": "07000000404142434445464748494a4b4c4d4e4f50515253",
+      "plaintext": "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"
+    },
+    "name": "xchachapoly-sodium",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "libsodium 77e1ce5d6dee871c49ef211222ba18ef0c486bda test/default/aead_xchacha20poly1305; chacha20poly1305.NewX"
+  }
+]

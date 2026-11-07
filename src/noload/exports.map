@@ -1,0 +1,4 @@
+NC31_NOLOAD_1 {
+    global: nc31_noload_prespawn_v1;
+    local: *;
+};

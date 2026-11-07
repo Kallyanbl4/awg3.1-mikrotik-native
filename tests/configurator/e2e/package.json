@@ -1,0 +1,9 @@
+{
+  "name": "awg-native-install-form-e2e",
+  "private": true,
+  "description": "Browser tests of docs/install.html. Development only, nothing here ships in the page or the image.",
+  "type": "module",
+  "devDependencies": {
+    "playwright-core": "1.61.1"
+  }
+}

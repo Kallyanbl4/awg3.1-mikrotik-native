@@ -1,0 +1,3332 @@
+[
+  {
+    "expected": {
+      "body": "d4c3b2a12425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293c4b9636850675684a0b35fde74d2af5fb7bdd9b8416310fdfb59b1fc31557b27",
+      "kind": 1,
+      "message_size": 148,
+      "padding": 12,
+      "wire": "606162636465666768696a6b96672e4be4db263afa1ba1c5eb059fb5cbd1d2a6762615164f5cc3c1c75cc11bea13e7f58e3ed1eccc5c1b6bac1bbd177a73d89a971c9c000858d22bbd767c3fa3c5a4a41c787206df40c0b9b615a218f43f12975957bc8817abf8165ef8a4f8cef262df39b1d9aaebba40958ab89fb2346d1cf36c0d7a1a28d329dfd974cb9460bc8d572ed6e07e16e66d835df14fabfc25471be0e1e2e3e4e5e6"
+    },
+    "input": {
+      "body": "d4c3b2a12425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293c4b9636850675684a0b35fde74d2af5fb7bdd9b8416310fdfb59b1fc31557b27",
+      "headers": [2712847316, 4045620583, 860116326, 1146447479],
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "prefix": "606162636465666768696a6b",
+      "trailer": "e0e1e2e3e4e5e6"
+    },
+    "name": "envelope-kind-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher; DeterminePacketTypeAndPadding; CookieGenerator.AddMacs"
+  },
+  {
+    "expected": {
+      "body": "674523f12425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5bf88ccdc8c4a9f2ad9a863c8afe4015c16eb07a9cb32d830cce52991c1942dc9b",
+      "kind": 2,
+      "message_size": 92,
+      "padding": 41,
+      "wire": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283848586878825e1bf1be4db263afa1ba1c5eb059fb5cbd1d2a6762615164f5cc3c1c75cc11bea13e7f58e3ed1eccc5c1b6bac1bbd177a73d89a971c9c000858d22b19a7efa8070d346ae29b28eb4969bf13b4c8b6eb3763e3e8e37053e376905ef6e0e1e2e3e4e5e6"
+    },
+    "input": {
+      "body": "674523f12425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5bf88ccdc8c4a9f2ad9a863c8afe4015c16eb07a9cb32d830cce52991c1942dc9b",
+      "headers": [2712847316, 4045620583, 860116326, 1146447479],
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "prefix": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788",
+      "trailer": "e0e1e2e3e4e5e6"
+    },
+    "name": "envelope-kind-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher; DeterminePacketTypeAndPadding; CookieGenerator.AddMacs"
+  },
+  {
+    "expected": {
+      "body": "665544332425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "kind": 3,
+      "message_size": 64,
+      "padding": 97,
+      "wire": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc024f1d8d9e4db263afa1ba1c5eb059fb5cbd1d2a6762615164f5cc3c1c75cc11bea13e7f58e3ed1eccc5c1b6bac1bbd177a73d89a971c9c000858d22bbd767c3fe0e1e2e3e4e5e6"
+    },
+    "input": {
+      "body": "665544332425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "headers": [2712847316, 4045620583, 860116326, 1146447479],
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "prefix": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+      "trailer": "e0e1e2e3e4e5e6"
+    },
+    "name": "envelope-kind-3",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher; DeterminePacketTypeAndPadding; CookieGenerator.AddMacs"
+  },
+  {
+    "expected": {
+      "body": "776655442425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e",
+      "kind": 4,
+      "message_size": 32,
+      "padding": 12,
+      "wire": "606162636465666768696a6b35c2c9aee4db263afa1ba1c5eb059fb5303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e"
+    },
+    "input": {
+      "body": "776655442425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e",
+      "headers": [2712847316, 4045620583, 860116326, 1146447479],
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "prefix": "606162636465666768696a6b",
+      "trailer": ""
+    },
+    "name": "envelope-kind-4",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher; DeterminePacketTypeAndPadding; CookieGenerator.AddMacs"
+  },
+  {
+    "expected": {
+      "bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 1480,
+      "peer_window": 1500,
+      "range": [
+        0,
+        0
+      ]
+    },
+    "name": "cpa-0-0-1480",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 1499,
+      "peer_window": 1500,
+      "range": [
+        0,
+        0
+      ]
+    },
+    "name": "cpa-0-0-1499",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 1500,
+      "peer_window": 1500,
+      "range": [
+        0,
+        0
+      ]
+    },
+    "name": "cpa-0-0-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 1501,
+      "peer_window": 1500,
+      "range": [
+        0,
+        0
+      ]
+    },
+    "name": "cpa-0-0-1501",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        0,
+        20
+      ]
+    },
+    "input": {
+      "packet_size": 1480,
+      "peer_window": 1500,
+      "range": [
+        0,
+        20
+      ]
+    },
+    "name": "cpa-0-20-1480",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        0,
+        1
+      ]
+    },
+    "input": {
+      "packet_size": 1499,
+      "peer_window": 1500,
+      "range": [
+        0,
+        20
+      ]
+    },
+    "name": "cpa-0-20-1499",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1500,
+      "peer_window": 1500,
+      "range": [
+        0,
+        20
+      ]
+    },
+    "name": "cpa-0-20-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1501,
+      "peer_window": 1500,
+      "range": [
+        0,
+        20
+      ]
+    },
+    "name": "cpa-0-20-1501",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        10,
+        20
+      ]
+    },
+    "input": {
+      "packet_size": 1480,
+      "peer_window": 1500,
+      "range": [
+        10,
+        20
+      ]
+    },
+    "name": "cpa-10-20-1480",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        1,
+        1
+      ]
+    },
+    "input": {
+      "packet_size": 1499,
+      "peer_window": 1500,
+      "range": [
+        10,
+        20
+      ]
+    },
+    "name": "cpa-10-20-1499",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1500,
+      "peer_window": 1500,
+      "range": [
+        10,
+        20
+      ]
+    },
+    "name": "cpa-10-20-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1501,
+      "peer_window": 1500,
+      "range": [
+        10,
+        20
+      ]
+    },
+    "name": "cpa-10-20-1501",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        20,
+        20
+      ]
+    },
+    "input": {
+      "packet_size": 1480,
+      "peer_window": 1500,
+      "range": [
+        65535,
+        65535
+      ]
+    },
+    "name": "cpa-65535-65535-1480",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        1,
+        1
+      ]
+    },
+    "input": {
+      "packet_size": 1499,
+      "peer_window": 1500,
+      "range": [
+        65535,
+        65535
+      ]
+    },
+    "name": "cpa-65535-65535-1499",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1500,
+      "peer_window": 1500,
+      "range": [
+        65535,
+        65535
+      ]
+    },
+    "name": "cpa-65535-65535-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1501,
+      "peer_window": 1500,
+      "range": [
+        65535,
+        65535
+      ]
+    },
+    "name": "cpa-65535-65535-1501",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.randomPaddingAddition"
+  },
+  {
+    "expected": {
+      "bytes": "000100002112a4426553f100",
+      "length": 12
+    },
+    "input": {
+      "cps": "<b 0x000100002112a442><t>",
+      "unix_sec": 1700000000
+    },
+    "name": "cps-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.newObfChain"
+  },
+  {
+    "expected": {
+      "length": 104,
+      "prefix": "000100002112a442",
+      "r_length": 80,
+      "rc_alphabet": "6162636465666768696a6b6c6d6e6f707172737475767778797a4142434445464748494a4b4c4d4e4f505152535455565758595a",
+      "rc_length": 12,
+      "timestamp": "6553f100"
+    },
+    "input": {
+      "cps": "<b 0x000100002112a442><rc 12><r 80><t>",
+      "unix_sec": 1700000000
+    },
+    "name": "cps-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.newObfChain"
+  },
+  {
+    "expected": {
+      "length": 4,
+      "rd_alphabet": "30313233343536373839"
+    },
+    "input": {
+      "cps": "<rd 4>",
+      "unix_sec": 1700000000
+    },
+    "name": "cps-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.newObfChain"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-1-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-1-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-1-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-1-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-1-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-1-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "00000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-2-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "0000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-2-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-2-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "00000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-2-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "0000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-2-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-2-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-3-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "00000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-3-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "0000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-3-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-3-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "00000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-3-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "0000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-3-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "00000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-4-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "0000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-4-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 0
+    },
+    "name": "framing-0-4-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "00000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-4-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "0000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-4-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 0
+    },
+    "name": "framing-0-4-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-1-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-1-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-1-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-1-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-1-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-1-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-2-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "00000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-2-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "0000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-2-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-2-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "00000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-2-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "0000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-2-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "0000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-3-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-3-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "00000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-3-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "0000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-3-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-3-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "00000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-3-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "000000000000000000000000000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-4-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "00000000000000000000000000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-4-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "0000000000000000000000000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 11
+    },
+    "name": "framing-11-4-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "000000000000000000000000000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-4-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "00000000000000000000000000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-4-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 11
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "0000000000000000000000000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 11
+    },
+    "name": "framing-11-4-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-1-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-1-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-1-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-1-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-1-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-1-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "00000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-2-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "0000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-2-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-2-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "00000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-2-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "0000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-2-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-2-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-3-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "00000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-3-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "0000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-3-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-3-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "00000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-3-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "0000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-3-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "00000000000000000000000000000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-4-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "0000000000000000000000000000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-4-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 12
+    },
+    "name": "framing-12-4-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "00000000000000000000000000000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-4-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "0000000000000000000000000000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-4-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 12
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 12
+    },
+    "name": "framing-12-4-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-1-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-1-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-1-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-1-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-1-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-1-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-2-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-2-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-2-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-2-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-2-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-2-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-3-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-3-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-3-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-3-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-3-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-3-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-4-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-4-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 41
+    },
+    "name": "framing-41-4-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-4-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-4-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 41
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 41
+    },
+    "name": "framing-41-4-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-1-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-1-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-1-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 148,
+      "extra": -1,
+      "h": 0,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-1-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 0,
+      "h": 0,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-1-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 148,
+      "extra": 1,
+      "h": 0,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-1-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-2-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-2-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-2-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 92,
+      "extra": -1,
+      "h": 65536,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-2-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 0,
+      "h": 65536,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-2-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 92,
+      "extra": 1,
+      "h": 65536,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-2-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-3-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-3-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-3-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 64,
+      "extra": -1,
+      "h": 131072,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-3-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 0,
+      "h": 131072,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-3-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 64,
+      "extra": 1,
+      "h": 131072,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-3-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-4-false-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-4-false-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": false,
+      "s": 97
+    },
+    "name": "framing-97-4-false-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 0,
+      "message_size": 0,
+      "padding": 0
+    },
+    "input": {
+      "body_size": 32,
+      "extra": -1,
+      "h": 196608,
+      "packet": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-4-true-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 0,
+      "h": 196608,
+      "packet": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-4-true-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 97
+    },
+    "input": {
+      "body_size": 32,
+      "extra": 1,
+      "h": 196608,
+      "packet": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true,
+      "s": 97
+    },
+    "name": "framing-97-4-true-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 0
+    },
+    "input": {
+      "headers": [
+        7,
+        7,
+        7,
+        7
+      ],
+      "packet": "07000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "random_trailers": true
+    },
+    "name": "framing-branch-order",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.DeterminePacketTypeAndPadding"
+  },
+  {
+    "expected": {
+      "kind": 1,
+      "message_size": 148,
+      "padding": 12,
+      "wire": "606162636465666768696a6b0697befbc4fb061ada3b81e5cb25bf95ebf1f286560635366f7ce3e1e77ce13b8a738795ee5eb18cac3c7b0bcc7bdd771a13b8faf77cfc606838b24bdd161c5f83e584843c585226ff60e09996358238d41f32b779779ca8378bd8367ed884d82e12823fd951394a0b5aa0756a587f52d48dfc13dcc16f0500cd052005baea3594efa08b1deebf41df0cf7f52a2570d85de1aeaf"
+    },
+    "input": {
+      "body": "443322110405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293",
+      "counter": 0,
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "prefix": "606162636465666768696a6b",
+      "protected_len": 148
+    },
+    "name": "hp-kind-1",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher"
+  },
+  {
+    "expected": {
+      "kind": 2,
+      "message_size": 92,
+      "padding": 12,
+      "wire": "606162636465666768696a6b17e0afc8c4fb061ada3b81e5cb25bf95ebf1f286560635366f7ce3e1e77ce13b8a738795ee5eb18cac3c7b0bcc7bdd771a13b8faf77cfc606838b24bdd161c5f83e584843c585226ff60e09996358238d41f32b779779ca8378bd836"
+    },
+    "input": {
+      "body": "554433220405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b",
+      "counter": 0,
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "prefix": "606162636465666768696a6b",
+      "protected_len": 92
+    },
+    "name": "hp-kind-2",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher"
+  },
+  {
+    "expected": {
+      "kind": 3,
+      "message_size": 64,
+      "padding": 12,
+      "wire": "606162636465666768696a6b24f1d8d9c4fb061ada3b81e5cb25bf95ebf1f286560635366f7ce3e1e77ce13b8a738795ee5eb18cac3c7b0bcc7bdd771a13b8faf77cfc606838b24bdd161c5f"
+    },
+    "input": {
+      "body": "665544330405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "counter": 0,
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "prefix": "606162636465666768696a6b",
+      "protected_len": 64
+    },
+    "name": "hp-kind-3",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher"
+  },
+  {
+    "expected": {
+      "kind": 4,
+      "message_size": 32,
+      "padding": 12,
+      "wire": "606162636465666768696a6b35c2c9aec4fb061ada3b81e5cb25bf95101112131415161718191a1b1c1d1e1f"
+    },
+    "input": {
+      "body": "776655440405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "counter": 0,
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "prefix": "606162636465666768696a6b",
+      "protected_len": 16
+    },
+    "name": "hp-kind-4",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher"
+  },
+  {
+    "expected": {
+      "disabled": true
+    },
+    "input": {
+      "key": "0000000000000000000000000000000000000000000000000000000000000000",
+      "nonce": "000000000000000000000000"
+    },
+    "name": "hp-zero-key",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.HeaderProtectionCipher"
+  },
+  {
+    "expected": {
+      "length_bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "jmax": 0,
+      "jmin": 0
+    },
+    "name": "junk-0-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.fastrandn"
+  },
+  {
+    "expected": {
+      "length_bounds": [
+        80,
+        80
+      ]
+    },
+    "input": {
+      "jmax": 80,
+      "jmin": 80
+    },
+    "name": "junk-80-80",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.fastrandn"
+  },
+  {
+    "expected": {
+      "length_bounds": [
+        80,
+        83
+      ]
+    },
+    "input": {
+      "jmax": 84,
+      "jmin": 80
+    },
+    "name": "junk-80-84",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.fastrandn"
+  },
+  {
+    "expected": {
+      "padding": 0
+    },
+    "input": {
+      "mtu": 0,
+      "packet_size": 0
+    },
+    "name": "padding-0-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 15
+    },
+    "input": {
+      "mtu": 0,
+      "packet_size": 1
+    },
+    "name": "padding-1-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 1
+    },
+    "input": {
+      "mtu": 1280,
+      "packet_size": 1279
+    },
+    "name": "padding-1279-1280",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 0
+    },
+    "input": {
+      "mtu": 1280,
+      "packet_size": 1280
+    },
+    "name": "padding-1280-1280",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 6
+    },
+    "input": {
+      "mtu": 1280,
+      "packet_size": 1290
+    },
+    "name": "padding-1290-1280",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 10
+    },
+    "input": {
+      "mtu": 1500,
+      "packet_size": 1490
+    },
+    "name": "padding-1490-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 1
+    },
+    "input": {
+      "mtu": 0,
+      "packet_size": 15
+    },
+    "name": "padding-15-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 0
+    },
+    "input": {
+      "mtu": 1500,
+      "packet_size": 1500
+    },
+    "name": "padding-1500-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 15
+    },
+    "input": {
+      "mtu": 1500,
+      "packet_size": 1501
+    },
+    "name": "padding-1501-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 0
+    },
+    "input": {
+      "mtu": 0,
+      "packet_size": 16
+    },
+    "name": "padding-16-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "padding": 15
+    },
+    "input": {
+      "mtu": 0,
+      "packet_size": 17
+    },
+    "name": "padding-17-0",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.calculatePaddingSize"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        -1,
+        -1
+      ],
+      "peer_bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 1499,
+      "peer_window": 1500,
+      "random_trailers": false
+    },
+    "name": "trailers-false-1499",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        -1,
+        -1
+      ],
+      "peer_bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 1500,
+      "peer_window": 1500,
+      "random_trailers": false
+    },
+    "name": "trailers-false-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        -1,
+        -1
+      ],
+      "peer_bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 1501,
+      "peer_window": 1500,
+      "random_trailers": false
+    },
+    "name": "trailers-false-1501",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        -1,
+        -1
+      ],
+      "peer_bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 499,
+      "peer_window": 1500,
+      "random_trailers": false
+    },
+    "name": "trailers-false-499",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        -1,
+        -1
+      ],
+      "peer_bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 500,
+      "peer_window": 1500,
+      "random_trailers": false
+    },
+    "name": "trailers-false-500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        -1,
+        -1
+      ],
+      "peer_bounds": [
+        -1,
+        -1
+      ]
+    },
+    "input": {
+      "packet_size": 501,
+      "peer_window": 1500,
+      "random_trailers": false
+    },
+    "name": "trailers-false-501",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        0,
+        435
+      ],
+      "peer_bounds": [
+        0,
+        1435
+      ]
+    },
+    "input": {
+      "device_window": 500,
+      "packet_size": 64,
+      "peer_window": 1500,
+      "random_trailers": true
+    },
+    "name": "trailers-growing-peer",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        0,
+        0
+      ],
+      "peer_bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1499,
+      "peer_window": 1500,
+      "random_trailers": true
+    },
+    "name": "trailers-true-1499",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        0,
+        0
+      ],
+      "peer_bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1500,
+      "peer_window": 1500,
+      "random_trailers": true
+    },
+    "name": "trailers-true-1500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        0,
+        0
+      ],
+      "peer_bounds": [
+        0,
+        0
+      ]
+    },
+    "input": {
+      "packet_size": 1501,
+      "peer_window": 1500,
+      "random_trailers": true
+    },
+    "name": "trailers-true-1501",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        0,
+        0
+      ],
+      "peer_bounds": [
+        0,
+        1000
+      ]
+    },
+    "input": {
+      "packet_size": 499,
+      "peer_window": 1500,
+      "random_trailers": true
+    },
+    "name": "trailers-true-499",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        0,
+        0
+      ],
+      "peer_bounds": [
+        0,
+        999
+      ]
+    },
+    "input": {
+      "packet_size": 500,
+      "peer_window": 1500,
+      "random_trailers": true
+    },
+    "name": "trailers-true-500",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "device_bounds": [
+        0,
+        0
+      ],
+      "peer_bounds": [
+        0,
+        998
+      ]
+    },
+    "input": {
+      "packet_size": 501,
+      "peer_window": 1500,
+      "random_trailers": true
+    },
+    "name": "trailers-true-501",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "hi": [0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,34,14,0,0,0,35,15,0,0,0,47,27,0,0,0,467,447,0,0,0,1567,1547,288,288,287,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,64,64,0,0,0,64,64,64,64,64,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,64,64,0,0,0,64,64,64,64,64,1,1,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,1,1,1,1,1,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,1,1,1,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,64,64,0,0,0,64,64,64,64,64,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,64,64,0,0,0,64,64,64,64,64,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,468,448,0,0,0,1568,1548,289,289,288,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,468,448,0,0,0,1568,1548,289,289,288,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,18,0,0,0,0,19,0,0,0,0,31,11,0,0,0,451,431,0,0,0,1551,1531,272,272,271,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,64,64,0,0,0,64,64,64,64,64,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,64,64,0,0,0,64,64,64,64,64,1,0,0,0,0,1,0,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,1,1,1,1,0,0,0,0,1,0,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,1,1,1,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,64,64,0,0,0,64,64,64,64,64,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,64,64,0,0,0,64,64,64,64,64,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,452,432,0,0,0,1552,1532,273,273,272,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,452,432,0,0,0,1552,1532,273,273,272],
+      "lo": [0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,1,1,1,1,1,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,1,1,1,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,64,64,0,0,0,64,64,64,64,64,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,64,64,0,0,0,64,64,64,64,64,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,468,448,0,0,0,1568,1548,289,289,288,35,15,0,0,0,36,16,0,0,0,48,28,0,0,0,468,448,0,0,0,1568,1548,289,289,288,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,12,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,1,1,1,1,0,0,0,0,1,0,0,0,0,1,1,0,0,0,1,1,0,0,0,1,1,1,1,1,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,64,64,0,0,0,64,64,64,64,64,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,64,64,0,0,0,64,64,64,64,64,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,452,432,0,0,0,1552,1532,273,273,272,19,0,0,0,0,20,0,0,0,0,32,12,0,0,0,452,432,0,0,0,1552,1532,273,273,272]
+    },
+    "input": {
+      "cpa_hi": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535],
+      "cpa_lo": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535],
+      "ip_len": [0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280,0,20,1279,1279,1280],
+      "mtu": [1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280,1280,1280,1279,1280,1280],
+      "s4": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16],
+      "trailers": [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true],
+      "window": [67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600,67,67,67,67,67,68,68,68,68,68,80,80,80,80,80,500,500,500,500,500,1600,1600,1600,1600,1600]
+    },
+    "name": "padding-task10-choices",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.RoutineEncryption padding choice; extracted pinned call sites"
+  },
+  {
+    "expected": {
+      "initial": 500,
+      "window": [500,501,501,501,1032,1032,1032,65507,65507]
+    },
+    "input": {
+      "length": [452,453,453,469,1000,0,0,65475,16],
+      "s4": [16,16,16,16,16,16,16,0,0],
+      "tx": [true,true,false,false,false,true,false,true,false]
+    },
+    "name": "padding-task10-window",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.RoutineEncryption; RoutineSequentialReceiver window; extracted pinned call sites"
+  },
+  {
+    "expected": {
+      "hi": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,435,407,351,0,0,0,0,0,0,1535,1507,1451,1100,1099,1098,0,0,0,435,407,351,0,0,0,0,0,0,435,407,351,0,0,0,0,0,0],
+      "lo": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    },
+    "input": {
+      "base": [64,92,148,499,500,501,1599,1600,1601,64,92,148,499,500,501,1599,1600,1601,64,92,148,499,500,501,1599,1600,1601,64,92,148,499,500,501,1599,1600,1601,64,92,148,499,500,501,1599,1600,1601,64,92,148,499,500,501,1599,1600,1601,64,92,148,499,500,501,1599,1600,1601,64,92,148,499,500,501,1599,1600,1601],
+      "cookie": [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true],
+      "enabled": [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true],
+      "window": [500,500,500,500,500,500,500,500,500,1600,1600,1600,1600,1600,1600,1600,1600,1600,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,1600,1600,1600,1600,1600,1600,1600,1600,1600,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500,500]
+    },
+    "name": "trailers-task10-choices",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.randomTrailer; Peer.randomTrailer"
+  },
+  {
+    "expected": {
+      "ack_wire_max": [
+        499,
+        1311,
+        1311,
+        1311,
+        499,
+        499,
+        499
+      ],
+      "ack_wire_min": [
+        100,
+        100,
+        100,
+        100,
+        100,
+        100,
+        100
+      ],
+      "after_ack_tx_growth": [
+        500,
+        1312,
+        1312,
+        1312,
+        500,
+        500,
+        500
+      ],
+      "after_large_ack_wire_max": 1327,
+      "after_large_ack_wire_min": 100,
+      "after_rx_growth": [
+        1312,
+        1312,
+        1312,
+        1312,
+        1312,
+        1312,
+        1312
+      ],
+      "at_tun_write": [
+        500,
+        1312,
+        1312,
+        1312,
+        500,
+        500,
+        500
+      ],
+      "large_tx_window": 1328,
+      "small_head_wire_max": 499,
+      "small_head_wire_min": 100,
+      "tun_write_count": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        1
+      ]
+    },
+    "input": {
+      "ack_ip_len": [
+        52,
+        52,
+        52,
+        52,
+        52,
+        52,
+        52
+      ],
+      "case_id": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "different_tail": [
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false
+      ],
+      "key_confirmation": [
+        false,
+        false,
+        false,
+        true,
+        true,
+        false,
+        false
+      ],
+      "numeric_address_changed": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "reused_pointer": [
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "roaming_disabled": [
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
+      ],
+      "rx_plain_len": [
+        1280,
+        1280,
+        1280,
+        1280,
+        1280,
+        1280,
+        1280
+      ],
+      "s4": [
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16
+      ],
+      "second_container": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false
+      ]
+    },
+    "name": "padding-task21-window-lifecycle",
+    "source_commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "source_function": "device.Peer.SetEndpointFromPacket; ReceivedWithKeypair; StdNetBind.ParseEndpoint; extracted RX/TX lifecycle segments"
+  }
+]

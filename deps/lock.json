@@ -1,0 +1,65 @@
+[
+  {
+    "name": "openssl", "version": "4.0.3",
+    "commit": "af1775b60dfa141a4ad762585052cabeb9f37e9e",
+    "repository": "https://github.com/openssl/openssl.git", "tag": "openssl-4.0.3",
+    "url": "https://github.com/openssl/openssl/releases/download/openssl-4.0.3/openssl-4.0.3.tar.gz",
+    "sha256": "325b5c806167c13b40b1ffeadfe0248197c00eccc4cf123ec1e28d2d2fd216d9",
+    "license": "Apache-2.0", "license_files": ["LICENSE.txt"], "patches": [],
+    "build": {
+      "compiler": "zig", "compiler_version": "0.16.0", "asm": true,
+      "options": ["no-shared", "no-tests", "no-apps", "no-module", "no-legacy", "no-dso"],
+      "cflags": ["-O2", "-ffunction-sections", "-fdata-sections"],
+      "ldflags": ["-Wl,--gc-sections"],
+      "profiles": {
+        "armv7": {"target": "arm-linux-musleabihf", "configure": "linux-armv4"},
+        "arm64": {"target": "aarch64-linux-musl", "configure": "linux-aarch64"},
+        "amd64": {"target": "x86_64-linux-musl", "configure": "linux-x86_64"},
+        "sanitize": {"compiler": "gcc", "target": "x86_64-linux-gnu", "configure": "linux-x86_64",
+          "cflags": ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]}
+      }
+    }
+  },
+  {
+    "name": "libsodium", "version": "1.0.22",
+    "commit": "77e1ce5d6dee871c49ef211222ba18ef0c486bda",
+    "repository": "https://github.com/jedisct1/libsodium.git", "tag": "1.0.22-RELEASE",
+    "tag_object": "bc5892beb87c388e123baa7c8f4862f30d9206a7",
+    "url": "https://github.com/jedisct1/libsodium/releases/download/1.0.22-RELEASE/libsodium-1.0.22.tar.gz",
+    "sha256": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349",
+    "license": "ISC", "license_files": ["LICENSE"], "patches": [],
+    "build": {"options": ["--disable-shared", "--enable-static", "--disable-dependency-tracking"],
+      "hosts": {"armv7": "arm-linux-musleabihf", "arm64": "aarch64-linux-musl", "amd64": "x86_64-linux-musl", "sanitize": "x86_64-linux-gnu"}}
+  },
+  {
+    "name": "wireguard-lwip", "version": "git",
+    "commit": "c54f20dbe76ac8b3411ad21e0ed7deea6f0cfd4d",
+    "repository": "https://github.com/smartalock/wireguard-lwip.git",
+    "url": "https://github.com/smartalock/wireguard-lwip.git",
+    "sha256": null, "license": "BSD-3-Clause", "license_files": ["LICENSE"], "patches": []
+  },
+  {
+    "name": "amneziawg-go", "version": "git",
+    "commit": "b5928efb6ca19f0153958460c3d141f04abc5c2e",
+    "repository": "https://github.com/amnezia-vpn/amneziawg-go.git",
+    "url": "https://github.com/amnezia-vpn/amneziawg-go.git",
+    "sha256": null, "license": "MIT", "license_files": ["LICENSE"], "patches": []
+  },
+  {
+    "name": "amneziawg-mikrotik-c", "version": "git",
+    "commit": "9d4e310e9c06e970074de0318937c8b185558b45",
+    "repository": "https://github.com/timbrs/amneziawg-mikrotik-c.git",
+    "url": "https://github.com/timbrs/amneziawg-mikrotik-c.git",
+    "sha256": null, "license": "LicenseRef-Missing",
+    "license_files": [], "patches": []
+  },
+  {
+    "name": "llvm-project", "version": "18.1.8", "test_only": true,
+    "commit": "3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff",
+    "repository": "https://github.com/llvm/llvm-project.git",
+    "url": "https://github.com/llvm/llvm-project.git", "sha256": null,
+    "license": "Apache-2.0 WITH LLVM-exception",
+    "license_files": ["llvm/LICENSE.TXT", "clang/LICENSE.TXT", "compiler-rt/LICENSE.TXT"],
+    "patches": []
+  }
+]
