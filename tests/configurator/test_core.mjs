@@ -450,8 +450,9 @@ test('all и off формируют одну команду маршрута; al
 test('форма сохраняет дефолтный MTU клиента и требует полный IPv4-профиль', () => {
   assert.match(generated({}, config.replace('192.0.2.5/32', '192.0.2.5/032')).install, /\$awg peer/);
   assert.match(generated({}, config.replace('MTU = 1420\n', '')).warnings.join(' '), /1280.*1240/);
+  // Real configs often say /24. The router assigns the address as /32 either way.
+  assert.match(generated({}, config.replace('192.0.2.5/32', '192.0.2.5/24')).install, /\$awg peer/);
   for (const text of [
-    config.replace('192.0.2.5/32', '192.0.2.5/24'),
     config.replace('192.0.2.5/32', '192.0.2.5/32, 192.0.2.6/32'),
     config.replace('192.0.2.5/32', '2001:db8::1/128'),
     config.replace('0.0.0.0/0', '203.0.113.1/32'),

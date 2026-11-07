@@ -111,6 +111,11 @@ def block_at(source, start):
 
 
 class RouterOSLexerTests(unittest.TestCase):
+    def test_address_prefix_is_not_required_to_be_32(self):
+        text = (ROOT / "docs/awg.rsc").read_text(encoding="utf8")
+        self.assertNotIn('$planAddress ~ "^[0-9.]+/32', text)
+        self.assertIn('[:find $planAddress "/"]] . "/32")', text)
+
     def test_route_off_drops_marked_connections_and_server_access_gets_a_clear_message(self):
         text = (ROOT / "docs/awg.rsc").read_text(encoding="utf8")
         off = text[text.index(":local routeOff do={"):text.index(":local applyRoute do={")]

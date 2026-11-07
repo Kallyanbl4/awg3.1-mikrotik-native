@@ -44,6 +44,25 @@ static void router_egress_requires_exact_ipv4_source_and_single_profile(void) {
         execute(args,mode==4 ? 12 : 10,mode==0 ? 0 : 2);
     }
 }
+static void router_egress_ignores_the_address_prefix(void) {
+    /* Real configs often say /24. Only the host matters: a /32 route is installed either way. */
+    static const char config[]="[Interface]\nPrivateKey=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.31.3/24\nDNS=1.1.1.1, 8.8.8.8\nJc=8\nJmin=50\nJmax=1000\nS1=112\nS2=78\nS3=35\nS4=0\n"
+        "H1=563829471-563830471\nH2=1472938165-1472939165\nH3=891274536-891275536\nH4=1738295064-1738296064\n"
+        "I1=<b 0xc700000001><rc 8><t><r 100>\nI2=<b 0xcf00000001><r 4><t><rc 12><r 80>\n"
+        "I3=<b 0x00010000><b 0x2112a442><r 12><r 50>\nI4=<b 0xd700000001><rc 6><t><r 120>\n"
+        "I5=<b 0xff00000001><r 8><t><rc 16><r 60>\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=203.0.113.11:51820\nPersistentKeepalive=25\n";
+    char *args[]={"nc","--check-config","--config","synthetic","--route","10.10.31.1/32",
+        "--router-gateway","172.31.32.1","--router-egress-source","10.10.31.3/32"};
+    for (unsigned mode=0;mode<2;++mode) {
+        nc_test_linux_reset();
+        nc_test_config_input((nc_span){(const uint8_t *)config,sizeof config-1});
+        args[9]=mode ? "10.10.31.4/32" : "10.10.31.3/32";
+        execute(args,10,mode ? 2 : 0);
+    }
+}
 static void check_config_and_version_have_no_io(void) {
     nc_test_linux_reset(); nc_test_config_input(nc_test_ini_awg31);
     char *argv[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32","--router-gateway","172.31.32.1"}; execute(argv,8,0);
@@ -1487,6 +1506,7 @@ const nc_test_case nc_cli_tests[]={
     {"cli","cpu_affinity_cli_accepts_bounded_owner_and_existing_workers",cpu_affinity_cli_accepts_bounded_owner_and_existing_workers},
     {"cli","cpu_affinity_cli_rejects_malformed_values_before_config",cpu_affinity_cli_rejects_malformed_values_before_config},
     {"cli","cpu_affinity_cli_requires_worker_modes_in_netplan",cpu_affinity_cli_requires_worker_modes_in_netplan},
+    {"cli","router_egress_ignores_the_address_prefix",router_egress_ignores_the_address_prefix},
     {"cli","router_egress_requires_exact_ipv4_source_and_single_profile",router_egress_requires_exact_ipv4_source_and_single_profile},
     {"cli","multi_profile_preflight",multi_profile_preflight},
     {"cli","packet8_cli_accepts_exact_selector_without_network_readiness",packet8_cli_accepts_exact_selector_without_network_readiness},

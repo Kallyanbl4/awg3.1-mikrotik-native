@@ -392,7 +392,9 @@
             :set plan [$waitCheck $probe $oldLogs "plan" $token]
             :set planAddress [$token $plan "address"]; :set planEndpoint [$token $plan "endpoint"]; :set planMTU [$token $plan "mtu"]
             :if ([$token $plan "allowed_default"] != "1") do={ $abort "В AllowedIPs нужен 0.0.0.0/0; туннель не изменён." }
-            :if ((($planAddress ~ "^[0-9.]+/32\$") != true) || (($planEndpoint ~ "^[0-9.]+:[0-9]+\$") != true)) do={ $abort "Нужны единственный IPv4 Address /32 и числовой IPv4 Endpoint." }
+            :if ((($planAddress ~ "^[0-9.]+/[0-9]+\$") != true) || (($planEndpoint ~ "^[0-9.]+:[0-9]+\$") != true)) do={ $abort "Нужны единственный IPv4 Address и числовой IPv4 Endpoint." }
+            # Префикс Address ни на что не влияет: на роутере адрес всегда назначается как /32.
+            :set planAddress ([:pick $planAddress 0 [:find $planAddress "/"]] . "/32")
             :local src [:toip [:pick $planAddress 0 [:find $planAddress "/"]]]
             :local server [:toip [:pick $planEndpoint 0 [:find $planEndpoint ":"]]]
             :local port [:tonum [:pick $planEndpoint ([:find $planEndpoint ":"] + 1) [:len $planEndpoint]]]

@@ -631,11 +631,13 @@ function generateCommands(config, input = {}, configLine) {
     throw new Error('Нужна проверенная строка awg1.');
   const addressText = String(config.interface.Address || '').trim();
   if (addressText.includes(',') || !/^[0-9.]+\/[0-9]+$/.test(addressText))
-    throw new Error('Для менеджера нужен единственный IPv4 Address /32.');
+    throw new Error('Для менеджера нужен единственный IPv4 Address.');
   const source = rCIDR(addressText, 'Address');
   const allowed = String(config.peer.AllowedIPs || '').split(',').map(s => s.trim());
-  if (source.bits !== 32 || !rUnicast(source.ip) || !allowed.some(cidr => /^0\.0\.0\.0\/0+$/.test(cidr)))
-    throw new Error('Для этой IPv4-политики нужен IPv4 Address unicast и AllowedIPs с 0.0.0.0/0.');
+  // The prefix has no effect: the router always assigns this address as /32.
+  if (!rUnicast(source.ip)) throw new Error('Address: нужен обычный IPv4-адрес.');
+  if (!allowed.some(cidr => /^0\.0\.0\.0\/0+$/.test(cidr)))
+    throw new Error('В AllowedIPs нужен 0.0.0.0/0.');
   const endpoint = /^([0-9.]+):([0-9]+)$/.exec(String(config.peer.Endpoint || ''));
   if (!endpoint || !rUnicast(rIPv4(endpoint[1], 'Endpoint')))
     throw new Error('Endpoint: нужен числовой IPv4 unicast и порт.');

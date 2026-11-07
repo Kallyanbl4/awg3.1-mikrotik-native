@@ -121,8 +121,10 @@ nc_status nc_netplan_validate(const nc_settings *s,const nc_netplan *p) {
             const nc_cidr *r=&s->allowed[i];
             any_allowed|=r->family==4 && !r->prefix && !memcmp(r->addr,any_ipv4,4);
         }
+        /* Address may be written as /24 and the like: the client only ever installs
+         * a host route for it and assigns nothing to TUN, so its prefix has no effect. */
         if (source->family!=4 || source->prefix!=32 || s->address_count!=1 ||
-            s->addresses[0].prefix!=32 || !same(source,&s->addresses[0]) ||
+            !same(source,&s->addresses[0]) ||
             !memcmp(source->addr,s->endpoint.ipv4,4) || !any_allowed ||
             p->router_gateway6.family || p->tun_writer_mode==NC_TUN_WRITER_UDP_PACKET8) return NC_INVALID;
     }
