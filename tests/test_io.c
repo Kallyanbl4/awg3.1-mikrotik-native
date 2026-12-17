@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fib_rules.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <linux/if_tun.h>
 #include <linux/rtnetlink.h>
 #include <linux/sock_diag.h>
@@ -16,9 +18,15 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <netinet/in.h>
 #include <netinet/udp.h>
 #include <sys/ioctl.h>
+#include <sys/uio.h>
+/* Real worker waits must bypass the owner doubles. libc selects ppoll on
+ * AArch64 and the correct timespec ABI on 32-bit musl. */
+#undef poll
+#undef clock_gettime
 /* Pipeline cold reports have two owner-disjoint roles and separate first/
  * steady stage lines. Preserve ordinary fixture bounds, and retain every
  * diagnostic field plus the existing EOF/truncation assertion when enabled. */
@@ -205,6 +213,63 @@ static void close_log(nc_linux *io,char *log,size_t cap) {
     rewind(capture); size_t n=fread(log,1,cap-1,capture); log[n]=0;
     NC_ASSERT(!ferror(capture) && feof(capture) && fclose(capture)==0);
 }
+/* A packet reserve between owner and tunnel scalars would reintroduce the
+ * multi-megabyte stride on every single-tunnel packet. The tunnel remains a
+ * real embedded object, with all owner packet storage after it. */
+_Static_assert(offsetof(nc_linux,tunnel)>offsetof(nc_linux,multi_cursor),
+    "owner scalars precede embedded tunnel");
+_Static_assert(offsetof(nc_linux,udp_sender)<offsetof(nc_linux,tunnel) &&
+    offsetof(nc_linux,tun_writer)<offsetof(nc_linux,tunnel) &&
+    offsetof(nc_linux,tun_writer2)<offsetof(nc_linux,tunnel),
+    "worker handles precede embedded tunnel");
+_Static_assert(offsetof(nc_linux_tunnel,rx_context)<offsetof(nc_linux_tunnel,tun_pending) &&
+    offsetof(nc_linux_tunnel,engine)<offsetof(nc_linux_tunnel,tun_pending) &&
+    offsetof(nc_linux_tunnel,pending)<offsetof(nc_linux_tunnel,tun_pending),
+    "tunnel scalars precede packet reserves");
+_Static_assert(offsetof(nc_linux_tunnel,udp_rx.large_used_mask)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.used)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.tail)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.next)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.count)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.reader_reserve)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.serial)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.lease)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.terminal)<offsetof(nc_linux_tunnel,udp_rx.control) &&
+    offsetof(nc_linux_tunnel,udp_rx.eagain)<offsetof(nc_linux_tunnel,udp_rx.control),
+    "RX cursors precede record metadata");
+_Static_assert(offsetof(nc_linux_tunnel,udp_rx.large_id)<offsetof(nc_linux_tunnel,udp_rx.data) &&
+    offsetof(nc_linux_tunnel,udp_rx.data)<offsetof(nc_linux_tunnel,tun_pending) &&
+    offsetof(nc_linux_tunnel,udp_rx.data)<offsetof(nc_linux_tunnel,tx) &&
+    offsetof(nc_linux_tunnel,udp_rx.data)<offsetof(nc_linux_tunnel,rx),
+    "RX arena follows metadata and precedes the remaining packet reserves");
+_Static_assert(offsetof(nc_linux,routes)>=offsetof(nc_linux,tunnel)+sizeof(nc_linux_tunnel) &&
+    offsetof(nc_linux,ip)>=offsetof(nc_linux,tunnel)+sizeof(nc_linux_tunnel) &&
+    offsetof(nc_linux,tun_vnet_write)>=offsetof(nc_linux,tunnel)+sizeof(nc_linux_tunnel),
+    "owner arrays follow embedded tunnel");
+static nc_linux *embedded_tunnel_io;
+static nc_engine *embedded_tunnel_engine;
+static bool embedded_tunnel_seen;
+static void embedded_tunnel_poll(unsigned number) {
+    (void)number;
+    NC_ASSERT(embedded_tunnel_io->tunnel.engine==embedded_tunnel_engine);
+    embedded_tunnel_seen=true;
+}
+static void embedded_tunnel_borrows_engine_during_run(void) {
+    nc_test_linux_reset();nc_settings s;nc_linux *io=opened(&s);
+    nc_linux_tunnel *t=&io->tunnel;
+    NC_ASSERT((uint8_t *)t>(uint8_t *)io &&
+        (uint8_t *)t+sizeof *t<=(uint8_t *)io+sizeof *io && !t->engine);
+    nc_crypto *crypto=NULL;nc_engine *engine=NULL;
+    NC_ASSERT(nc_crypto_new(&crypto)==NC_OK &&
+        nc_engine_new(crypto,&s,(nc_time){1000,1700000000,0},&engine)==NC_OK);
+    embedded_tunnel_io=io;embedded_tunnel_engine=engine;embedded_tunnel_seen=false;
+    nc_test_poll_script(1,embedded_tunnel_poll);char log[NC_TEST_LOOP_LOG_CAP(65536)];
+    NC_ASSERT(run_log(io,engine,log,sizeof log)==0 && embedded_tunnel_seen &&
+        t==&io->tunnel && !t->engine);
+    nc_linux_close(io);nc_engine_free(engine);nc_crypto_free(crypto);
+    embedded_tunnel_io=NULL;embedded_tunnel_engine=NULL;
+    NC_ASSERT(!nc_test_open_fds());
+}
 /* Missing the final query, reading a foreign link, or querying before route
  * rollback must fail these tests. Values are independent kernel fixtures. */
 static const uint64_t tun_snapshot_values[8]={4294967297ULL,4294967298ULL,4294967299ULL,
@@ -230,7 +295,7 @@ static void own_tun_txqlen1024_applied_and_read_before_routes(void) {
         }
         if (!strcmp(r->name,"link-ack")) ack=i;
         if (!strcmp(r->name,"ioctl") && r->flags==SIOCGIFTXQLEN) {
-            readback=i; ++readbacks; NC_ASSERT(r->fd==io->udp && !strcmp((const char *)r->data,"ncawg0") && r->arg==1024);
+            readback=i; ++readbacks; NC_ASSERT(r->fd==io->tunnel.udp && !strcmp((const char *)r->data,"ncawg0") && r->arg==1024);
         }
         if (!strcmp(r->name,"netlink") && r->arg==RTM_NEWROUTE && !first_route) first_route=i;
     }
@@ -346,10 +411,13 @@ static void own_tun_snapshot_preserves_runtime_rows_and_exit_result(void) {
     nc_crypto *c=NULL; nc_engine *e=NULL; NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
     char log[NC_TEST_LOOP_LOG_CAP(8192)],tail[NC_TEST_LOOP_LOG_CAP(2048)]; int code=run_log(io,e,log,sizeof log); NC_ASSERT(code==0);
     unsigned rows=0; const char *p=log; while ((p=strstr(p,"io_diag "))) { ++rows; p+=8; }
-    /* Original runtime rows (15), service availability (1), and the flow
-     * schema (status + five outcomes + pending = 7). run_log asserts EOF,
-     * so the fixed 8192-byte capture must contain every complete row. */
-    NC_ASSERT(rows==23 && !strstr(log,"tun_stats_ok"));
+    /* Original runtime rows (18, including the writer reload counters and
+     * the split summary), service availability (1), and the flow schema
+     * (status + five outcomes + pending = 7). run_log asserts EOF, so the
+     * fixed 8192-byte capture must contain every complete row. */
+    NC_ASSERT(rows==26 && !strstr(log,"tun_stats_ok"));
+    NC_ASSERT(!diagnostic(log,"tun_writer_head_reloads") && !diagnostic(log,"tun_writer_depth_reloads") &&
+        !diagnostic(log,"tun_writer_probe_full") && !diagnostic(log,"tun_writer2_probe_full"));
     NC_ASSERT(diagnostic(log,"udp_service_diag_enabled")==1 && diagnostic(log,"udp_service_clock_available")==1 &&
         diagnostic(log,"udp_service_mem_available")==1);
     NC_ASSERT(!diagnostic(log,"udp_flow_enabled") && !diagnostic(log,"udp_flow_complete") &&
@@ -391,12 +459,12 @@ static void batch_backpressure_hook(unsigned n) {
     if (n==2 || n==3) {
         const nc_test_call *p=&nc_test_journal[nc_test_journal_count-1];
         NC_ASSERT(!strcmp(p->name,"poll") && p->arg>0 && nc_test_tun_writes()==1);
-        NC_ASSERT(batch_backpressure_io->tun_pending_len==24 && batch_backpressure_io->udp_rx.next==1 && batch_backpressure_io->udp_rx.count==packed_burst_count);
-        NC_ASSERT(!memcmp(batch_backpressure_io->tun_pending, (uint8_t[]){0x45},1));
-        NC_ASSERT(!nc_test_rx_available() && batch_backpressure_io->udp_diag.refill.count==1);
+        NC_ASSERT(batch_backpressure_io->tunnel.tun_pending_len==24 && batch_backpressure_io->tunnel.udp_rx.next==1 && batch_backpressure_io->tunnel.udp_rx.count==packed_burst_count);
+        NC_ASSERT(!memcmp(batch_backpressure_io->tunnel.tun_pending, (uint8_t[]){0x45},1));
+        NC_ASSERT(!nc_test_rx_available() && batch_backpressure_io->tunnel.udp_diag.refill.count==1);
         for (unsigned i=1;i<packed_burst_count;++i) {
-            size_t start=batch_backpressure_io->udp_rx.start[i];
-            NC_ASSERT(!memcmp(batch_backpressure_io->udp_rx.data+start,packed_cipher[i],packed_cipher_len[i]));
+            size_t start=batch_backpressure_io->tunnel.udp_rx.start[i];
+            NC_ASSERT(!memcmp(batch_backpressure_io->tunnel.udp_rx.data+start,packed_cipher[i],packed_cipher_len[i]));
         }
     }
     if (n==2) nc_test_poll_ready(0,0);
@@ -434,9 +502,9 @@ static void prefetched_burst_survives_tun_again_without_udp_readiness(void) {
     NC_ASSERT(writes==packed_burst_count+1 && nc_test_calls("sendto")==17);
     /* Each admitted loop turn now checks the kernel before RX8. Neither
      * non-writable TUN poll creates a receive or splits its blocked interval. */
-    NC_ASSERT(io->udp_diag.refill.count==io->udp_diag.rx8.count && io->udp_diag.rx8.count>1 &&
-        io->udp_diag.gaps[NC_UDP_ACTIVE].count>0 && io->udp_diag.gaps[NC_UDP_IDLE].count>0 &&
-        io->udp_diag.gaps[NC_UDP_TUN_BLOCKED].count==1 && io->udp_diag.gaps[NC_UDP_TUN_BLOCKED].total_ns>0);
+    NC_ASSERT(io->tunnel.udp_diag.refill.count==io->tunnel.udp_diag.rx8.count && io->tunnel.udp_diag.rx8.count>1 &&
+        io->tunnel.udp_diag.gaps[NC_UDP_ACTIVE].count>0 && io->tunnel.udp_diag.gaps[NC_UDP_IDLE].count>0 &&
+        io->tunnel.udp_diag.gaps[NC_UDP_TUN_BLOCKED].count==1 && io->tunnel.udp_diag.gaps[NC_UDP_TUN_BLOCKED].total_ns>0);
 
     nc_stats st; nc_engine_stats(b,&st); NC_ASSERT(st.rx==before.rx+packed_burst_count && st.endpoint.port==19000+packed_burst_count-1 && io->tun_write_again==1 && !io->drops);
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(io); batch_backpressure_io=NULL; NC_ASSERT(!nc_test_open_fds());
@@ -456,8 +524,8 @@ static void gro_backpressure_hook(unsigned n) {
     if (n==2 || n==3) {
         const nc_test_call *p=&nc_test_journal[nc_test_journal_count-1];
         NC_ASSERT(!strcmp(p->name,"poll") && p->arg>0 && nc_test_tun_writes()==1);
-        NC_ASSERT(gro_backpressure_io->tun_pending_len==24 && gro_backpressure_io->udp_rx.offset[0]==gro_backpressure_segment);
-        NC_ASSERT(gro_backpressure_io->udp_rx.next==0 && gro_backpressure_io->udp_rx.count==1 && nc_test_calls("recvmmsg")==1);
+        NC_ASSERT(gro_backpressure_io->tunnel.tun_pending_len==24 && gro_backpressure_io->tunnel.udp_rx.offset[0]==gro_backpressure_segment);
+        NC_ASSERT(gro_backpressure_io->tunnel.udp_rx.next==0 && gro_backpressure_io->tunnel.udp_rx.count==1 && nc_test_calls("recvmmsg")==1);
     }
     if (n==2) nc_test_poll_ready(0,0);
     if (n==3) nc_test_poll_ready(0,POLLOUT);
@@ -496,24 +564,30 @@ static void gro_transport_burst_retries_tun_and_drains_without_udp_readiness(voi
 static void zero_bytes(const void *data,size_t n) {
     const uint8_t *p=data; for (size_t i=0;i<n;++i) NC_ASSERT(!p[i]);
 }
+static void filled_bytes(const void *data,size_t n,uint8_t value) {
+    const uint8_t *p=data; for (size_t i=0;i<n;++i) NC_ASSERT(p[i]==value);
+}
+static void rx_arena_released(const nc_linux *io) {
+    NC_ASSERT(!io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask && !io->tunnel.udp_rx.lease.owner);
+}
 static void batch_metadata_zero(nc_linux *io,unsigned first) {
     for (unsigned i=first;i<NC_LINUX_RX_RECORDS;++i) {
-        zero_bytes(&io->udp_rx.from[i],sizeof io->udp_rx.from[i]);
-        zero_bytes(io->udp_rx.control[i].bytes,sizeof io->udp_rx.control[i].bytes);
-        const struct mmsghdr *m=&io->udp_rx.messages[i];
+        zero_bytes(&io->tunnel.udp_rx.from[i],sizeof io->tunnel.udp_rx.from[i]);
+        zero_bytes(io->tunnel.udp_rx.control[i].bytes,sizeof io->tunnel.udp_rx.control[i].bytes);
+        const struct mmsghdr *m=&io->tunnel.udp_rx.messages[i];
         NC_ASSERT(!m->msg_len && !m->msg_hdr.msg_flags && !m->msg_hdr.msg_namelen && !m->msg_hdr.msg_controllen);
-        NC_ASSERT(!io->udp_rx.offset[i] && !io->udp_rx.segment[i]);
-        if (io->udp_rx_layout==NC_UDP_RX_SPLIT2K) {
-            NC_ASSERT(io->udp_rx.large_id[i]==UINT8_MAX);
-            NC_ASSERT(io->udp_rx.split_vectors[i][0].iov_base==io->udp_rx.data+(size_t)i*2048 && io->udp_rx.split_vectors[i][0].iov_len==2048);
-            NC_ASSERT(io->udp_rx.split_vectors[i][1].iov_base==io->udp_rx.data+1048576+2048 && io->udp_rx.split_vectors[i][1].iov_len==63488);
-            NC_ASSERT(m->msg_hdr.msg_iov==io->udp_rx.split_vectors[i] && m->msg_hdr.msg_iovlen==2);
+        NC_ASSERT(!io->tunnel.udp_rx.offset[i] && !io->tunnel.udp_rx.segment[i]);
+        if (io->tunnel.udp_rx_layout==NC_UDP_RX_SPLIT2K) {
+            NC_ASSERT(io->tunnel.udp_rx.large_id[i]==UINT8_MAX);
+            NC_ASSERT(io->tunnel.udp_rx.split_vectors[i][0].iov_base==io->tunnel.udp_rx.data+(size_t)i*2048 && io->tunnel.udp_rx.split_vectors[i][0].iov_len==2048);
+            NC_ASSERT(io->tunnel.udp_rx.split_vectors[i][1].iov_base==io->tunnel.udp_rx.data+1048576+2048 && io->tunnel.udp_rx.split_vectors[i][1].iov_len==63488);
+            NC_ASSERT(m->msg_hdr.msg_iov==io->tunnel.udp_rx.split_vectors[i] && m->msg_hdr.msg_iovlen==2);
         } else {
-            NC_ASSERT(io->udp_rx.vectors[i].iov_base==io->udp_rx.data && io->udp_rx.vectors[i].iov_len==NC_LINUX_AGGREGATE_MAX);
-            NC_ASSERT(m->msg_hdr.msg_iov==&io->udp_rx.vectors[i] && m->msg_hdr.msg_iovlen==1);
+            NC_ASSERT(io->tunnel.udp_rx.vectors[i].iov_base==io->tunnel.udp_rx.data && io->tunnel.udp_rx.vectors[i].iov_len==NC_LINUX_AGGREGATE_MAX);
+            NC_ASSERT(m->msg_hdr.msg_iov==&io->tunnel.udp_rx.vectors[i] && m->msg_hdr.msg_iovlen==1);
         }
-        NC_ASSERT(m->msg_hdr.msg_name==&io->udp_rx.from[i]);
-        NC_ASSERT(m->msg_hdr.msg_control==io->udp_rx.control[i].bytes);
+        NC_ASSERT(m->msg_hdr.msg_name==&io->tunnel.udp_rx.from[i]);
+        NC_ASSERT(m->msg_hdr.msg_control==io->tunnel.udp_rx.control[i].bytes);
     }
 }
 /* Mutation caught: ignoring per-message sockaddr, reordering FIFO, reading
@@ -522,7 +596,7 @@ static void batch_preserves_each_endpoint_bytes_and_partial_refill(void) {
     const unsigned counts[]={1,31,32,33,64},calls[]={1,1,2,2,3};
     for (unsigned mode=0;mode<5;++mode) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
-        (io->udp_rx.data)[2097151]=0xa5;
+        (io->tunnel.udp_rx.data)[2097151]=0xa5;
         uint8_t packets[64][80],bytes[96]; nc_endpoint peers[64];
         for (unsigned i=0;i<counts[mode];++i) {
             memset(packets[i],(int)(i+1),sizeof packets[i]); peers[i]=s.endpoint;
@@ -531,18 +605,18 @@ static void batch_preserves_each_endpoint_bytes_and_partial_refill(void) {
         }
         for (unsigned i=0;i<counts[mode];++i) {
             memset(bytes,0xa5,sizeof bytes); nc_buf out={bytes,sizeof bytes,88}; nc_endpoint from={0};
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==13+i%17);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==13+i%17);
             NC_ASSERT(!memcmp(bytes,packets[i],out.len) && !memcmp(&from,&peers[i],sizeof from));
-            zero_bytes(io->udp_rx.data+i*64,out.len);
+            NC_ASSERT(!memcmp(io->tunnel.udp_rx.data+i*64,packets[i],out.len));
             /* The kernel filled only the reported slots; the rest carry no
              * retained message metadata and their payload was never touched. */
-            batch_metadata_zero(io,io->udp_rx.count);
+            batch_metadata_zero(io,io->tunnel.udp_rx.count);
         }
         NC_ASSERT(nc_test_calls("recvmmsg")==calls[mode]);
         nc_buf out={bytes,sizeof bytes,88}; nc_endpoint from=s.endpoint;
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !out.len && !memcmp(&from,&s.endpoint,sizeof from));
-        NC_ASSERT(!nc_udp_buffered(io)); batch_metadata_zero(io,0);
-        NC_ASSERT((io->udp_rx.data)[2097151]==0xa5);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !out.len && !memcmp(&from,&s.endpoint,sizeof from));
+        NC_ASSERT(!nc_udp_buffered(&io->tunnel)); batch_metadata_zero(io,0);
+        NC_ASSERT((io->tunnel.udp_rx.data)[2097151]==0xa5);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -562,7 +636,7 @@ static void batch_rejects_individual_malformed_messages_without_publication(void
     for (unsigned i=0;i<11;++i) {
         memset(bytes,0xa5,sizeof bytes); size_t cap=i==9 ? 8 : 65507;
         nc_buf out={bytes,cap,77}; nc_endpoint from=s.endpoint;
-        nc_status status=nc_udp_receive(io,&out,&from);
+        nc_status status=nc_udp_receive(io,&io->tunnel,&out,&from);
         if (i==0 || i==10) {
             NC_ASSERT(status==NC_OK && out.len==17 && from.port==9000+i && !memcmp(bytes,source,17));
         } else {
@@ -571,8 +645,8 @@ static void batch_rejects_individual_malformed_messages_without_publication(void
             zero_bytes(bytes,dirty); for (size_t j=dirty;j<sizeof bytes;++j) NC_ASSERT(bytes[j]==0xa5);
         }
     }
-    NC_ASSERT(nc_udp_receive(io,&(nc_buf){bytes,65507,0},&(nc_endpoint){0})==NC_AGAIN && nc_test_calls("recvmmsg")==1 && !nc_udp_buffered(io));
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&(nc_buf){bytes,65507,0},&(nc_endpoint){0})==NC_AGAIN && nc_test_calls("recvmmsg")==1 && !nc_udp_buffered(&io->tunnel));
+    rx_arena_released(io); batch_metadata_zero(io,0);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Mutation caught: treating ENOSYS/errors as empty success, retrying forever,
@@ -581,25 +655,25 @@ static void batch_error_contract_is_bounded_and_cancels_unknown_count(void) {
     const int errors[]={EAGAIN,EINTR,EIO,ENOSYS};
     for (unsigned mode=0;mode<6;++mode) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
-        memset(io->udp_rx.data,0xa5,sizeof io->udp_rx.data);
+        memset(io->tunnel.udp_rx.data,0xa5,sizeof io->tunnel.udp_rx.data);
         if (mode<4) nc_test_syscall_fail("recvmmsg",errors[mode],1);
         else nc_test_batch_result(mode==4 ? 0 : 33);
         uint8_t bytes[32]; memset(bytes,0xa5,sizeof bytes); nc_buf out={bytes,sizeof bytes,9}; nc_endpoint from=s.endpoint;
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==(mode<2 ? NC_AGAIN : NC_SYS) && !out.len);
-        NC_ASSERT(!memcmp(&from,&s.endpoint,sizeof from) && bytes[0]==0xa5 && !nc_udp_buffered(io));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==(mode<2 ? NC_AGAIN : NC_SYS) && !out.len);
+        NC_ASSERT(!memcmp(&from,&s.endpoint,sizeof from) && bytes[0]==0xa5 && !nc_udp_buffered(&io->tunnel));
         NC_ASSERT(nc_test_calls("recvmmsg")==1); batch_metadata_zero(io,0);
-        if (mode>=4) zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data);
+        if (mode>=4) zero_bytes(io->tunnel.udp_rx.data,sizeof io->tunnel.udp_rx.data);
         else for (unsigned i=0;i<32;++i) {
-            NC_ASSERT(io->udp_rx.data[i*65536]==0xa5 && io->udp_rx.data[i*65536+NC_LINUX_WIRE_MAX-1]==0xa5);
+            NC_ASSERT(io->tunnel.udp_rx.data[i*65536]==0xa5 && io->tunnel.udp_rx.data[i*65536+NC_LINUX_WIRE_MAX-1]==0xa5);
         }
         nc_test_syscall_fail(NULL,0,0);
         uint8_t packet[5]={1,2,3,4,5}; nc_test_rx((nc_span){packet,5},s.endpoint,0);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==5 && !memcmp(bytes,packet,5));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==5 && !memcmp(bytes,packet,5));
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
 /* Mutation caught: clearing the old batch before new-first setup succeeds,
- * retaining old-socket ciphertext after success, or changing its destinations. */
+ * retaining old-socket ownership after success, or changing its destinations. */
 static void batch_rebind_is_atomic_with_retained_rx_tun_and_tx(void) {
     for (unsigned failed=0;failed<2;++failed) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
@@ -609,30 +683,30 @@ static void batch_rebind_is_atomic_with_retained_rx_tun_and_tx(void) {
             nc_test_rx((nc_span){packets[i],23},peers[i],0);
         }
         nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==23 && from.port==8000);
-        NC_ASSERT(nc_udp_buffered(io) && io->udp_rx.count==4 && io->udp_rx.next==1);
-        memset(io->tx,0x91,19); memset(io->tun_pending,0x92,24);
-        io->pending=io->writable=true; io->pending_len=19; io->tun_pending_len=24;
-        io->pending_to=peers[1]; io->cookie_to=peers[2]; io->cookie_associated=true;
-        int old=io->udp; uint64_t generation=io->generation;
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==23 && from.port==8000);
+        NC_ASSERT(nc_udp_buffered(&io->tunnel) && io->tunnel.udp_rx.count==4 && io->tunnel.udp_rx.next==1);
+        memset(io->tunnel.tx,0x91,19); memset(io->tunnel.tun_pending,0x92,24);
+        io->tunnel.pending=io->tunnel.writable=true; io->tunnel.pending_len=19; io->tunnel.tun_pending_len=24;
+        io->tunnel.pending_to=peers[1]; io->tunnel.cookie_to=peers[2]; io->tunnel.cookie_associated=true;
+        int old=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
         if (failed) nc_test_syscall_fail("bind",EIO,1);
-        NC_ASSERT(nc_udp_rebind(io)==(failed ? NC_SYS : NC_OK));
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==(failed ? NC_SYS : NC_OK));
         if (failed) {
-            NC_ASSERT(io->udp==old && io->generation==generation && io->pending && io->writable);
-            NC_ASSERT(io->pending_len==19 && io->tun_pending_len==24 && io->cookie_associated);
-            for (unsigned i=0;i<19;++i) NC_ASSERT(io->tx[i]==0x91);
-            for (unsigned i=0;i<24;++i) NC_ASSERT(io->tun_pending[i]==0x92);
-            NC_ASSERT(io->pending_to.port==8001 && io->cookie_to.port==8002);
+            NC_ASSERT(io->tunnel.udp==old && io->tunnel.generation==generation && io->tunnel.pending && io->tunnel.writable);
+            NC_ASSERT(io->tunnel.pending_len==19 && io->tunnel.tun_pending_len==24 && io->tunnel.cookie_associated);
+            for (unsigned i=0;i<19;++i) NC_ASSERT(io->tunnel.tx[i]==0x91);
+            for (unsigned i=0;i<24;++i) NC_ASSERT(io->tunnel.tun_pending[i]==0x92);
+            NC_ASSERT(io->tunnel.pending_to.port==8001 && io->tunnel.cookie_to.port==8002);
             for (unsigned i=1;i<4;++i) {
-                NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==23 && from.port==8000+i && !memcmp(bytes,packets[i],23));
+                NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==23 && from.port==8000+i && !memcmp(bytes,packets[i],23));
             }
         } else {
-            NC_ASSERT(io->udp!=old && io->generation==generation+1 && !nc_udp_buffered(io));
-            NC_ASSERT(!io->udp_rx.next && !io->udp_rx.count && !io->pending && !io->writable && !io->cookie_associated);
-            NC_ASSERT(!io->pending_len && !io->tun_pending_len); zero_bytes(io->tx,19); zero_bytes(io->tun_pending,24);
-            zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+            NC_ASSERT(io->tunnel.udp!=old && io->tunnel.generation==generation+1 && !nc_udp_buffered(&io->tunnel));
+            NC_ASSERT(!io->tunnel.udp_rx.next && !io->tunnel.udp_rx.count && !io->tunnel.pending && !io->tunnel.writable && !io->tunnel.cookie_associated);
+            NC_ASSERT(!io->tunnel.pending_len && !io->tunnel.tun_pending_len); filled_bytes(io->tunnel.tx,19,0x91); zero_bytes(io->tunnel.tun_pending,24);
+            rx_arena_released(io); batch_metadata_zero(io,0);
             uint8_t fresh[]={9,8,7}; nc_test_rx((nc_span){fresh,3},s.endpoint,0);
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==3 && !memcmp(bytes,fresh,3) && from.port==s.endpoint.port);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==3 && !memcmp(bytes,fresh,3) && from.port==s.endpoint.port);
         }
         nc_linux_pending_clear(io); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
@@ -642,7 +716,7 @@ static unsigned batch_lifecycle_mode;
 static void batch_lifecycle_hook(unsigned n) {
     if (n!=1) return;
     const nc_test_call *p=&nc_test_journal[nc_test_journal_count-1];
-    NC_ASSERT(!strcmp(p->name,"poll") && p->arg==0 && nc_udp_buffered(batch_lifecycle_io));
+    NC_ASSERT(!strcmp(p->name,"poll") && p->arg==0 && nc_udp_buffered(&batch_lifecycle_io->tunnel));
     if (batch_lifecycle_mode==1) nc_test_syscall_fail("poll",EIO,1);
     if (batch_lifecycle_mode==2) nc_test_syscall_fail("clock_gettime",EIO,1);
     if (batch_lifecycle_mode==3) nc_test_poll_fault(POLLERR);
@@ -665,7 +739,7 @@ static void batch_loop_services_buffered_data_and_cancels_on_exit(void) {
         }
         /* The caller already took packet0; the kernel queue is now empty. */
         nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-        NC_ASSERT(nc_udp_receive(batch_lifecycle_io,&out,&from)==NC_OK && nc_udp_buffered(batch_lifecycle_io));
+        NC_ASSERT(nc_udp_receive(batch_lifecycle_io,&batch_lifecycle_io->tunnel,&out,&from)==NC_OK && nc_udp_buffered(&batch_lifecycle_io->tunnel));
         nc_stats before; nc_engine_stats(b,&before);
         unsigned receive_calls=nc_test_calls("recvmmsg");
         nc_test_poll_ready(0,0); nc_test_poll_script(batch_lifecycle_mode ? 1 : 0,batch_lifecycle_hook);
@@ -679,27 +753,27 @@ static void batch_loop_services_buffered_data_and_cancels_on_exit(void) {
         }
         NC_ASSERT(writes==(batch_lifecycle_mode==4 ? 2 : 0));
         nc_stats st; nc_engine_stats(b,&st); NC_ASSERT(st.rx==before.rx+writes);
-        NC_ASSERT(!nc_udp_buffered(batch_lifecycle_io) && !batch_lifecycle_io->udp_rx.next && !batch_lifecycle_io->udp_rx.count);
-        zero_bytes(batch_lifecycle_io->udp_rx.data,sizeof batch_lifecycle_io->udp_rx.data); batch_metadata_zero(batch_lifecycle_io,0);
+        NC_ASSERT(!nc_udp_buffered(&batch_lifecycle_io->tunnel) && !batch_lifecycle_io->tunnel.udp_rx.next && !batch_lifecycle_io->tunnel.udp_rx.count);
+        rx_arena_released(batch_lifecycle_io); batch_metadata_zero(batch_lifecycle_io,0);
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(batch_lifecycle_io); batch_lifecycle_io=NULL;
         NC_ASSERT(!nc_test_open_fds());
     }
 }
 /* Mutation caught: silently lowering the wire bound for batching, allowing
- * writes past a slot, allocating on refill, or failing to wipe a full batch. */
+ * writes past a slot, allocating on refill, or retaining batch ownership. */
 static void batch_accepts_full_wire_bound_with_fixed_storage(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
-    NC_ASSERT(!nc_udp_buffered(io) && !io->udp_rx.next && !io->udp_rx.count); batch_metadata_zero(io,0);
+    NC_ASSERT(!nc_udp_buffered(&io->tunnel) && !io->tunnel.udp_rx.next && !io->tunnel.udp_rx.count); batch_metadata_zero(io,0);
     uint8_t source[65507],bytes[65509]; memset(source,0x69,sizeof source);
     for (unsigned i=0;i<32;++i) nc_test_rx((nc_span){source,sizeof source},s.endpoint,0);
-    void *reserve=io->udp_rx.data;
+    void *reserve=io->tunnel.udp_rx.data;
     for (unsigned i=0;i<32;++i) {
         memset(bytes,0xa5,sizeof bytes); nc_buf out={bytes,65507,0}; nc_endpoint from={0};
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==65507 && !memcmp(bytes,source,65507));
-        NC_ASSERT(bytes[65507]==0xa5 && bytes[65508]==0xa5 && from.port==s.endpoint.port && reserve==io->udp_rx.data);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==65507 && !memcmp(bytes,source,65507));
+        NC_ASSERT(bytes[65507]==0xa5 && bytes[65508]==0xa5 && from.port==s.endpoint.port && reserve==io->tunnel.udp_rx.data);
     }
-    NC_ASSERT(nc_udp_receive(io,&(nc_buf){bytes,65507,0},&(nc_endpoint){0})==NC_AGAIN && nc_test_calls("recvmmsg")==1 && !nc_udp_buffered(io));
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&(nc_buf){bytes,65507,0},&(nc_endpoint){0})==NC_AGAIN && nc_test_calls("recvmmsg")==1 && !nc_udp_buffered(&io->tunnel));
+    rx_arena_released(io); batch_metadata_zero(io,0);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static nc_linux *batch_budget_io;
@@ -708,11 +782,11 @@ static uint64_t batch_budget_previous_rejects;
 static void batch_budget_hook(unsigned n) {
     unsigned sends=nc_test_calls("sendto");
     NC_ASSERT(sends-batch_budget_previous_sends<=8); batch_budget_previous_sends=sends;
-    NC_ASSERT(batch_budget_io->engine_rx_rejects-batch_budget_previous_rejects<=8);
-    batch_budget_previous_rejects=batch_budget_io->engine_rx_rejects;
-    if (n==2) { NC_ASSERT(batch_budget_io->engine_rx_rejects==8 && sends==8 && nc_test_calls("recvmmsg")==4); nc_test_poll_ready(0,0); }
-    if (n==3) NC_ASSERT(batch_budget_io->engine_rx_rejects==16 && sends==16);
-    if (n==4) NC_ASSERT(batch_budget_io->engine_rx_rejects==24 && sends==17);
+    NC_ASSERT(batch_budget_io->tunnel.engine_rx_rejects-batch_budget_previous_rejects<=8);
+    batch_budget_previous_rejects=batch_budget_io->tunnel.engine_rx_rejects;
+    if (n==2) { NC_ASSERT(batch_budget_io->tunnel.engine_rx_rejects==8 && sends==8 && nc_test_calls("recvmmsg")==4); nc_test_poll_ready(0,0); }
+    if (n==3) NC_ASSERT(batch_budget_io->tunnel.engine_rx_rejects==16 && sends==16);
+    if (n==4) NC_ASSERT(batch_budget_io->tunnel.engine_rx_rejects==24 && sends==17);
 }
 /* Mutation caught: draining all available UDP instead of the RX8 budget,
  * charging the budget per syscall, or exceeding eight actual sends per tick. */
@@ -726,7 +800,7 @@ static void batch_preserves_rx8_and_tx8_fairness(void) {
     for (unsigned i=0;i<96;++i) nc_test_rx((nc_span){bad,sizeof bad},nc_test_source,0);
     for (unsigned i=0;i<17;++i) NC_ASSERT(nc_engine_enqueue(b,(nc_span){reply,24},now)==NC_OK);
     batch_budget_previous_sends=0; batch_budget_previous_rejects=0; nc_test_poll_script(13,batch_budget_hook);
-    NC_ASSERT(nc_linux_run(batch_budget_io,b)==0 && nc_test_calls("sendto")==17 && batch_budget_io->engine_rx_rejects==96);
+    NC_ASSERT(nc_linux_run(batch_budget_io,b)==0 && nc_test_calls("sendto")==17 && batch_budget_io->tunnel.engine_rx_rejects==96);
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(batch_budget_io); batch_budget_io=NULL;
     NC_ASSERT(!nc_test_open_fds());
 }
@@ -735,9 +809,9 @@ static void socket_accounting_reports_numeric_values_and_retired_drops(void) {
     NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
     int rcv=524288,snd=131072; uint32_t mem[SK_MEMINFO_VARS]={101,524288,202,131072,303,404,505,606,7};
     nc_test_socket_option(SO_RCVBUF,&rcv,sizeof rcv,0); nc_test_socket_option(SO_SNDBUF,&snd,sizeof snd,0);
-    nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0); NC_ASSERT(nc_udp_rebind(io)==NC_OK);
+    nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0); NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
     mem[SK_MEMINFO_DROPS]=11; nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io)==NC_SYS);
+    nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS);
     nc_test_poll_script(0,NULL); char log[NC_TEST_LOOP_LOG_CAP(8192)]; NC_ASSERT(run_log(io,e,log,sizeof log)==0);
     NC_ASSERT(diagnostic(log,"udp_rcvbuf_ok")==1 && diagnostic(log,"udp_sndbuf_ok")==1 && diagnostic(log,"udp_mem_ok")==1);
     NC_ASSERT(diagnostic(log,"udp_rcvbuf")==524288 && diagnostic(log,"udp_sndbuf")==131072);
@@ -772,7 +846,7 @@ static void socket_accounting_unavailable_is_explicit_and_nonfatal(void) {
         nc_test_socket_option(SO_MEMINFO,mem,mode==2 ? sizeof mem : sizeof mem-8,mode==0 ? ENOPROTOOPT : 0);
         if (mode==3) {
             int valid=2097152; nc_test_socket_option(SO_RCVBUF,&valid,sizeof valid,0);
-            NC_ASSERT(nc_udp_rebind(io)==NC_OK);
+            NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
             nc_test_socket_option(SO_RCVBUF,bad,sizeof bad[0],0);
             nc_test_socket_option(SO_MEMINFO,mem,sizeof mem-4,0);
         }
@@ -791,9 +865,9 @@ static void runtime_boundary_counters_separate_losses_and_tx_yields(void) {
         nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},.router_gateway4={4,{172,31,32,1}}};
         nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&sb,&p,&io)==NC_OK);
         if (saturated) {
-            io->drops=io->tx_budget_yields=io->tx_backlog_polls=UINT64_MAX-1;
-            io->tun_read_again=io->tun_write_again=io->engine_rx_rejects=UINT64_MAX;
-            io->udp_retired_drops=UINT64_MAX-5;
+            io->drops=io->tunnel.tx_budget_yields=io->tunnel.tx_backlog_polls=UINT64_MAX-1;
+            io->tun_read_again=io->tun_write_again=io->tunnel.engine_rx_rejects=UINT64_MAX;
+            io->tunnel.udp_retired_drops=UINT64_MAX-5;
         }
         uint8_t packet[24],bytes[1600],bad[3]={0}; nc_test_ip4(packet,true); nc_buf wire={bytes,sizeof bytes,0}; nc_kind k;
         NC_ASSERT(nc_engine_enqueue(a,(nc_span){packet,24},now)==NC_OK && nc_engine_next(a,now,&wire,&k)==NC_OK);
@@ -862,21 +936,21 @@ static uint8_t tun_lifecycle_packet[24];
 static void tun_lifecycle_hook(unsigned n) {
     if (n!=2) return;
     nc_linux *io=tun_lifecycle_io;
-    NC_ASSERT(io->tun_pending_len==24 && !memcmp(io->tun_pending,tun_lifecycle_packet,24));
+    NC_ASSERT(io->tunnel.tun_pending_len==24 && !memcmp(io->tunnel.tun_pending,tun_lifecycle_packet,24));
     clean_prefix_only(io->ip,24,sizeof io->ip);
     if (tun_lifecycle_mode==1) nc_test_syscall_fail("poll",EIO,1);
     if (tun_lifecycle_mode==2) nc_test_send_short(true);
     if (tun_lifecycle_mode==3) nc_test_syscall_fail("write",EIO,1);
     if (tun_lifecycle_mode==4 || tun_lifecycle_mode==5) {
-        int old=io->udp; uint64_t generation=io->generation;
+        int old=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
         if (tun_lifecycle_mode==5) nc_test_syscall_fail("bind",EIO,1);
-        NC_ASSERT(nc_udp_rebind(io)==(tun_lifecycle_mode==4 ? NC_OK : NC_SYS));
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==(tun_lifecycle_mode==4 ? NC_OK : NC_SYS));
         if (tun_lifecycle_mode==4) {
-            NC_ASSERT(io->udp!=old && io->generation==generation+1 && !io->tun_pending_len);
-            clean_prefix_only(io->tun_pending,24,sizeof io->tun_pending);
+            NC_ASSERT(io->tunnel.udp!=old && io->tunnel.generation==generation+1 && !io->tunnel.tun_pending_len);
+            clean_prefix_only(io->tunnel.tun_pending,24,sizeof io->tunnel.tun_pending);
         } else {
-            NC_ASSERT(io->udp==old && io->generation==generation && io->tun_pending_len==24);
-            NC_ASSERT(!memcmp(io->tun_pending,tun_lifecycle_packet,24));
+            NC_ASSERT(io->tunnel.udp==old && io->tunnel.generation==generation && io->tunnel.tun_pending_len==24);
+            NC_ASSERT(!memcmp(io->tunnel.tun_pending,tun_lifecycle_packet,24));
             nc_test_syscall_fail(NULL,0,0);
         }
     }
@@ -889,15 +963,15 @@ static void tun_pending_signal_error_rebind_cleanup(void) {
         nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},.router_gateway4={4,{172,31,32,1}}};
         NC_ASSERT(nc_linux_open(&sb,&p,&tun_lifecycle_io)==NC_OK);
         memset(tun_lifecycle_io->ip,0xa5,sizeof tun_lifecycle_io->ip);
-        memset(tun_lifecycle_io->tun_pending,0xa5,sizeof tun_lifecycle_io->tun_pending);
+        memset(tun_lifecycle_io->tunnel.tun_pending,0xa5,sizeof tun_lifecycle_io->tunnel.tun_pending);
         uint8_t bytes[1600]; nc_test_ip4(tun_lifecycle_packet,true); nc_buf wire={bytes,sizeof bytes,0}; nc_kind k;
         NC_ASSERT(nc_engine_enqueue(a,(nc_span){tun_lifecycle_packet,24},now)==NC_OK && nc_engine_next(a,now,&wire,&k)==NC_OK);
         nc_engine_sent(a,NC_OK,now); nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);
         nc_test_syscall_fail("write",EAGAIN,1); nc_test_poll_script(tun_lifecycle_mode==0 ? 1 : 2,tun_lifecycle_hook);
         bool error=tun_lifecycle_mode>=1 && tun_lifecycle_mode<=3;
         NC_ASSERT(nc_linux_run(tun_lifecycle_io,b)==(error ? 1 : 0));
-        NC_ASSERT(!tun_lifecycle_io->tun_pending_len && !tun_lifecycle_io->engine && tun_lifecycle_io->signal<0);
-        clean_prefix_only(tun_lifecycle_io->tun_pending,24,sizeof tun_lifecycle_io->tun_pending);
+        NC_ASSERT(!tun_lifecycle_io->tunnel.tun_pending_len && !tun_lifecycle_io->tunnel.engine && tun_lifecycle_io->signal<0);
+        clean_prefix_only(tun_lifecycle_io->tunnel.tun_pending,24,sizeof tun_lifecycle_io->tunnel.tun_pending);
         NC_ASSERT(nc_test_tun_writes()==(tun_lifecycle_mode==2 || tun_lifecycle_mode==3 || tun_lifecycle_mode==5 ? 2 : 1));
         NC_ASSERT(tun_lifecycle_io->drops==(tun_lifecycle_mode==2 || tun_lifecycle_mode==3 ? 1 : 0));
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(tun_lifecycle_io); tun_lifecycle_io=NULL;
@@ -940,7 +1014,7 @@ static void ready_queue_continues_without_poll_delay_after_tun_exhausted(void) {
             NC_ASSERT(nc_engine_receive(b,(nc_span){r->data,r->len},nc_test_source,(nc_time){2000,1700000001,0},&ip,&result)==NC_OK);
             NC_ASSERT(result.accept_endpoint && ip.len==24 && ip.data[20]==delivered); ++delivered;
         }
-        NC_ASSERT(delivered==drain_packet_count && io->tx_budget_yields==drain_packet_count/8);
+        NC_ASSERT(delivered==drain_packet_count && io->tunnel.tx_budget_yields==drain_packet_count/8);
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -966,7 +1040,8 @@ static void queued_blocked_failed_keyless_prelude_work_does_not_spin(void) {
         uint8_t ip[24]; nc_test_ip4(ip,true);
         for (unsigned i=0;i<17;++i) NC_ASSERT(nc_engine_enqueue(e,(nc_span){ip,24},now)==NC_OK);
         if (no_spin_mode==0) nc_test_poll_ready(POLLIN,POLLIN|POLLOUT);
-        no_spin_crypto=c; nc_test_poll_script(no_spin_mode==1 || no_spin_mode==4 ? 1 : 2,no_spin_hook); NC_ASSERT(nc_linux_run(io,e)==0);
+        no_spin_crypto=c; nc_test_poll_script(no_spin_mode==1 || no_spin_mode==4 ? 1 : 2,no_spin_hook);
+        NC_ASSERT(nc_linux_run(io,e)==(no_spin_mode==1 ? 1 : 0));
         if (no_spin_mode==0) NC_ASSERT(nc_test_calls("sendto")==1);
         if (no_spin_mode==4) {
             nc_stats st; nc_engine_stats(e,&st); NC_ASSERT(nc_test_calls("sendto")==8 && st.state==NC_REKEYING && st.queued==9);
@@ -1006,7 +1081,7 @@ static void rps_assert_no_routes_or_data(void) {
 static void rps_default_never_accesses_sysfs_and_reports_zero(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     NC_ASSERT(!io->tun_rps_mask && !io->udp_rps_mask && !nc_test_calls("rps-open") && !nc_test_calls("dir-open"));
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
     nc_crypto *crypto=NULL; nc_engine *engine=NULL;
     NC_ASSERT(nc_crypto_new(&crypto)==NC_OK && nc_engine_new(crypto,&s,(nc_time){1000,1700000000,0},&engine)==NC_OK);
     nc_test_poll_script(0,NULL); char log[NC_TEST_LOOP_LOG_CAP(8192)];
@@ -1048,7 +1123,7 @@ static void rps_masks_are_verified_once_before_routes_and_reported_as_hex(void) 
         NC_ASSERT(writes[0]==(cases[c].tun ? 1u : 0u) && writes[1]==(cases[c].udp ? 1u : 0u));
         NC_ASSERT(opens[0]==writes[0]*2 && opens[1]==writes[1]*2 && created<queue && queue<last_rps && last_rps<first_route);
         NC_ASSERT(nc_test_calls("dir-open")== (cases[c].udp ? 1u : 0u) && !nc_test_open_dirs());
-        NC_ASSERT(nc_udp_rebind(io)==NC_OK);
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
         nc_crypto *crypto=NULL; nc_engine *engine=NULL;
         NC_ASSERT(nc_crypto_new(&crypto)==NC_OK && nc_engine_new(crypto,&s,(nc_time){1000,1700000000,0},&engine)==NC_OK);
         nc_test_poll_script(0,NULL); char log[NC_TEST_LOOP_LOG_CAP(8192)];
@@ -1188,7 +1263,7 @@ static void tun_txqueuelen_set_and_readback_use_existing_udp_fd_before_routes(vo
             const nc_test_call *r=&nc_test_journal[i];
             if (!strcmp(r->name,"link-ack")) ack=i;
             if (!strcmp(r->name,"ioctl") && (r->flags==SIOCSIFTXQLEN || r->flags==SIOCGIFTXQLEN)) {
-                NC_ASSERT(r->fd==io->udp && !strcmp((const char *)r->data,"ncawg0") && (unsigned)r->arg==values[c]);
+                NC_ASSERT(r->fd==io->tunnel.udp && !strcmp((const char *)r->data,"ncawg0") && (unsigned)r->arg==values[c]);
                 if (r->flags==SIOCSIFTXQLEN) { ++sets; set=i; } else { ++gets; get=i; }
             }
             if (!strcmp(r->name,"netlink") && r->arg==RTM_NEWROUTE && !first_route) first_route=i;
@@ -1245,27 +1320,27 @@ static void rx_kernel_service_gap_spans_buffered_rx8_processing(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     uint8_t packet[3]={1},bytes[8]; nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
     for (unsigned i=0;i<25;++i) nc_test_rx((nc_span){packet,3},s.endpoint,0);
-    nc_test_diag_clock(1000000000,0); nc_udp_diag_wait(io);
+    nc_test_diag_clock(1000000000,0); nc_udp_diag_wait(&io->tunnel);
     diag_refill_end_ns=1000010000; nc_test_receive_hook(diag_refill_clock_boundary);
     for (unsigned turn=0;turn<3;++turn) {
         uint64_t begin=1000000000+(uint64_t)turn*110000+(turn ? 10000 : 0);
-        nc_test_diag_clock(begin,0); nc_udp_diag_wait(io);
-        nc_udp_stamp start=nc_udp_diag_service_begin(io);
-        for (unsigned i=0;i<8;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK);
+        nc_test_diag_clock(begin,0); nc_udp_diag_wait(&io->tunnel);
+        nc_udp_stamp start=nc_udp_diag_service_begin(&io->tunnel);
+        for (unsigned i=0;i<8;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK);
         NC_ASSERT(nc_test_calls("recvmmsg")==1);
-        nc_test_diag_clock(1000110000+(uint64_t)turn*110000,0); nc_udp_diag_service_end(io,start);
+        nc_test_diag_clock(1000110000+(uint64_t)turn*110000,0); nc_udp_diag_service_end(&io->tunnel,start);
     }
-    nc_test_diag_clock(1000340000,0); nc_udp_diag_wait(io); nc_udp_stamp start=nc_udp_diag_service_begin(io);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && nc_udp_receive(io,&out,&from)==NC_AGAIN);
+    nc_test_diag_clock(1000340000,0); nc_udp_diag_wait(&io->tunnel); nc_udp_stamp start=nc_udp_diag_service_begin(&io->tunnel);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
     NC_ASSERT(nc_test_calls("recvmmsg")==1);
     nc_test_rx((nc_span){packet,3},s.endpoint,0);
     nc_test_diag_clock(1000440000,0); diag_refill_end_ns=1000450000;
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && nc_test_calls("recvmmsg")==2);
-    nc_test_receive_hook(NULL); nc_udp_diag_service_end(io,start);
-    NC_ASSERT(io->udp_diag.kernel_gap.count==1 && io->udp_diag.kernel_gap.max_ns==430000 &&
-        io->udp_diag.kernel_gap.total_ns==430000 && io->udp_diag.kernel_gap.bins[3]==1);
-    NC_ASSERT(io->udp_diag.kernel_gaps[NC_UDP_ACTIVE].max_ns==430000 &&
-        io->udp_diag.gaps[NC_UDP_ACTIVE].max_ns==10000 && io->udp_diag.rx8.max_ns==110000);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && nc_test_calls("recvmmsg")==2);
+    nc_test_receive_hook(NULL); nc_udp_diag_service_end(&io->tunnel,start);
+    NC_ASSERT(io->tunnel.udp_diag.kernel_gap.count==1 && io->tunnel.udp_diag.kernel_gap.max_ns==430000 &&
+        io->tunnel.udp_diag.kernel_gap.total_ns==430000 && io->tunnel.udp_diag.kernel_gap.bins[3]==1);
+    NC_ASSERT(io->tunnel.udp_diag.kernel_gaps[NC_UDP_ACTIVE].max_ns==430000 &&
+        io->tunnel.udp_diag.gaps[NC_UDP_ACTIVE].max_ns==10000 && io->tunnel.udp_diag.rx8.max_ns==110000);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Full intervals survive class changes; observed spans distinguish TUN and
@@ -1276,32 +1351,32 @@ static void rx_kernel_service_gap_separates_classes_and_cancels_owner(void) {
     for (unsigned i=0;i<2;++i) nc_test_rx((nc_span){packet,3},s.endpoint,0);
     nc_test_diag_clock(1000000000,0); diag_refill_end_ns=1000010000;
     nc_test_receive_hook(diag_refill_clock_boundary);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK);
-    io->tun_pending_len=24; nc_test_diag_clock(1000030000,0); nc_udp_diag_wait(io);
-    nc_test_diag_clock(1000080000,0); nc_udp_diag_wait(io);
-    io->tun_pending_len=0; nc_test_diag_clock(1000090000,0); nc_udp_diag_wait(io);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && nc_udp_receive(io,&out,&from)==NC_AGAIN);
-    nc_test_diag_clock(1000100000,0); nc_udp_diag_wait(io);
-    nc_test_diag_clock(1000190000,0); nc_udp_diag_wait(io);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK);
+    io->tunnel.tun_pending_len=24; nc_test_diag_clock(1000030000,0); nc_udp_diag_wait(&io->tunnel);
+    nc_test_diag_clock(1000080000,0); nc_udp_diag_wait(&io->tunnel);
+    io->tunnel.tun_pending_len=0; nc_test_diag_clock(1000090000,0); nc_udp_diag_wait(&io->tunnel);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
+    nc_test_diag_clock(1000100000,0); nc_udp_diag_wait(&io->tunnel);
+    nc_test_diag_clock(1000190000,0); nc_udp_diag_wait(&io->tunnel);
     nc_test_diag_clock(1000200000,0); diag_refill_end_ns=1000210000;
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN);
-    NC_ASSERT(io->udp_diag.kernel_gap.count==1 && io->udp_diag.kernel_gap.max_ns==190000);
-    NC_ASSERT(io->udp_diag.kernel_gaps[NC_UDP_ACTIVE].count==2 &&
-        io->udp_diag.kernel_gaps[NC_UDP_ACTIVE].total_ns==30000 && io->udp_diag.kernel_gaps[NC_UDP_ACTIVE].max_ns==20000);
-    NC_ASSERT(io->udp_diag.kernel_gaps[NC_UDP_TUN_BLOCKED].count==1 && io->udp_diag.kernel_gaps[NC_UDP_TUN_BLOCKED].max_ns==60000);
-    NC_ASSERT(io->udp_diag.kernel_gaps[NC_UDP_IDLE].count==1 && io->udp_diag.kernel_gaps[NC_UDP_IDLE].max_ns==100000);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
+    NC_ASSERT(io->tunnel.udp_diag.kernel_gap.count==1 && io->tunnel.udp_diag.kernel_gap.max_ns==190000);
+    NC_ASSERT(io->tunnel.udp_diag.kernel_gaps[NC_UDP_ACTIVE].count==2 &&
+        io->tunnel.udp_diag.kernel_gaps[NC_UDP_ACTIVE].total_ns==30000 && io->tunnel.udp_diag.kernel_gaps[NC_UDP_ACTIVE].max_ns==20000);
+    NC_ASSERT(io->tunnel.udp_diag.kernel_gaps[NC_UDP_TUN_BLOCKED].count==1 && io->tunnel.udp_diag.kernel_gaps[NC_UDP_TUN_BLOCKED].max_ns==60000);
+    NC_ASSERT(io->tunnel.udp_diag.kernel_gaps[NC_UDP_IDLE].count==1 && io->tunnel.udp_diag.kernel_gaps[NC_UDP_IDLE].max_ns==100000);
     nc_test_syscall_fail("diag_clock_gettime",EIO,1); errno=ENOSPC;
-    NC_ASSERT(!nc_udp_diag_service_begin(io).ok && errno==ENOSPC && !io->udp_diag.kernel_gap_valid && io->udp_diag.kernel_gap_incomplete==1);
+    NC_ASSERT(!nc_udp_diag_service_begin(&io->tunnel).ok && errno==ENOSPC && !io->tunnel.udp_diag.kernel_gap_valid && io->tunnel.udp_diag.kernel_gap_incomplete==1);
     nc_test_diag_clock(1000300000,0); diag_refill_end_ns=1000310000;
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && io->udp_diag.kernel_gap.count==1);
-    nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io)==NC_SYS && io->udp_diag.kernel_gap_valid);
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && !io->udp_diag.kernel_gap_valid && io->udp_diag.kernel_gap_incomplete==2);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && io->tunnel.udp_diag.kernel_gap.count==1);
+    nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.udp_diag.kernel_gap_valid);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && !io->tunnel.udp_diag.kernel_gap_valid && io->tunnel.udp_diag.kernel_gap_incomplete==2);
     nc_test_diag_clock(1000400000,0); diag_refill_end_ns=1000410000;
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && io->udp_diag.kernel_gap.count==1);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && io->tunnel.udp_diag.kernel_gap.count==1);
     nc_test_diag_clock(1000500000,0); diag_refill_end_ns=1000510000;
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && io->udp_diag.kernel_gap.count==2 && io->udp_diag.kernel_gap.total_ns==280000);
-    nc_test_receive_hook(NULL); io->udp_diag.kernel_gap_incomplete=UINT64_MAX;
-    nc_udp_diag_stop(io); NC_ASSERT(!io->udp_diag.kernel_gap_valid && io->udp_diag.kernel_gap_incomplete==UINT64_MAX);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && io->tunnel.udp_diag.kernel_gap.count==2 && io->tunnel.udp_diag.kernel_gap.total_ns==280000);
+    nc_test_receive_hook(NULL); io->tunnel.udp_diag.kernel_gap_incomplete=UINT64_MAX;
+    nc_udp_diag_stop(&io->tunnel); NC_ASSERT(!io->tunnel.udp_diag.kernel_gap_valid && io->tunnel.udp_diag.kernel_gap_incomplete==UINT64_MAX);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void diag_refill_finishes_at_70us(void) { nc_test_diag_clock(1150070000,0); }
@@ -1311,52 +1386,52 @@ static void rx_service_times_gaps_and_observation_intervals(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     uint32_t mem[SK_MEMINFO_VARS]={0}; mem[SK_MEMINFO_DROPS]=10; mem[SK_MEMINFO_RMEM_ALLOC]=100;
     nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    nc_test_diag_clock(1000000000,0); errno=ENOSPC; nc_udp_diag_wait(io); NC_ASSERT(errno==ENOSPC);
-    nc_test_diag_clock(1099999999,0); nc_udp_diag_wait(io); NC_ASSERT(meminfo_calls()==1);
+    nc_test_diag_clock(1000000000,0); errno=ENOSPC; nc_udp_diag_wait(&io->tunnel); NC_ASSERT(errno==ENOSPC);
+    nc_test_diag_clock(1099999999,0); nc_udp_diag_wait(&io->tunnel); NC_ASSERT(meminfo_calls()==1);
     mem[SK_MEMINFO_DROPS]=13; mem[SK_MEMINFO_RMEM_ALLOC]=200;
     nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    nc_test_diag_clock(1100000000,0); nc_udp_diag_wait(io);
-    NC_ASSERT(meminfo_calls()==2 && io->udp_diag.mem_samples==2 && io->udp_diag.drop_intervals==1 &&
-        io->udp_diag.drop_delta==3 && io->udp_diag.drop_interval_ns==100000000 && io->udp_diag.rmem_max==200);
-    nc_test_diag_clock(1150000000,0); nc_udp_stamp first=nc_udp_diag_service_begin(io);
+    nc_test_diag_clock(1100000000,0); nc_udp_diag_wait(&io->tunnel);
+    NC_ASSERT(meminfo_calls()==2 && io->tunnel.udp_diag.mem_samples==2 && io->tunnel.udp_diag.drop_intervals==1 &&
+        io->tunnel.udp_diag.drop_delta==3 && io->tunnel.udp_diag.drop_interval_ns==100000000 && io->tunnel.udp_diag.rmem_max==200);
+    nc_test_diag_clock(1150000000,0); nc_udp_stamp first=nc_udp_diag_service_begin(&io->tunnel);
     uint8_t packet[3]={1},bytes[8]; nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
     for (unsigned i=0;i<9;++i) nc_test_rx((nc_span){packet,3},s.endpoint,0);
     nc_test_receive_hook(diag_refill_finishes_at_70us);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK); nc_test_receive_hook(NULL);
-    nc_test_diag_clock(1150100000,0); nc_udp_diag_service_end(io,first);
-    nc_test_diag_clock(1250100000,0); first=nc_udp_diag_service_begin(io);
-    io->tun_pending_len=24; nc_test_diag_clock(1250200000,0); nc_udp_diag_service_end(io,first);
-    nc_test_diag_clock(1350200000,0); nc_udp_diag_wait(io);
-    io->tun_pending_len=0; nc_test_diag_clock(1450200000,0); first=nc_udp_diag_service_begin(io);
-    nc_test_diag_clock(1450300000,0); nc_udp_diag_service_end(io,first);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK); nc_test_receive_hook(NULL);
+    nc_test_diag_clock(1150100000,0); nc_udp_diag_service_end(&io->tunnel,first);
+    nc_test_diag_clock(1250100000,0); first=nc_udp_diag_service_begin(&io->tunnel);
+    io->tunnel.tun_pending_len=24; nc_test_diag_clock(1250200000,0); nc_udp_diag_service_end(&io->tunnel,first);
+    nc_test_diag_clock(1350200000,0); nc_udp_diag_wait(&io->tunnel);
+    io->tunnel.tun_pending_len=0; nc_test_diag_clock(1450200000,0); first=nc_udp_diag_service_begin(&io->tunnel);
+    nc_test_diag_clock(1450300000,0); nc_udp_diag_service_end(&io->tunnel,first);
     unsigned clocks=nc_test_calls("diag_clock_gettime");
-    for (unsigned i=0;i<8;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && nc_test_calls("diag_clock_gettime")==clocks);
-    nc_test_diag_clock(1450400000,0); nc_udp_diag_stop(io);
-    NC_ASSERT(io->udp_diag.gaps[NC_UDP_IDLE].count==1 && io->udp_diag.gaps[NC_UDP_IDLE].total_ns==150000000);
-    NC_ASSERT(io->udp_diag.gaps[NC_UDP_ACTIVE].count==2 && io->udp_diag.gaps[NC_UDP_ACTIVE].total_ns==100100000);
-    NC_ASSERT(io->udp_diag.gaps[NC_UDP_TUN_BLOCKED].count==1 && io->udp_diag.gaps[NC_UDP_TUN_BLOCKED].total_ns==200000000);
-    NC_ASSERT(io->udp_diag.refill.count==1 && io->udp_diag.refill.total_ns==70000 && io->udp_diag.refill.bins[2]==1);
-    NC_ASSERT(io->udp_diag.rx8.count==3 && io->udp_diag.rx8.total_ns==300000 && io->udp_diag.rx8.bins[2]==3);
+    for (unsigned i=0;i<8;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && nc_test_calls("diag_clock_gettime")==clocks);
+    nc_test_diag_clock(1450400000,0); nc_udp_diag_stop(&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_diag.gaps[NC_UDP_IDLE].count==1 && io->tunnel.udp_diag.gaps[NC_UDP_IDLE].total_ns==150000000);
+    NC_ASSERT(io->tunnel.udp_diag.gaps[NC_UDP_ACTIVE].count==2 && io->tunnel.udp_diag.gaps[NC_UDP_ACTIVE].total_ns==100100000);
+    NC_ASSERT(io->tunnel.udp_diag.gaps[NC_UDP_TUN_BLOCKED].count==1 && io->tunnel.udp_diag.gaps[NC_UDP_TUN_BLOCKED].total_ns==200000000);
+    NC_ASSERT(io->tunnel.udp_diag.refill.count==1 && io->tunnel.udp_diag.refill.total_ns==70000 && io->tunnel.udp_diag.refill.bins[2]==1);
+    NC_ASSERT(io->tunnel.udp_diag.rx8.count==3 && io->tunnel.udp_diag.rx8.total_ns==300000 && io->tunnel.udp_diag.rx8.bins[2]==3);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Failed optional time/memory reads must preserve errno, stop only their own
  * interval, throttle repeated failures and never consume protocol clock faults. */
 static void rx_optional_diagnostics_fail_without_changing_protocol_clock(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
-    nc_test_diag_clock(1000000000,0); nc_udp_diag_wait(io);
+    nc_test_diag_clock(1000000000,0); nc_udp_diag_wait(&io->tunnel);
     nc_test_socket_option(SO_MEMINFO,NULL,0,EIO);
-    nc_test_diag_clock(1100000000,0); errno=ENOBUFS; nc_udp_diag_wait(io); NC_ASSERT(errno==ENOBUFS);
-    nc_test_diag_clock(1199999999,0); nc_udp_diag_wait(io); NC_ASSERT(meminfo_calls()==2);
+    nc_test_diag_clock(1100000000,0); errno=ENOBUFS; nc_udp_diag_wait(&io->tunnel); NC_ASSERT(errno==ENOBUFS);
+    nc_test_diag_clock(1199999999,0); nc_udp_diag_wait(&io->tunnel); NC_ASSERT(meminfo_calls()==2);
     uint32_t mem[SK_MEMINFO_VARS]={0}; mem[SK_MEMINFO_DROPS]=77;
     nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    nc_test_diag_clock(1200000000,0); nc_udp_diag_wait(io);
-    NC_ASSERT(io->udp_diag.mem_errors==1 && io->udp_diag.drop_intervals==0 && io->udp_diag.drop_delta==0);
-    nc_test_syscall_fail("diag_clock_gettime",EIO,1); nc_udp_stamp failed=nc_udp_diag_service_begin(io);
-    NC_ASSERT(!failed.ok && io->udp_diag.clock_errors==1);
-    nc_test_diag_clock(1199999999,0); nc_udp_diag_wait(io); NC_ASSERT(io->udp_diag.clock_errors==2);
+    nc_test_diag_clock(1200000000,0); nc_udp_diag_wait(&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_diag.mem_errors==1 && io->tunnel.udp_diag.drop_intervals==0 && io->tunnel.udp_diag.drop_delta==0);
+    nc_test_syscall_fail("diag_clock_gettime",EIO,1); nc_udp_stamp failed=nc_udp_diag_service_begin(&io->tunnel);
+    NC_ASSERT(!failed.ok && io->tunnel.udp_diag.clock_errors==1);
+    nc_test_diag_clock(1199999999,0); nc_udp_diag_wait(&io->tunnel); NC_ASSERT(io->tunnel.udp_diag.clock_errors==2);
     nc_test_syscall_fail("clock_gettime",EIO,1);
-    nc_test_diag_clock(1300000000,0); nc_udp_diag_wait(io);
+    nc_test_diag_clock(1300000000,0); nc_udp_diag_wait(&io->tunnel);
     nc_time protocol={0}; NC_ASSERT(nc_clock_read(&protocol)==NC_SYS && !protocol.mono_ms);
     nc_crypto *c=NULL; nc_engine *e=NULL;
     NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
@@ -1370,11 +1445,11 @@ static void rx_timing_histogram_has_bounded_disjoint_bins(void) {
     const uint64_t durations[]={1000,10000,100000,1000000,10000000,10000001};
     uint64_t now=1000000000;
     for (unsigned i=0;i<6;++i) {
-        nc_test_diag_clock(now,0); nc_udp_stamp start=nc_udp_diag_stamp(io);
-        now+=durations[i]; nc_test_diag_clock(now,0); nc_udp_diag_elapsed(io,&io->udp_diag.refill,start);
+        nc_test_diag_clock(now,0); nc_udp_stamp start=nc_udp_diag_stamp(&io->tunnel);
+        now+=durations[i]; nc_test_diag_clock(now,0); nc_udp_diag_elapsed(&io->tunnel,&io->tunnel.udp_diag.refill,start);
     }
-    NC_ASSERT(io->udp_diag.refill.count==6 && io->udp_diag.refill.total_ns==21111001 && io->udp_diag.refill.max_ns==10000001);
-    for (unsigned i=0;i<6;++i) NC_ASSERT(io->udp_diag.refill.bins[i]==1);
+    NC_ASSERT(io->tunnel.udp_diag.refill.count==6 && io->tunnel.udp_diag.refill.total_ns==21111001 && io->tunnel.udp_diag.refill.max_ns==10000001);
+    for (unsigned i=0;i<6;++i) NC_ASSERT(io->tunnel.udp_diag.refill.bins[i]==1);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Wrap subtraction is per socket/observation; failed rebind cannot reset the
@@ -1383,26 +1458,26 @@ static void rx_diagnostic_counters_saturate_and_rebind_resets_intervals(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     uint32_t mem[SK_MEMINFO_VARS]={0}; mem[SK_MEMINFO_DROPS]=UINT32_MAX-2;
     nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    nc_test_diag_clock(1000000000,0); nc_udp_diag_wait(io);
+    nc_test_diag_clock(1000000000,0); nc_udp_diag_wait(&io->tunnel);
     mem[SK_MEMINFO_DROPS]=4; nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    nc_test_diag_clock(1100000000,0); nc_udp_diag_wait(io);
-    NC_ASSERT(io->udp_diag.drop_delta==7 && io->udp_diag.drop_interval_ns==100000000);
-    io->udp_diag.drop_delta=UINT64_MAX-1; io->udp_diag.drop_intervals=UINT64_MAX;
-    io->udp_diag.drop_interval_ns=UINT64_MAX-1; io->udp_diag.mem_samples=UINT64_MAX;
+    nc_test_diag_clock(1100000000,0); nc_udp_diag_wait(&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_diag.drop_delta==7 && io->tunnel.udp_diag.drop_interval_ns==100000000);
+    io->tunnel.udp_diag.drop_delta=UINT64_MAX-1; io->tunnel.udp_diag.drop_intervals=UINT64_MAX;
+    io->tunnel.udp_diag.drop_interval_ns=UINT64_MAX-1; io->tunnel.udp_diag.mem_samples=UINT64_MAX;
     mem[SK_MEMINFO_DROPS]=9; nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    nc_test_diag_clock(1200000000,0); nc_udp_diag_wait(io);
-    NC_ASSERT(io->udp_diag.drop_delta==UINT64_MAX && io->udp_diag.drop_intervals==UINT64_MAX &&
-        io->udp_diag.drop_interval_ns==UINT64_MAX && io->udp_diag.mem_samples==UINT64_MAX);
-    nc_udp_timing *t=&io->udp_diag.refill; t->count=t->total_ns=t->bins[5]=UINT64_MAX-1;
-    nc_udp_stamp started=nc_udp_diag_stamp(io); nc_test_diag_clock(1300000000,0); nc_udp_diag_elapsed(io,t,started);
-    started=nc_udp_diag_stamp(io); nc_test_diag_clock(1400000000,0); nc_udp_diag_elapsed(io,t,started);
+    nc_test_diag_clock(1200000000,0); nc_udp_diag_wait(&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_diag.drop_delta==UINT64_MAX && io->tunnel.udp_diag.drop_intervals==UINT64_MAX &&
+        io->tunnel.udp_diag.drop_interval_ns==UINT64_MAX && io->tunnel.udp_diag.mem_samples==UINT64_MAX);
+    nc_udp_timing *t=&io->tunnel.udp_diag.refill; t->count=t->total_ns=t->bins[5]=UINT64_MAX-1;
+    nc_udp_stamp started=nc_udp_diag_stamp(&io->tunnel); nc_test_diag_clock(1300000000,0); nc_udp_diag_elapsed(&io->tunnel,t,started);
+    started=nc_udp_diag_stamp(&io->tunnel); nc_test_diag_clock(1400000000,0); nc_udp_diag_elapsed(&io->tunnel,t,started);
     NC_ASSERT(t->count==UINT64_MAX && t->total_ns==UINT64_MAX && t->bins[5]==UINT64_MAX && t->max_ns==100000000);
-    nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io)==NC_SYS && io->udp_diag.drop_baseline);
-    unsigned samples=meminfo_calls(); NC_ASSERT(nc_udp_rebind(io)==NC_OK);
-    NC_ASSERT(meminfo_calls()==samples+1 && !io->udp_diag.drop_baseline && !io->udp_diag.gap_valid);
-    io->udp_diag.drop_intervals=0; io->udp_diag.drop_delta=0;
+    nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.udp_diag.drop_baseline);
+    unsigned samples=meminfo_calls(); NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
+    NC_ASSERT(meminfo_calls()==samples+1 && !io->tunnel.udp_diag.drop_baseline && !io->tunnel.udp_diag.gap_valid);
+    io->tunnel.udp_diag.drop_intervals=0; io->tunnel.udp_diag.drop_delta=0;
     mem[SK_MEMINFO_DROPS]=1000; nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    nc_udp_diag_wait(io); NC_ASSERT(meminfo_calls()==samples+2 && !io->udp_diag.drop_intervals && !io->udp_diag.drop_delta);
+    nc_udp_diag_wait(&io->tunnel); NC_ASSERT(meminfo_calls()==samples+2 && !io->tunnel.udp_diag.drop_intervals && !io->tunnel.udp_diag.drop_delta);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Missing normal readback or publishing a failed replacement as current would
@@ -1414,14 +1489,14 @@ static void rx_setup_records_actual_normal_force_and_current_generation(void) {
         nc_settings s; nc_linux *io=opened(&s); nc_crypto *c=NULL; nc_engine *e=NULL;
         NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
         nc_test_rcvbuf_limits(131072,2097152,EPERM);
-        nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io)==NC_SYS);
+        nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS);
         nc_test_poll_script(0,NULL); char log[NC_TEST_LOOP_LOG_CAP(8192)]; NC_ASSERT(run_log(io,e,log,sizeof log)==0);
         NC_ASSERT(diagnostic(log,"udp_setup_requested")==1048576 && diagnostic(log,"udp_setup_target")==2097152);
         NC_ASSERT(diagnostic(log,"udp_setup_normal_actual")== (mode ? 180224 : 2097152));
         NC_ASSERT(diagnostic(log,"udp_setup_force_attempted")== (mode!=0));
         NC_ASSERT(diagnostic(log,"udp_setup_force_errno")== (mode==2 ? EPERM : 0));
         NC_ASSERT(diagnostic(log,"udp_setup_final_actual")== (mode==2 ? 180224 : 2097152));
-        nc_test_rcvbuf_limits(196608,2097152,0); NC_ASSERT(nc_udp_rebind(io)==NC_OK);
+        nc_test_rcvbuf_limits(196608,2097152,0); NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
         NC_ASSERT(run_log(io,e,log,sizeof log)==0);
         NC_ASSERT(diagnostic(log,"udp_setup_normal_actual")==196608 && diagnostic(log,"udp_setup_final_actual")==2097152);
         NC_ASSERT(diagnostic(log,"udp_setup_generation")==1);
@@ -1438,17 +1513,17 @@ static void receive_buffer_normal_and_force_are_bounded_per_socket(void) {
 #else
         NC_ASSERT(open_log(&s,&p,&io,log,sizeof log)==NC_OK && !log[0]);
 #endif
-        nc_udp_diagnostics d=nc_linux_udp_diagnostics(io); NC_ASSERT(d.rcvbuf_ok && d.rcvbuf==2097152);
+        nc_udp_diagnostics d=nc_linux_udp_diagnostics(&io->tunnel); NC_ASSERT(d.rcvbuf_ok && d.rcvbuf==2097152);
         NC_ASSERT(d.sndbuf_ok && d.sndbuf==212992);
         unsigned normal=0,force=0;
         for (size_t i=0;i<nc_test_journal_count;++i) {
             const nc_test_call *r=&nc_test_journal[i]; if (strcmp(r->name,"setsockopt") || r->flags!=SOL_SOCKET) continue;
-            NC_ASSERT(r->fd==io->udp && r->oif==1048576 && (r->arg==SO_RCVBUF || r->arg==SO_RCVBUFFORCE));
+            NC_ASSERT(r->fd==io->tunnel.udp && r->oif==1048576 && (r->arg==SO_RCVBUF || r->arg==SO_RCVBUFFORCE));
             normal+=r->arg==SO_RCVBUF; force+=r->arg==SO_RCVBUFFORCE;
         }
         NC_ASSERT(normal==1 && force==clamped);
-        uint8_t data=1; NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){&data,1})==NC_OK);
-        NC_ASSERT(nc_udp_rebind(io)==NC_OK); d=nc_linux_udp_diagnostics(io); NC_ASSERT(d.rcvbuf_ok && d.rcvbuf==2097152);
+        uint8_t data=1; NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){&data,1})==NC_OK);
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK); d=nc_linux_udp_diagnostics(&io->tunnel); NC_ASSERT(d.rcvbuf_ok && d.rcvbuf==2097152);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -1484,19 +1559,19 @@ static void receive_buffer_setup_errors_and_malformed_readback_unwind(void) {
 static void receive_buffer_rebind_failure_preserves_old_owner(void) {
     for (unsigned mode=0;mode<4;++mode) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
-        int old=io->udp; uint64_t generation=io->generation;
-        memset(io->tx,0xa5,sizeof io->tx); memset(io->tun_pending,0xa5,sizeof io->tun_pending);
-        io->pending=io->writable=true; io->pending_len=27; io->tun_pending_len=24;
+        int old=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
+        memset(io->tunnel.tx,0xa5,sizeof io->tunnel.tx); memset(io->tunnel.tun_pending,0xa5,sizeof io->tunnel.tun_pending);
+        io->tunnel.pending=io->tunnel.writable=true; io->tunnel.pending_len=27; io->tunnel.tun_pending_len=24;
         uint32_t mem[SK_MEMINFO_VARS]={0}; mem[SK_MEMINFO_DROPS]=7; nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
         if (mode==0) nc_test_syscall_fail("setsockopt",EIO,2);
         if (mode==1) nc_test_rcvbuf_limits(180224,2097152,EIO);
         if (mode==2) nc_test_syscall_fail("getsockopt",EIO,1);
         int oversized=2097153; if (mode==3) nc_test_socket_option(SO_RCVBUF,&oversized,sizeof oversized,0);
-        NC_ASSERT(nc_udp_rebind(io)==NC_SYS && io->udp==old && io->generation==generation && !io->udp_retired_drops && !io->udp_retired_unavailable && nc_test_open_fds()==3);
-        NC_ASSERT(io->pending && io->writable && io->pending_len==27 && io->tun_pending_len==24);
-        for (unsigned j=0;j<27;++j) NC_ASSERT(io->tx[j]==0xa5);
-        for (unsigned j=0;j<24;++j) NC_ASSERT(io->tun_pending[j]==0xa5);
-        uint8_t data=1; NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){&data,1})==NC_OK);
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.udp==old && io->tunnel.generation==generation && !io->tunnel.udp_retired_drops && !io->tunnel.udp_retired_unavailable && nc_test_open_fds()==3);
+        NC_ASSERT(io->tunnel.pending && io->tunnel.writable && io->tunnel.pending_len==27 && io->tunnel.tun_pending_len==24);
+        for (unsigned j=0;j<27;++j) NC_ASSERT(io->tunnel.tx[j]==0xa5);
+        for (unsigned j=0;j<24;++j) NC_ASSERT(io->tunnel.tun_pending[j]==0xa5);
+        uint8_t data=1; NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){&data,1})==NC_OK);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -1603,22 +1678,22 @@ static void structured_ack_and_only_successful_routes_rollback(void) {
 }
 static void datagram_and_tun_partial_eagain_truncation_clock(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s); uint8_t bytes[64]={1}; nc_buf b={bytes,sizeof bytes,0}; nc_endpoint from=s.endpoint;
-    nc_test_send_short(false); NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){bytes,4})==NC_SYS && nc_test_calls("sendto")==1);
-    NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){bytes,0})==NC_OK);
-    nc_test_syscall_fail("sendto",EAGAIN,1); NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){bytes,4})==NC_AGAIN);
+    nc_test_send_short(false); NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){bytes,4})==NC_SYS && nc_test_calls("sendto")==1);
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){bytes,0})==NC_OK);
+    nc_test_syscall_fail("sendto",EAGAIN,1); NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){bytes,4})==NC_AGAIN);
     nc_test_syscall_fail(NULL,0,0);
     nc_test_send_short(true); NC_ASSERT(nc_tun_write(io,(nc_span){bytes,24})==NC_SYS);
     nc_test_syscall_fail("write",EAGAIN,1); NC_ASSERT(nc_tun_write(io,(nc_span){bytes,24})==NC_AGAIN); nc_test_syscall_fail(NULL,0,0);
     nc_test_rx((nc_span){bytes,4},nc_test_source,MSG_TRUNC); nc_test_rx((nc_span){bytes,0},nc_test_source,0);
     uint8_t too_big[80]={0}; nc_test_rx((nc_span){too_big,sizeof too_big},nc_test_source,0);
-    for (unsigned i=0;i<3;++i) NC_ASSERT(nc_udp_receive(io,&b,&from)==NC_DROP && !b.len && from.port==s.endpoint.port);
-    NC_ASSERT(nc_udp_receive(io,&b,&from)==NC_AGAIN);
+    for (unsigned i=0;i<3;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&b,&from)==NC_DROP && !b.len && from.port==s.endpoint.port);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&b,&from)==NC_AGAIN);
     nc_time now={0}; nc_test_syscall_fail("clock_gettime",EIO,2); NC_ASSERT(nc_clock_read(&now)==NC_SYS && !now.unix_sec);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
-static void rebind_new_first_failure_preserves_and_fixed_collision(void) {
+static void rebind_new_first_failure_preserves_and_fixed_port_rebinds(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s); size_t start=nc_test_journal_count;
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
     int old=-1,newfd=-1; size_t bound=0,closed=0;
     for (size_t i=start;i<nc_test_journal_count;++i) {
         nc_test_call *r=&nc_test_journal[i];
@@ -1627,13 +1702,21 @@ static void rebind_new_first_failure_preserves_and_fixed_collision(void) {
         if (!strcmp(r->name,"close")) { old=r->fd; closed=i; }
     }
     NC_ASSERT(newfd!=old && bound<closed);
-    nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io)==NC_SYS);
-    uint8_t data=1; NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){&data,1})==NC_OK);
+    nc_test_syscall_fail("bind",EIO,1); NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS);
+    uint8_t data=1; NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){&data,1})==NC_OK);
     NC_ASSERT(nc_test_journal[nc_test_journal_count-1].fd==newfd);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     nc_test_linux_reset(); nc_netplan p; settings(&s,&p); s.listen_port=51821;
-    NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && nc_udp_rebind(io)==NC_SYS);
-    NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){&data,1})==NC_OK); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
+    NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+    start=nc_test_journal_count; old=io->tunnel.udp; bound=closed=SIZE_MAX;
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.bound_port==s.listen_port);
+    for (size_t i=start;i<nc_test_journal_count;++i) {
+        const nc_test_call *r=&nc_test_journal[i];
+        if (!strcmp(r->name,"close") && r->fd==old) closed=i;
+        if (!strcmp(r->name,"bind") && r->arg==s.listen_port) bound=i;
+    }
+    NC_ASSERT(closed<bound && bound!=SIZE_MAX && io->tunnel.generation==1);
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){&data,1})==NC_OK); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void unauthenticated_receive_never_writes_tun(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s); nc_crypto *c=NULL; NC_ASSERT(nc_crypto_new(&c)==NC_OK);
@@ -1694,7 +1777,7 @@ static void loop_retains_eagain_span_bounds_real_sends_and_yields(void) {
 }
 static void stale_fd_hook(unsigned n) {
     if (n!=2) return;
-    NC_ASSERT(nc_test_calls("sendto")==1 && nc_udp_rebind(rebind_io)==NC_OK);
+    NC_ASSERT(nc_test_calls("sendto")==1 && nc_udp_rebind(rebind_io,&rebind_io->tunnel)==NC_OK);
     nc_test_config_input((nc_span){(const uint8_t *)"synthetic",9}); recycled_fd=nc_test_open("synthetic",O_RDONLY);
 }
 static void rebind_cancels_pending_before_old_fd_reused(void) {
@@ -1741,29 +1824,33 @@ static void span_hook(unsigned n) {
         const nc_test_call *first=NULL;
         for (size_t i=0;i<nc_test_journal_count;++i)
             if (!strcmp(nc_test_journal[i].name,"sendto")) { first=&nc_test_journal[i]; break; }
-        NC_ASSERT(first && first->len && first->len<sizeof span_io->tx);
+        NC_ASSERT(first && first->len && first->len<sizeof span_io->tunnel.tx);
         clean_prefix_only(span_io->ip,24,sizeof span_io->ip);
         if (retain_first) {
-            NC_ASSERT(span_io->pending && span_io->pending_len==first->len);
-            NC_ASSERT(!memcmp(span_io->tx,first->data,first->len));
-            for (size_t i=first->len;i<sizeof span_io->tx;++i) NC_ASSERT(span_io->tx[i]==0xa5);
-        } else clean_prefix_only(span_io->tx,first->len,sizeof span_io->tx);
+            NC_ASSERT(span_io->tunnel.pending && span_io->tunnel.pending_len==first->len);
+            NC_ASSERT(!memcmp(span_io->tunnel.tx,first->data,first->len));
+            for (size_t i=first->len;i<sizeof span_io->tunnel.tx;++i) NC_ASSERT(span_io->tunnel.tx[i]==0xa5);
+        } else {
+            NC_ASSERT(!span_io->tunnel.pending && !memcmp(span_io->tunnel.tx,first->data,first->len));
+            for (size_t i=first->len;i<sizeof span_io->tunnel.tx;++i) NC_ASSERT(span_io->tunnel.tx[i]==0xa5);
+        }
     }
     if (n==3 && retain_first) {
         const nc_test_call *last=NULL;
         for (size_t i=0;i<nc_test_journal_count;++i)
             if (!strcmp(nc_test_journal[i].name,"sendto")) last=&nc_test_journal[i];
-        NC_ASSERT(last && !span_io->pending);
-        clean_prefix_only(span_io->tx,last->len,sizeof span_io->tx);
+        NC_ASSERT(last && !span_io->tunnel.pending);
+        NC_ASSERT(!memcmp(span_io->tunnel.tx,last->data,last->len));
+        for (size_t i=last->len;i<sizeof span_io->tunnel.tx;++i) NC_ASSERT(span_io->tunnel.tx[i]==0xa5);
     }
 }
-static void transmit_wipes_packet_span_retains_again_and_clears_retry(void) {
+static void transmit_preserves_wire_span_retains_again_and_clears_retry(void) {
     for (unsigned again=0;again<2;++again) {
         nc_test_linux_reset(); nc_crypto *c=NULL; nc_settings s; nc_wg_fixture f;
         NC_ASSERT(nc_crypto_new(&c)==NC_OK); nc_engine *e=nc_test_established(c,&s,&f);
         nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,1},32}},.router_gateway4={4,{172,31,32,1}}};
         NC_ASSERT(nc_linux_open(&s,&p,&span_io)==NC_OK);
-        memset(span_io->ip,0xa5,sizeof span_io->ip); memset(span_io->tx,0xa5,sizeof span_io->tx);
+        memset(span_io->ip,0xa5,sizeof span_io->ip); memset(span_io->tunnel.tx,0xa5,sizeof span_io->tunnel.tx);
         uint8_t ip[24]; nc_test_ip4(ip,true); nc_test_tun_rx((nc_span){ip,24});
         retain_first=again!=0; if (again) nc_test_syscall_fail("sendto",EAGAIN,1);
         nc_test_poll_script(again ? 2 : 1,span_hook); NC_ASSERT(nc_linux_run(span_io,e)==0);
@@ -1775,7 +1862,7 @@ static void received_span_hook(unsigned n) {
     if (n!=2) return;
     NC_ASSERT(nc_test_tun_writes()==1);
     clean_prefix_only(span_io->ip,24,sizeof span_io->ip);
-    clean_prefix_only(span_io->rx,0,sizeof span_io->rx);
+    clean_prefix_only(span_io->tunnel.rx,0,sizeof span_io->tunnel.rx);
 }
 /* Borrowing must leave the former ciphertext copy buffer untouched even on
  * short TUN output or AGAIN; copying and then wiping the rx prefix fails. */
@@ -1786,14 +1873,14 @@ static void receive_wipes_packet_spans_including_short_tun_write(void) {
         nc_test_pair(c,&sa,&sb,&a,&b,now); nc_test_exchange(a,b,now);
         nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},.router_gateway4={4,{172,31,32,1}}};
         NC_ASSERT(nc_linux_open(&sb,&p,&span_io)==NC_OK);
-        memset(span_io->ip,0xa5,sizeof span_io->ip); memset(span_io->rx,0xa5,sizeof span_io->rx);
+        memset(span_io->ip,0xa5,sizeof span_io->ip); memset(span_io->tunnel.rx,0xa5,sizeof span_io->tunnel.rx);
         uint8_t ip[24],bytes[1600]; nc_test_ip4(ip,true); nc_buf wire={bytes,sizeof bytes,0}; nc_kind kind;
         NC_ASSERT(nc_engine_enqueue(a,(nc_span){ip,24},now)==NC_OK && nc_engine_next(a,now,&wire,&kind)==NC_OK);
         nc_engine_sent(a,NC_OK,now); nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);
         if (write_mode==1) nc_test_send_short(true);
         if (write_mode==2) nc_test_syscall_fail("write",EAGAIN,1);
         nc_test_poll_script(1,received_span_hook); NC_ASSERT(nc_linux_run(span_io,b)==(write_mode==1 ? 1 : 0));
-        clean_prefix_only(span_io->ip,24,sizeof span_io->ip); clean_prefix_only(span_io->rx,0,sizeof span_io->rx);
+        clean_prefix_only(span_io->ip,24,sizeof span_io->ip); clean_prefix_only(span_io->tunnel.rx,0,sizeof span_io->tunnel.rx);
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(span_io); span_io=NULL;
         NC_ASSERT(!nc_test_open_fds());
     }
@@ -1805,20 +1892,20 @@ static void rejected_reads_erase_only_bytes_actually_written(void) {
     for (unsigned i=0;i<3;++i) {
         memset(bytes,0xa5,sizeof bytes); nc_endpoint peer=nc_test_source; if (i==1) peer.port=0;
         nc_test_rx((nc_span){source,lengths[i]},peer,i==0 ? MSG_TRUNC : 0);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len && from.port==s.endpoint.port);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len && from.port==s.endpoint.port);
         clean_prefix_only(bytes,written[i],sizeof bytes);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
     }
     uint8_t big[65507],ip[65507]={0}; memset(big,0xa5,sizeof big); out=(nc_buf){big,sizeof big,0};
     nc_test_tun_rx((nc_span){ip,(size_t)s.mtu+1});
     NC_ASSERT(nc_tun_read(io,&out)==NC_DROP && !out.len); clean_prefix_only(big,(size_t)s.mtu+1,sizeof big);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
-static void rebind_wipes_only_retained_output_span(void) {
+static void rebind_preserves_wire_and_revokes_pending_output(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
-    memset(io->tx,0xa5,sizeof io->tx); io->pending=true; io->writable=true; io->pending_len=27;
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && !io->pending && !io->writable && !io->pending_len);
-    clean_prefix_only(io->tx,27,sizeof io->tx); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
+    memset(io->tunnel.tx,0xa5,sizeof io->tunnel.tx); io->tunnel.pending=true; io->tunnel.writable=true; io->tunnel.pending_len=27;
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && !io->tunnel.pending && !io->tunnel.writable && !io->tunnel.pending_len);
+    filled_bytes(io->tunnel.tx,sizeof io->tunnel.tx,0xa5); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void ordinary_io_drops_are_aggregated_without_per_packet_log(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s); nc_crypto *c=NULL; nc_engine *e=NULL;
@@ -2013,7 +2100,8 @@ static void router_egress_preserves_guard_on_uncertain_lookup_mutation(void) {
         unsigned fault=mode%3;
         nc_test_linux_reset(); nc_settings s; nc_netplan p; egress_settings(&s,&p);
         if (routeros) nc_test_egress_rule_priorities(200,201,202);
-        nc_test_ack_at(fault==0 ? 2 : 1,fault==2 ? 10 : 9);
+        if (fault==1) nc_test_lose_create_ack(9,EINTR,NC_TEST_NL_DUMP_INTERRUPTED);
+        else nc_test_ack_at(fault==0 ? 2 : 1,fault==2 ? 10 : 9);
         nc_linux *io=NULL;
         NC_ASSERT(nc_linux_open(&s,&p,&io)==(fault==2 ? NC_OK : NC_SYS));
         nc_linux_close(io);
@@ -2022,6 +2110,7 @@ static void router_egress_preserves_guard_on_uncertain_lookup_mutation(void) {
         const size_t count=fault==1 ? 4 : 5;
         NC_ASSERT(egress_events(events,6,routeros,routeros ? 200 : 32764)==count &&
             !memcmp(events,expected[fault],count*sizeof events[0]));
+        if (fault==1) NC_ASSERT(nc_test_nl_create_present());
         NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2056,23 +2145,23 @@ static void gro_ancillary_bounds_reject_whole_aggregate_and_keep_neighbours(void
         bool valid=mode==0 || mode==1 || mode==16 || mode==17 || mode==18 || mode==20;
         nc_endpoint from=neighbour; nc_buf out={bytes,65507,99}; memset(bytes,0xa5,sizeof bytes);
         if (!valid) {
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len && from.port==neighbour.port);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len && from.port==neighbour.port);
             size_t dirty=total<out.cap ? total : out.cap; zero_bytes(bytes,dirty); NC_ASSERT(bytes[dirty]==0xa5);
         } else {
             unsigned count=mode==1 || mode==16 || mode==17 ? 1 : 3;
             size_t offset=0;
             for (unsigned i=0;i<count;++i) {
                 size_t want=count==1 ? 10 : i==2 ? 2 : 4;
-                NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==want && from.port==s.endpoint.port && !memcmp(bytes,source+offset,want));
+                NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==want && from.port==s.endpoint.port && !memcmp(bytes,source+offset,want));
                 offset+=want;
             }
         }
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==3 && from.port==neighbour.port && !memcmp(bytes,source+20,3));
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io) && nc_test_calls("recvmmsg")==1);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==3 && from.port==neighbour.port && !memcmp(bytes,source+20,3));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel) && nc_test_calls("recvmmsg")==1);
         bool trunc=mode==10 || mode==11;
-        NC_ASSERT(io->udp_gro_truncated==(trunc ? 1u : 0u));
-        NC_ASSERT(io->udp_gro_bad_control==(!valid && !trunc && mode!=21 ? 1u : 0u));
-        zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+        NC_ASSERT(io->tunnel.udp_gro_truncated==(trunc ? 1u : 0u));
+        NC_ASSERT(io->tunnel.udp_gro_bad_control==(!valid && !trunc && mode!=21 ? 1u : 0u));
+        rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2082,29 +2171,29 @@ static void gro_segment_capacity_and_aggregate_bound_preserve_fifo(void) {
     nc_test_rx((nc_span){source,10},s.endpoint,0); gro_control(4);
     nc_buf out={bytes,2,99}; nc_endpoint from=s.endpoint; ++from.port; uint16_t sentinel=from.port;
     memset(bytes,0xa5,sizeof bytes);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len && from.port==sentinel);
-    clean_prefix_only(bytes,2,sizeof bytes); NC_ASSERT(io->udp_rx.offset[0]==4);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len && from.port==sentinel);
+    clean_prefix_only(bytes,2,sizeof bytes); NC_ASSERT(io->tunnel.udp_rx.offset[0]==4);
     out.cap=sizeof bytes;
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==4);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==2 && io->udp_gro_segments==3);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==2 && io->tunnel.udp_gro_segments==3);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
     nc_test_rx((nc_span){source,sizeof source},s.endpoint,0); gro_control(32768);
     for (unsigned i=0;i<2;++i) {
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,source,32768));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,source,32768));
     }
-    NC_ASSERT(io->udp_gro_max_aggregate==65536 && io->udp_gro_aggregates==2 && io->udp_gro_segments==5);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN);
+    NC_ASSERT(io->tunnel.udp_gro_max_aggregate==65536 && io->tunnel.udp_gro_aggregates==2 && io->tunnel.udp_gro_segments==5);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
     nc_test_rx((nc_span){source,65536},s.endpoint,0);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len); /* not an individual 65536-byte wire */
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len); /* not an individual 65536-byte wire */
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
     nc_endpoint other=s.endpoint; ++other.port;
     nc_test_rx((nc_span){source+21,3},other,0);
     nc_endpoint third=other; ++third.port;
     nc_test_rx((nc_span){source,12},third,0); gro_control(4);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==3 && from.port==other.port && !memcmp(bytes,source+21,3));
-    for (unsigned i=0;i<3;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==4 && from.port==third.port);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN);
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==3 && from.port==other.port && !memcmp(bytes,source+21,3));
+    for (unsigned i=0;i<3;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4 && from.port==third.port);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
+    rx_arena_released(io); batch_metadata_zero(io,0);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void gro_setup_fallback_readback_unknown_and_new_first_failure(void) {
@@ -2115,21 +2204,21 @@ static void gro_setup_fallback_readback_unknown_and_new_first_failure(void) {
         NC_ASSERT(open_log(&s,&p,&io,log,sizeof log)==(mode<5 ? NC_OK : NC_SYS));
         if (mode>=5) NC_ASSERT(!io && !nc_test_open_fds());
         else {
-            NC_ASSERT(io->gro.configured==(mode==0) && io->gro.readback_ok==(mode==0) && io->gro.readback==(mode==0));
+            NC_ASSERT(io->tunnel.gro.configured==(mode==0) && io->tunnel.gro.readback_ok==(mode==0) && io->tunnel.gro.readback==(mode==0));
             if (mode) NC_ASSERT(strstr(log,"field=UDP_GRO configured=0") && diagnostic(log,"errno")== (unsigned)errors[mode]);
             size_t set=SIZE_MAX,bound=0;
             for (size_t i=0;i<nc_test_journal_count;++i) {
                 const nc_test_call *r=&nc_test_journal[i];
                 if (!strcmp(r->name,"setsockopt") && r->flags==IPPROTO_UDP && r->arg==UDP_GRO) { set=i; NC_ASSERT(r->oif==1); }
-                if (!strcmp(r->name,"bind") && r->fd==io->udp) bound=i;
+                if (!strcmp(r->name,"bind") && r->fd==io->tunnel.udp) bound=i;
             }
             NC_ASSERT(set<bound);
             uint8_t bytes[12]={1}; nc_test_rx((nc_span){bytes,12},s.endpoint,0); gro_control(4);
-            nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0}; NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==4);
-            int old=io->udp; uint64_t generation=io->generation; nc_udp_gro state=io->gro;
+            nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0}; NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4);
+            int old=io->tunnel.udp; uint64_t generation=io->tunnel.generation; nc_udp_gro state=io->tunnel.gro;
             nc_test_gro_option(EIO,0,1,sizeof(int));
-            NC_ASSERT(nc_udp_rebind(io)==NC_SYS && io->udp==old && io->generation==generation && !memcmp(&io->gro,&state,sizeof state));
-            NC_ASSERT(io->udp_rx.offset[0]==4 && nc_udp_receive(io,&out,&from)==NC_OK && out.len==4);
+            NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.udp==old && io->tunnel.generation==generation && !memcmp(&io->tunnel.gro,&state,sizeof state));
+            NC_ASSERT(io->tunnel.udp_rx.offset[0]==4 && nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4);
             nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
         }
     }
@@ -2137,8 +2226,8 @@ static void gro_setup_fallback_readback_unknown_and_new_first_failure(void) {
         nc_test_linux_reset(); nc_settings s; nc_netplan p; settings(&s,&p); nc_linux *io=NULL; char log[NC_TEST_LOOP_LOG_CAP(1024)];
         int error=mode==0 ? ENOPROTOOPT : mode==1 ? EIO : 0;
         nc_test_gro_option(0,error,mode==4 ? 2 : mode==5 ? 0 : 1,mode==2 ? 1 : mode==3 ? 8 : sizeof(int));
-        NC_ASSERT(open_log(&s,&p,&io,log,sizeof log)==NC_OK && io->gro.configured);
-        NC_ASSERT(io->gro.readback_ok==(mode==5) && !io->gro.readback);
+        NC_ASSERT(open_log(&s,&p,&io,log,sizeof log)==NC_OK && io->tunnel.gro.configured);
+        NC_ASSERT(io->tunnel.gro.readback_ok==(mode==5) && !io->tunnel.gro.readback);
         if (mode!=5) NC_ASSERT(strstr(log,"field=UDP_GRO_readback configured=1") && diagnostic(log,"errno")>0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
@@ -2147,13 +2236,13 @@ static nc_linux *gro_budget_io; static unsigned gro_previous_sends;
 static uint64_t gro_previous_segments;
 static void gro_budget_hook(unsigned n) {
     unsigned sends=nc_test_calls("sendto"); NC_ASSERT(sends-gro_previous_sends<=8); gro_previous_sends=sends;
-    NC_ASSERT(gro_budget_io->udp_gro_segments-gro_previous_segments<=8); gro_previous_segments=gro_budget_io->udp_gro_segments;
+    NC_ASSERT(gro_budget_io->tunnel.udp_gro_segments-gro_previous_segments<=8); gro_previous_segments=gro_budget_io->tunnel.udp_gro_segments;
     if (n==2) {
-        NC_ASSERT(gro_budget_io->udp_gro_segments==8 && nc_test_tun_writes()==8 && sends==8);
-        NC_ASSERT(gro_budget_io->udp_rx.next==0 && gro_budget_io->udp_rx.offset[0]>0);
+        NC_ASSERT(gro_budget_io->tunnel.udp_gro_segments==8 && nc_test_tun_writes()==8 && sends==8);
+        NC_ASSERT(gro_budget_io->tunnel.udp_rx.next==0 && gro_budget_io->tunnel.udp_rx.offset[0]>0);
         nc_test_poll_ready(0,0);
     }
-    if (n==3) NC_ASSERT(gro_budget_io->udp_gro_segments==16 && nc_test_tun_writes()==16 && sends==16);
+    if (n==3) NC_ASSERT(gro_budget_io->tunnel.udp_gro_segments==16 && nc_test_tun_writes()==16 && sends==16);
     if (n==4) NC_ASSERT(sends==17);
 }
 static void gro_logical_rx8_yields_tx8_and_resumes_one_aggregate(void) {
@@ -2177,8 +2266,8 @@ static void gro_logical_rx8_yields_tx8_and_resumes_one_aggregate(void) {
         const nc_test_call *r=&nc_test_journal[i]; nc_test_ip4(packet,true); packet[20]=(uint8_t)writes;
         NC_ASSERT(writes<96 && r->len==24 && !memcmp(r->data,packet,24)); ++writes;
     }
-    NC_ASSERT(writes==96 && gro_budget_io->udp_gro_aggregates==1 && gro_budget_io->udp_rx_batches==1 && !gro_budget_io->engine_rx_rejects);
-    zero_bytes(gro_budget_io->udp_rx.data,sizeof gro_budget_io->udp_rx.data); batch_metadata_zero(gro_budget_io,0);
+    NC_ASSERT(writes==96 && gro_budget_io->tunnel.udp_gro_aggregates==1 && gro_budget_io->tunnel.udp_rx_batches==1 && !gro_budget_io->tunnel.engine_rx_rejects);
+    rx_arena_released(gro_budget_io); batch_metadata_zero(gro_budget_io,0);
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(gro_budget_io); gro_budget_io=NULL; NC_ASSERT(!nc_test_open_fds());
 }
 static void gro_bad_or_replayed_segment_does_not_cancel_valid_neighbours(void) {
@@ -2202,7 +2291,7 @@ static void gro_bad_or_replayed_segment_does_not_cancel_valid_neighbours(void) {
         for (size_t i=0;i<nc_test_journal_count;++i) if (!strcmp(nc_test_journal[i].name,"tun-write")) {
             const nc_test_call *r=&nc_test_journal[i]; NC_ASSERT(writes<2 && r->len==24 && !memcmp(r->data,packets[writes ? 2 : 0],24)); ++writes;
         }
-        NC_ASSERT(writes==2 && io->engine_rx_rejects==1 && io->udp_gro_segments==3 && !io->udp_gro_bad_control);
+        NC_ASSERT(writes==2 && io->tunnel.engine_rx_rejects==1 && io->tunnel.udp_gro_segments==3 && !io->tunnel.udp_gro_bad_control);
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2214,28 +2303,28 @@ static void gro_partial_aggregate_rebind_preserves_or_cancels_all_retained_outpu
         nc_test_rx((nc_span){aggregate,sizeof aggregate},s.endpoint,0); gro_control(4);
         if (fatal_marker) nc_test_syscall_fail("recvmmsg",EIO,2);
         nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==4 && !memcmp(bytes,aggregate,4));
-        NC_ASSERT(io->udp_rx.offset[0]==4 && !memcmp(io->udp_rx.data+4,aggregate+4,8));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4 && !memcmp(bytes,aggregate,4));
+        NC_ASSERT(io->tunnel.udp_rx.offset[0]==4 && !memcmp(io->tunnel.udp_rx.data+4,aggregate+4,8));
         /* A short receive leaves a later error to the next explicit service. */
-        if (fatal_marker) nc_udp_refill(io);
-        NC_ASSERT(io->udp_rx.terminal==(fatal_marker ? NC_SYS : NC_AGAIN) && io->udp_rx.terminal_errno==(fatal_marker ? EIO : EAGAIN));
-        io->pending=io->writable=io->cookie_associated=true; io->pending_len=19; io->tun_pending_len=24;
-        memset(io->tx,0x71,19); memset(io->tun_pending,0x72,24); io->pending_to=io->cookie_to=s.endpoint;
-        int old=io->udp; uint64_t generation=io->generation;
+        if (fatal_marker) nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(io->tunnel.udp_rx.terminal==(fatal_marker ? NC_SYS : NC_AGAIN) && io->tunnel.udp_rx.terminal_errno==(fatal_marker ? EIO : EAGAIN));
+        io->tunnel.pending=io->tunnel.writable=io->tunnel.cookie_associated=true; io->tunnel.pending_len=19; io->tunnel.tun_pending_len=24;
+        memset(io->tunnel.tx,0x71,19); memset(io->tunnel.tun_pending,0x72,24); io->tunnel.pending_to=io->tunnel.cookie_to=s.endpoint;
+        int old=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
         if (failed) nc_test_syscall_fail("bind",EIO,1);
-        NC_ASSERT(nc_udp_rebind(io)==(failed ? NC_SYS : NC_OK));
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==(failed ? NC_SYS : NC_OK));
         if (failed) {
-            NC_ASSERT(io->udp==old && io->generation==generation && io->udp_rx.offset[0]==4 && io->pending && io->writable && io->cookie_associated);
-            NC_ASSERT(io->udp_rx.terminal==(fatal_marker ? NC_SYS : NC_AGAIN) && io->udp_rx.terminal_errno==(fatal_marker ? EIO : EAGAIN));
-            NC_ASSERT(io->pending_len==19 && io->tun_pending_len==24 && io->pending_to.port==s.endpoint.port && io->cookie_to.port==s.endpoint.port);
-            for (unsigned i=0;i<19;++i) NC_ASSERT(io->tx[i]==0x71);
-            for (unsigned i=0;i<24;++i) NC_ASSERT(io->tun_pending[i]==0x72);
-            for (unsigned i=1;i<3;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==4 && !memcmp(bytes,aggregate+4*i,4));
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==(fatal_marker ? NC_SYS : NC_AGAIN) && errno==(fatal_marker ? EIO : EAGAIN) && !nc_udp_buffered(io));
+            NC_ASSERT(io->tunnel.udp==old && io->tunnel.generation==generation && io->tunnel.udp_rx.offset[0]==4 && io->tunnel.pending && io->tunnel.writable && io->tunnel.cookie_associated);
+            NC_ASSERT(io->tunnel.udp_rx.terminal==(fatal_marker ? NC_SYS : NC_AGAIN) && io->tunnel.udp_rx.terminal_errno==(fatal_marker ? EIO : EAGAIN));
+            NC_ASSERT(io->tunnel.pending_len==19 && io->tunnel.tun_pending_len==24 && io->tunnel.pending_to.port==s.endpoint.port && io->tunnel.cookie_to.port==s.endpoint.port);
+            for (unsigned i=0;i<19;++i) NC_ASSERT(io->tunnel.tx[i]==0x71);
+            for (unsigned i=0;i<24;++i) NC_ASSERT(io->tunnel.tun_pending[i]==0x72);
+            for (unsigned i=1;i<3;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4 && !memcmp(bytes,aggregate+4*i,4));
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==(fatal_marker ? NC_SYS : NC_AGAIN) && errno==(fatal_marker ? EIO : EAGAIN) && !nc_udp_buffered(&io->tunnel));
         } else {
-            NC_ASSERT(io->udp!=old && io->generation==generation+1 && !nc_udp_buffered(io) && !io->pending && !io->tun_pending_len);
-            NC_ASSERT(!io->udp_rx.terminal_errno);
-            zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0); zero_bytes(io->tx,19); zero_bytes(io->tun_pending,24);
+            NC_ASSERT(io->tunnel.udp!=old && io->tunnel.generation==generation+1 && !nc_udp_buffered(&io->tunnel) && !io->tunnel.pending && !io->tunnel.tun_pending_len);
+            NC_ASSERT(!io->tunnel.udp_rx.terminal_errno);
+            rx_arena_released(io); batch_metadata_zero(io,0); filled_bytes(io->tunnel.tx,19,0x71); zero_bytes(io->tunnel.tun_pending,24);
         }
         nc_linux_pending_clear(io); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
@@ -2244,14 +2333,14 @@ static nc_linux *gro_exit_io; static nc_crypto *gro_exit_crypto; static unsigned
 static void gro_exit_hook(unsigned n) {
     if (n!=1) return;
     const nc_test_call *p=&nc_test_journal[nc_test_journal_count-1]; NC_ASSERT(!strcmp(p->name,"poll") && p->arg==0);
-    NC_ASSERT(gro_exit_io->udp_rx.next==0 && gro_exit_io->udp_rx.offset[0]>0);
+    NC_ASSERT(gro_exit_io->tunnel.udp_rx.next==0 && gro_exit_io->tunnel.udp_rx.offset[0]>0);
     if (gro_exit_mode==1) nc_test_syscall_fail("poll",EIO,1);
     if (gro_exit_mode==2) nc_test_syscall_fail("clock_gettime",EIO,1);
     if (gro_exit_mode==3) nc_test_poll_fault(POLLERR);
     if (gro_exit_mode==4) nc_test_syscall_fail("write",EIO,1);
     if (gro_exit_mode==5) nc_test_crypto_fault(gro_exit_crypto,NC_CRYPTO,1);
 }
-static void gro_partial_aggregate_signal_and_fatal_exit_erase_remaining_bytes(void) {
+static void gro_partial_aggregate_signal_and_fatal_exit_release_remaining_bytes(void) {
     for (gro_exit_mode=0;gro_exit_mode<7;++gro_exit_mode) {
         nc_test_linux_reset(); nc_crypto *c=NULL; nc_settings sa,sb; nc_engine *a=NULL,*b=NULL;
         NC_ASSERT(nc_crypto_new(&c)==NC_OK); nc_time now={1000,1700000000,0};
@@ -2266,14 +2355,14 @@ static void gro_partial_aggregate_signal_and_fatal_exit_erase_remaining_bytes(vo
             nc_engine_sent(a,NC_OK,now); if (!i) segment=wire.len; else NC_ASSERT(segment==wire.len); total+=wire.len;
         }
         nc_test_rx((nc_span){aggregate,total},nc_test_source,0); gro_control((int)segment);
-        nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0}; NC_ASSERT(nc_udp_receive(gro_exit_io,&out,&from)==NC_OK);
-        NC_ASSERT(gro_exit_io->udp_rx.offset[0]==segment && !memcmp(gro_exit_io->udp_rx.data+segment,aggregate+segment,total-segment));
+        nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0}; NC_ASSERT(nc_udp_receive(gro_exit_io,&gro_exit_io->tunnel,&out,&from)==NC_OK);
+        NC_ASSERT(gro_exit_io->tunnel.udp_rx.offset[0]==segment && !memcmp(gro_exit_io->tunnel.udp_rx.data+segment,aggregate+segment,total-segment));
         nc_test_poll_ready(0,0); nc_test_poll_script(gro_exit_mode ? 1 : 0,gro_exit_hook);
         bool error=gro_exit_mode>=1 && gro_exit_mode<=5;
         NC_ASSERT(nc_linux_run(gro_exit_io,b)==(error ? 1 : 0));
         NC_ASSERT(nc_test_tun_writes()==(gro_exit_mode==6 ? 2u : gro_exit_mode==4 ? 1u : 0u));
-        zero_bytes(gro_exit_io->udp_rx.data,sizeof gro_exit_io->udp_rx.data); batch_metadata_zero(gro_exit_io,0);
-        NC_ASSERT(!gro_exit_io->udp_rx.next && !gro_exit_io->udp_rx.count);
+        rx_arena_released(gro_exit_io); batch_metadata_zero(gro_exit_io,0);
+        NC_ASSERT(!gro_exit_io->tunnel.udp_rx.next && !gro_exit_io->tunnel.udp_rx.count);
         nc_test_crypto_fault(c,NC_OK,0); gro_exit_crypto=NULL;
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(gro_exit_io); gro_exit_io=NULL; NC_ASSERT(!nc_test_open_fds());
     }
@@ -2281,17 +2370,17 @@ static void gro_partial_aggregate_signal_and_fatal_exit_erase_remaining_bytes(vo
 static void gro_diagnostics_are_ordered_numeric_and_saturate(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s); nc_crypto *c=NULL; nc_engine *e=NULL;
     NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
-    io->udp_rx_calls=io->udp_rx_batches=io->udp_rx_messages=UINT64_MAX-1;
-    io->udp_rx_prefills=UINT64_MAX-1;
-    io->udp_gro_aggregates=io->udp_gro_segments=io->udp_gro_bad_control=io->udp_gro_truncated=UINT64_MAX-1;
+    io->tunnel.udp_rx_calls=io->tunnel.udp_rx_batches=io->tunnel.udp_rx_messages=UINT64_MAX-1;
+    io->tunnel.udp_rx_prefills=UINT64_MAX-1;
+    io->tunnel.udp_gro_aggregates=io->tunnel.udp_gro_segments=io->tunnel.udp_gro_bad_control=io->tunnel.udp_gro_truncated=UINT64_MAX-1;
     uint8_t packet[12]={1},bytes[16]; nc_test_rx((nc_span){packet,12},s.endpoint,0); gro_control(4);
     nc_test_rx((nc_span){packet,12},s.endpoint,0); nc_test_rx_control((nc_span){packet,1},SIZE_MAX);
     nc_test_rx((nc_span){packet,12},s.endpoint,MSG_TRUNC|MSG_CTRUNC);
     nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-    for (unsigned i=0;i<3;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==4);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && nc_udp_receive(io,&out,&from)==NC_DROP && nc_udp_receive(io,&out,&from)==NC_AGAIN);
+    for (unsigned i=0;i<3;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
     nc_test_rx((nc_span){packet,12},s.endpoint,0);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && nc_udp_receive(io,&out,&from)==NC_AGAIN);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
     nc_test_poll_script(0,NULL); char log[NC_TEST_LOOP_LOG_CAP(8192)]; NC_ASSERT(run_log(io,e,log,sizeof log)==0);
     const char *fields[]={"udp_gro_configured","udp_gro_readback_ok","udp_gro_readback","udp_rx_calls","udp_rx_batches","udp_rx_messages","udp_rx_max_batch","udp_gro_aggregates","udp_gro_segments","udp_gro_max_aggregate","udp_gro_bad_control","udp_gro_truncated"};
     const uint64_t values[]={1,1,1,UINT64_MAX,UINT64_MAX,UINT64_MAX,3,UINT64_MAX,UINT64_MAX,12,UINT64_MAX,UINT64_MAX};
@@ -2318,24 +2407,24 @@ static void packed_prefill_owns_512_and_leaves_513_in_kernel(void) {
         nc_test_rx((nc_span){packet,sizeof packet},peer,0);
     }
     nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==17 && bytes[0]==1 && from.port==9000);
-    NC_ASSERT(io->udp_rx.count==512 && io->udp_rx.next==1 && nc_test_rx_available()==1);
-    unsigned calls=nc_test_calls("recvmmsg"); NC_ASSERT(calls<=512 && io->udp_rx_max_batch<=32);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==17 && bytes[0]==1 && from.port==9000);
+    NC_ASSERT(io->tunnel.udp_rx.count==512 && io->tunnel.udp_rx.next==1 && nc_test_rx_available()==1);
+    unsigned calls=nc_test_calls("recvmmsg"); NC_ASSERT(calls<=512 && io->tunnel.udp_rx_max_batch<=32);
     for (unsigned i=1;i<512;++i) {
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==17 && from.port==9000+i);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==17 && from.port==9000+i);
         for (size_t j=0;j<17;++j) NC_ASSERT(bytes[j]==i%251+1);
         NC_ASSERT(nc_test_calls("recvmmsg")==calls && nc_test_rx_available()==1);
     }
-    NC_ASSERT(nc_udp_buffered(io) && nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && from.port==9512 && bytes[0]==11);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
-    NC_ASSERT(io->udp_rx_prefills==2 && io->udp_rx_max_prefill==512 && io->udp_rx_arena_high_water==32768);
+    NC_ASSERT(nc_udp_buffered(&io->tunnel) && nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
+    rx_arena_released(io);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && from.port==9512 && bytes[0]==11);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
+    NC_ASSERT(io->tunnel.udp_rx_prefills==2 && io->tunnel.udp_rx_max_prefill==512 && io->tunnel.udp_rx_arena_high_water==32768);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
-/* Mutations caught: memcpy on overlap, full-source wipe after memmove,
- * retaining stale copies, smaller-than-65536 admission windows, or overflow. */
-static void packed_compaction_overlap_and_capacity_erase_only_owned_bytes(void) {
+/* Mutations caught: memcpy on overlap, a wipe overlapping live results,
+ * smaller-than-65536 admission windows, or overflow. */
+static void packed_compaction_overlap_and_capacity_preserve_wire_bytes(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     uint8_t small[13],full[65536],bytes[65538]; memset(small,0x39,sizeof small);
     for (size_t i=0;i<sizeof full;++i) full[i]=(uint8_t)(i%251+1);
@@ -2343,26 +2432,26 @@ static void packed_compaction_overlap_and_capacity_erase_only_owned_bytes(void) 
     nc_test_rx((nc_span){full,sizeof full},s.endpoint,0); gro_control(32768);
     nc_test_rx((nc_span){small,sizeof small},s.endpoint,0);
     /* 0..12, 64..65599, 65600..65612 are retained after packing. The
-     * second object overlaps its source by64 bytes; its stale tail must go. */
-    uint8_t *arena=io->udp_rx.data; arena[3*65536]=0xa5;
+     * second object overlaps its source by64 bytes; stale wire copies may stay. */
+    uint8_t *arena=io->tunnel.udp_rx.data; arena[3*65536]=0xa5;
     nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==13 && !memcmp(bytes,small,13));
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==13 && !memcmp(bytes,small,13));
     NC_ASSERT(!memcmp(arena+64,full,65536) && !memcmp(arena+65600,small,13));
-    zero_bytes(arena,64); zero_bytes(arena+65613,3*65536-65613); NC_ASSERT(arena[3*65536]==0xa5);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768));
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full+32768,32768));
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==13 && !memcmp(bytes,small,13));
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
-    zero_bytes(arena,3*65536); NC_ASSERT(arena[3*65536]==0xa5);
+    NC_ASSERT(!memcmp(arena,small,13) && arena[3*65536]==0xa5);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768));
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full+32768,32768));
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==13 && !memcmp(bytes,small,13));
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
+    rx_arena_released(io); NC_ASSERT(arena[3*65536]==0xa5);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     nc_test_linux_reset(); io=opened(&s);
     for (unsigned i=0;i<32;++i) { nc_test_rx((nc_span){full,sizeof full},s.endpoint,0); gro_control(32768); }
     nc_test_rx((nc_span){small,sizeof small},s.endpoint,0);
-    for (unsigned i=0;i<64;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full+(i%2)*32768,32768));
-    NC_ASSERT(nc_test_calls("recvmmsg")==1 && nc_test_rx_available()==1 && io->udp_rx_max_prefill==32 && io->udp_rx_arena_high_water==2097152);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==13);
+    for (unsigned i=0;i<64;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full+(i%2)*32768,32768));
+    NC_ASSERT(nc_test_calls("recvmmsg")==1 && nc_test_rx_available()==1 && io->tunnel.udp_rx_max_prefill==32 && io->tunnel.udp_rx_arena_high_water==2097152);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
+    rx_arena_released(io);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==13);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Mutations caught: surfacing fatal before accepted prefix, retrying EINTR,
@@ -2378,25 +2467,25 @@ static void packed_partial_prefix_defers_status_and_preserves_raw_metadata(void)
         if (mode<4) nc_test_syscall_fail("recvmmsg",errors[mode],3);
         else if (mode<6) nc_test_batch_result_at(mode==4 ? 0 : 33,3);
         else nc_test_rx_metadata(AF_INET,sizeof(struct sockaddr_in),65537);
-        uint8_t *arena=io->udp_rx.data; arena[2097151]=0xa5;
+        uint8_t *arena=io->tunnel.udp_rx.data; arena[2097151]=0xa5;
         nc_buf out={bytes,sizeof bytes,99}; nc_endpoint from=s.endpoint;
         /* These artificial single-object returns represent separate services;
          * explicitly admit both prefixes and the following observation. */
-        for (unsigned service=0;service<3;++service) nc_udp_refill(io);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==17 && !memcmp(bytes,packet,17));
-        NC_ASSERT(nc_test_calls("recvmmsg")==3 && io->udp_rx.count==2 && !nc_test_rx_available());
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==(mode==6 ? NC_DROP : NC_OK));
+        for (unsigned service=0;service<3;++service) nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==17 && !memcmp(bytes,packet,17));
+        NC_ASSERT(nc_test_calls("recvmmsg")==3 && io->tunnel.udp_rx.count==2 && !nc_test_rx_available());
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==(mode==6 ? NC_DROP : NC_OK));
         if (mode!=6) NC_ASSERT(out.len==17 && !memcmp(bytes,packet,17));
-        else NC_ASSERT(!out.len && io->udp_rx_messages==2);
-        NC_ASSERT(nc_udp_buffered(io)); errno=0;
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==(mode<2 || mode==6 ? NC_AGAIN : NC_SYS) && !out.len && !nc_udp_buffered(io));
+        else NC_ASSERT(!out.len && io->tunnel.udp_rx_messages==2);
+        NC_ASSERT(nc_udp_buffered(&io->tunnel)); errno=0;
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==(mode<2 || mode==6 ? NC_AGAIN : NC_SYS) && !out.len && !nc_udp_buffered(&io->tunnel));
         NC_ASSERT(errno==(mode<4 ? errors[mode] : mode<6 ? EPROTO : EAGAIN));
         NC_ASSERT(nc_test_calls("recvmmsg")==3 && arena[2097151]==0xa5);
-        zero_bytes(arena,128); /* source prefix survives failed staging */
-        if (mode<4 || mode==6) zero_bytes(arena,2097151);
-        else zero_bytes(arena,128+31*65536); /* only new write windows */
+        NC_ASSERT(!memcmp(arena,packet,17) && !memcmp(arena+64,packet,17));
+        if (mode==4 || mode==5) zero_bytes(arena+128,31*65536); /* only new staging */
+        rx_arena_released(io);
         nc_test_syscall_fail(NULL,0,0);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && nc_test_calls("recvmmsg")==4 && !nc_udp_buffered(io));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && nc_test_calls("recvmmsg")==4 && !nc_udp_buffered(&io->tunnel));
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2405,23 +2494,23 @@ static void packed_terminal_hook(unsigned n) {
     const nc_test_call *p=&nc_test_journal[nc_test_journal_count-1]; NC_ASSERT(!strcmp(p->name,"poll"));
     if (n>=2) nc_test_poll_ready(0,0);
     if (n==2) {
-        NC_ASSERT(nc_udp_buffered(packed_terminal_io));
+        NC_ASSERT(nc_udp_buffered(&packed_terminal_io->tunnel));
         if (packed_terminal_mode==3) {
-            NC_ASSERT(p->arg>0 && packed_terminal_io->tun_pending_len==24 && nc_test_tun_writes()==1);
+            NC_ASSERT(p->arg>0 && packed_terminal_io->tunnel.tun_pending_len==24 && nc_test_tun_writes()==1);
         } else {
-            NC_ASSERT(p->arg==0 && packed_terminal_io->udp_rx.next==8 && packed_terminal_io->engine_rx_rejects==8);
+            NC_ASSERT(p->arg==0 && packed_terminal_io->tunnel.udp_rx.next==8 && packed_terminal_io->tunnel.engine_rx_rejects==8);
         }
     }
     if (n==3) {
         if (packed_terminal_mode==3) { NC_ASSERT(p->arg>0 && nc_test_tun_writes()==1); nc_test_poll_ready(0,POLLOUT); }
-        else NC_ASSERT(p->arg==0 && nc_udp_buffered(packed_terminal_io));
+        else NC_ASSERT(p->arg==0 && nc_udp_buffered(&packed_terminal_io->tunnel));
     }
     if (packed_terminal_mode!=3 && n>=2 && n<=9) {
-        NC_ASSERT(p->arg==0 && nc_udp_buffered(packed_terminal_io));
-        NC_ASSERT(packed_terminal_io->engine_rx_rejects==8*(n-1));
+        NC_ASSERT(p->arg==0 && nc_udp_buffered(&packed_terminal_io->tunnel));
+        NC_ASSERT(packed_terminal_io->tunnel.engine_rx_rejects==8*(n-1));
     }
     if (packed_terminal_mode!=3 && n==10)
-        NC_ASSERT(p->arg>0 && !nc_udp_buffered(packed_terminal_io) && packed_terminal_io->engine_rx_rejects==64);
+        NC_ASSERT(p->arg>0 && !nc_udp_buffered(&packed_terminal_io->tunnel) && packed_terminal_io->tunnel.engine_rx_rejects==64);
 }
 /* Mutations caught: losing marker at RX8 with no fresh POLLIN, spin after
  * AGAIN/EINTR, or cancelling the last authenticated TUN output on fatal recv. */
@@ -2448,13 +2537,13 @@ static void packed_terminal_status_survives_rx8_and_last_tun_again(void) {
         NC_ASSERT(nc_linux_run(packed_terminal_io,b)==(packed_terminal_mode==0 || packed_terminal_mode==3 ? 1 : 0));
         NC_ASSERT(packed_terminal_io->drops==(packed_terminal_mode==0 || packed_terminal_mode==3 ? 1u : 0u));
         if (packed_terminal_mode==3) {
-            NC_ASSERT(nc_test_tun_writes()==2 && packed_terminal_io->tun_write_again==1 && !packed_terminal_io->engine_rx_rejects);
+            NC_ASSERT(nc_test_tun_writes()==2 && packed_terminal_io->tun_write_again==1 && !packed_terminal_io->tunnel.engine_rx_rejects);
             for (size_t i=0;i<nc_test_journal_count;++i) if (!strcmp(nc_test_journal[i].name,"tun-write"))
                 NC_ASSERT(nc_test_journal[i].len==24 && !memcmp(nc_test_journal[i].data,packet,24));
         }
-        if (packed_terminal_mode!=3) NC_ASSERT(packed_terminal_io->engine_rx_rejects==64);
-        NC_ASSERT(!nc_udp_buffered(packed_terminal_io) && !packed_terminal_io->udp_rx.terminal_errno);
-        zero_bytes(packed_terminal_io->udp_rx.data,sizeof packed_terminal_io->udp_rx.data); batch_metadata_zero(packed_terminal_io,0);
+        if (packed_terminal_mode!=3) NC_ASSERT(packed_terminal_io->tunnel.engine_rx_rejects==64);
+        NC_ASSERT(!nc_udp_buffered(&packed_terminal_io->tunnel) && !packed_terminal_io->tunnel.udp_rx.terminal_errno);
+        rx_arena_released(packed_terminal_io); batch_metadata_zero(packed_terminal_io,0);
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(packed_terminal_io); packed_terminal_io=NULL; NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2466,22 +2555,22 @@ static void packed_zero_length_objects_hit_bounded_record_and_call_limit(void) {
     uint8_t packet[5]={7,8,9,10,11},bytes[9]; nc_test_rx((nc_span){packet,5},s.endpoint,0);
     nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from=s.endpoint;
     for (unsigned i=0;i<512;++i) {
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len);
         NC_ASSERT(nc_test_calls("recvmmsg")==16 && nc_test_rx_available()==1);
     }
-    NC_ASSERT(io->udp_rx_max_prefill==512 && !io->udp_rx_arena_high_water);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io) && nc_test_calls("recvmmsg")==16);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==5 && !memcmp(bytes,packet,5));
+    NC_ASSERT(io->tunnel.udp_rx_max_prefill==512 && !io->tunnel.udp_rx_arena_high_water);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel) && nc_test_calls("recvmmsg")==16);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==5 && !memcmp(bytes,packet,5));
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static nc_linux *packed_mixed_io; static unsigned packed_mixed_sends;
 static uint64_t packed_mixed_previous_work;
 static void packed_mixed_hook(unsigned n) {
     unsigned sends=nc_test_calls("sendto"); NC_ASSERT(sends-packed_mixed_sends<=8); packed_mixed_sends=sends;
-    uint64_t work=packed_mixed_io->drops+packed_mixed_io->engine_rx_rejects;
+    uint64_t work=packed_mixed_io->drops+packed_mixed_io->tunnel.engine_rx_rejects;
     NC_ASSERT(work-packed_mixed_previous_work<=8); packed_mixed_previous_work=work;
-    if (n==2) NC_ASSERT(packed_mixed_io->drops==4 && packed_mixed_io->engine_rx_rejects==4 && sends==8);
-    if (n==3) NC_ASSERT(packed_mixed_io->drops==8 && packed_mixed_io->engine_rx_rejects==8 && sends==16);
+    if (n==2) NC_ASSERT(packed_mixed_io->drops==4 && packed_mixed_io->tunnel.engine_rx_rejects==4 && sends==8);
+    if (n==3) NC_ASSERT(packed_mixed_io->drops==8 && packed_mixed_io->tunnel.engine_rx_rejects==8 && sends==16);
     if (n==4) NC_ASSERT(sends==17);
     if (n>=2) nc_test_poll_ready(0,0);
 }
@@ -2497,7 +2586,7 @@ static void packed_malformed_objects_share_rx8_and_tx8_budget(void) {
     for (unsigned i=0;i<96;++i) nc_test_rx((nc_span){bad,3},nc_test_source,i%2 ? MSG_TRUNC : 0);
     for (unsigned i=0;i<17;++i) NC_ASSERT(nc_engine_enqueue(b,(nc_span){reply,24},now)==NC_OK);
     packed_mixed_sends=0; packed_mixed_previous_work=0; nc_test_poll_script(13,packed_mixed_hook); NC_ASSERT(nc_linux_run(packed_mixed_io,b)==0);
-    NC_ASSERT(nc_test_calls("sendto")==17 && packed_mixed_io->drops==48 && packed_mixed_io->engine_rx_rejects==48);
+    NC_ASSERT(nc_test_calls("sendto")==17 && packed_mixed_io->drops==48 && packed_mixed_io->tunnel.engine_rx_rejects==48);
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(packed_mixed_io); packed_mixed_io=NULL; NC_ASSERT(!nc_test_open_fds());
 }
 /* Catches delayed reverse servicing: real authenticated delivery generates
@@ -2571,8 +2660,8 @@ static void rx_delivery_services_generated_reverse_ip_without_large_backlog(void
     NC_ASSERT(after_b.rx==before_b.rx+96 && after_a.rx==before_a.rx+96);
     NC_ASSERT(after_b.tx==before_b.tx+96 && !after_a.queued && !after_b.queued);
     NC_ASSERT(after_a.queue_drops==before_a.queue_drops && after_b.queue_drops==before_b.queue_drops);
-    NC_ASSERT(!io->drops && !io->engine_rx_rejects && !nc_test_rx_available() && !nc_udp_buffered(io));
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+    NC_ASSERT(!io->drops && !io->tunnel.engine_rx_rejects && !nc_test_rx_available() && !nc_udp_buffered(&io->tunnel));
+    rx_arena_released(io); batch_metadata_zero(io,0);
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     NC_ASSERT(first_send>0 && first_send<=16 && max_outstanding<=16);
 }
@@ -2615,18 +2704,18 @@ static void refill_full_ring_reuses_only_released_records(void) {
         uint8_t marker=(uint8_t)i; nc_endpoint peer=s.endpoint; peer.port=(uint16_t)(7000+i);
         nc_test_rx((nc_span){&marker,1},peer,0);
     }
-    nc_udp_refill(io); NC_ASSERT(nc_test_rx_available()==32);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_rx_available()==32);
     unsigned calls=nc_test_calls("recvmmsg"),clocks=nc_test_calls("diag_clock_gettime");
-    nc_udp_refill(io); NC_ASSERT(nc_test_calls("recvmmsg")==calls && nc_test_calls("diag_clock_gettime")==clocks);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("recvmmsg")==calls && nc_test_calls("diag_clock_gettime")==clocks);
     for (unsigned i=0;i<544;++i) {
         if (i==16 || i==32) {
-            nc_udp_refill(io); NC_ASSERT(nc_test_rx_available()==(i==16 ? 16u : 0u));
+            nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_rx_available()==(i==16 ? 16u : 0u));
         }
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && bytes[0]==(uint8_t)i && from.port==7000+i);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && bytes[0]==(uint8_t)i && from.port==7000+i);
     }
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
-    NC_ASSERT(io->udp_rx_max_prefill==512 && io->udp_rx_arena_high_water<=2097152);
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
+    NC_ASSERT(io->tunnel.udp_rx_max_prefill==512 && io->tunnel.udp_rx_arena_high_water<=2097152);
+    rx_arena_released(io); batch_metadata_zero(io,0);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Advancing unsigned cursors across UINT_MAX must preserve buffered state,
@@ -2634,19 +2723,19 @@ static void refill_full_ring_reuses_only_released_records(void) {
 static void refill_descriptor_cursors_cross_unsigned_boundary(void) {
     for (unsigned cancel=0;cancel<2;++cancel) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
-        io->udp_rx.next=io->udp_rx.count=UINT_MAX-7;
+        io->tunnel.udp_rx.next=io->tunnel.udp_rx.count=UINT_MAX-7;
         uint8_t bytes[8]; nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
         for (unsigned i=0;i<16;++i) {
             uint8_t marker=(uint8_t)(i+1); nc_endpoint peer=s.endpoint; peer.port=(uint16_t)(9000+i);
             nc_test_rx((nc_span){&marker,1},peer,0);
         }
-        nc_udp_refill(io); NC_ASSERT(io->udp_rx.count==8 && nc_udp_buffered(io));
+        nc_udp_refill(io,&io->tunnel); NC_ASSERT(io->tunnel.udp_rx.count==8 && nc_udp_buffered(&io->tunnel));
         for (unsigned i=0;i<(cancel ? 4u : 16u);++i)
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && bytes[0]==i+1 && from.port==9000+i);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && bytes[0]==i+1 && from.port==9000+i);
         if (cancel) nc_linux_pending_clear(io);
-        else NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN);
-        NC_ASSERT(!nc_udp_buffered(io) && !io->udp_rx.next && !io->udp_rx.count);
-        zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+        else NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN);
+        NC_ASSERT(!nc_udp_buffered(&io->tunnel) && !io->tunnel.udp_rx.next && !io->tunnel.udp_rx.count);
+        rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2660,49 +2749,49 @@ static void refill_arena_wrap_keeps_live_aggregates_and_gro_tail(void) {
         for (unsigned i=0;i<sizeof tail;++i) tail[i]=(uint8_t)(i+1);
         for (unsigned i=0;i<31;++i) { nc_test_rx((nc_span){full,sizeof full},s.endpoint,0); gro_control(32768); }
         nc_test_rx((nc_span){small,sizeof small},s.endpoint,0);
-        nc_udp_refill(io); NC_ASSERT(io->udp_rx.used==2031680);
-        uint8_t *arena=io->udp_rx.data; memset(arena+2031680,0xa5,65472);
+        nc_udp_refill(io,&io->tunnel); NC_ASSERT(io->tunnel.udp_rx.used==2031680);
+        uint8_t *arena=io->tunnel.udp_rx.data; memset(arena+2031680,0xa5,65472);
         nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-        for (unsigned i=0;i<2;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768));
+        for (unsigned i=0;i<2;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768));
         nc_endpoint peer=s.endpoint; peer.port=19001;
         nc_test_rx((nc_span){full,sizeof full},peer,0); gro_control(32768);
         nc_test_rx((nc_span){tail,sizeof tail},peer,0); gro_control(4);
         if (cancel>=3) nc_test_batch_result(cancel==3 ? 0 : 33);
-        nc_udp_refill(io);
+        nc_udp_refill(io,&io->tunnel);
         if (cancel>=3) {
-            NC_ASSERT(io->udp_rx.terminal==NC_SYS && io->udp_rx.terminal_errno==EPROTO && io->udp_rx.used==1966144);
+            NC_ASSERT(io->tunnel.udp_rx.terminal==NC_SYS && io->tunnel.udp_rx.terminal_errno==EPROTO && io->tunnel.udp_rx.used==1966144);
             NC_ASSERT(nc_test_rx_available()==2); zero_bytes(arena,65536);
             for (unsigned i=1;i<31;++i) NC_ASSERT(!memcmp(arena+i*65536,full,65536));
             NC_ASSERT(!memcmp(arena+2031616,small,13));
-            nc_linux_pending_clear(io); zero_bytes(arena,2031680); batch_metadata_zero(io,0);
+            nc_linux_pending_clear(io); rx_arena_released(io); batch_metadata_zero(io,0);
             for (size_t i=2031680;i<2097152;++i) NC_ASSERT(arena[i]==0xa5);
             nc_linux_close(io); NC_ASSERT(!nc_test_open_fds()); continue;
         }
-        NC_ASSERT(io->udp_rx.used==2097152 && nc_test_rx_available()==1 && io->udp_rx.start[32]==0);
-        for (unsigned i=0;i<2;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768));
-        nc_udp_refill(io); NC_ASSERT(!nc_test_rx_available() && io->udp_rx.start[33]==65536);
+        NC_ASSERT(io->tunnel.udp_rx.used==2097152 && nc_test_rx_available()==1 && io->tunnel.udp_rx.start[32]==0);
+        for (unsigned i=0;i<2;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768));
+        nc_udp_refill(io,&io->tunnel); NC_ASSERT(!nc_test_rx_available() && io->tunnel.udp_rx.start[33]==65536);
         if (cancel) {
-            int fd=io->udp; uint64_t generation=io->generation;
+            int fd=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
             if (cancel==1) nc_test_syscall_fail("bind",EIO,1);
-            NC_ASSERT(nc_udp_rebind(io)==(cancel==1 ? NC_SYS : NC_OK));
+            NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==(cancel==1 ? NC_SYS : NC_OK));
             if (cancel==2) {
-                NC_ASSERT(io->udp!=fd && io->generation==generation+1 && !nc_udp_buffered(io));
-                zero_bytes(arena,2097152); batch_metadata_zero(io,0);
+                NC_ASSERT(io->tunnel.udp!=fd && io->tunnel.generation==generation+1 && !nc_udp_buffered(&io->tunnel));
+                rx_arena_released(io); batch_metadata_zero(io,0);
                 nc_linux_close(io); NC_ASSERT(!nc_test_open_fds()); continue;
             }
-            NC_ASSERT(io->udp==fd && io->generation==generation && io->udp_rx.used==2031680);
+            NC_ASSERT(io->tunnel.udp==fd && io->tunnel.generation==generation && io->tunnel.udp_rx.used==2031680);
         }
         for (unsigned i=2;i<31;++i) for (unsigned j=0;j<2;++j)
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768) && from.port==s.endpoint.port);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==13 && !memcmp(bytes,small,13));
-        for (unsigned i=0;i<2;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768) && from.port==19001);
-        zero_bytes(arena+2031680,65472);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768) && from.port==s.endpoint.port);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==13 && !memcmp(bytes,small,13));
+        for (unsigned i=0;i<2;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768 && !memcmp(bytes,full,32768) && from.port==19001);
+        for (size_t k=2031680;k<2097152;++k) NC_ASSERT(arena[k]==0xa5);
         for (unsigned i=0;i<3;++i) {
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==(i==2 ? 2u : 4u) && from.port==19001);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==(i==2 ? 2u : 4u) && from.port==19001);
             NC_ASSERT(!memcmp(bytes,tail+4*i,out.len));
         }
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
-        zero_bytes(arena,2097152); batch_metadata_zero(io,0);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
+        rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2715,19 +2804,19 @@ static void refill_reopens_soft_status_and_respects_fatal_and_tun_gates(void) {
         uint8_t packet[3]={1,2,3},bytes[8]; nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
         for (unsigned i=0;i<2;++i) { packet[0]=(uint8_t)(i+1); nc_test_rx((nc_span){packet,3},s.endpoint,0); }
         nc_test_syscall_fail("recvmmsg",errors[mode],3);
-        for (unsigned service=0;service<3;++service) nc_udp_refill(io);
+        for (unsigned service=0;service<3;++service) nc_udp_refill(io,&io->tunnel);
         packet[0]=3; nc_test_rx((nc_span){packet,3},s.endpoint,0);
         unsigned calls=nc_test_calls("recvmmsg"),clocks=nc_test_calls("diag_clock_gettime");
-        io->tun_pending_len=24; nc_udp_refill(io);
+        io->tunnel.tun_pending_len=24; nc_udp_refill(io,&io->tunnel);
         NC_ASSERT(nc_test_calls("recvmmsg")==calls && nc_test_calls("diag_clock_gettime")==clocks && nc_test_rx_available()==1);
-        io->tun_pending_len=0; nc_udp_refill(io);
+        io->tunnel.tun_pending_len=0; nc_udp_refill(io,&io->tunnel);
         if (mode==2) NC_ASSERT(nc_test_calls("recvmmsg")==calls && nc_test_calls("diag_clock_gettime")==clocks && nc_test_rx_available()==1);
         else NC_ASSERT(nc_test_calls("recvmmsg")==calls+1 && !nc_test_rx_available());
         for (unsigned i=0;i<(mode==2 ? 2u : 3u);++i)
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==3 && bytes[0]==i+1);
-        errno=0; NC_ASSERT(nc_udp_receive(io,&out,&from)==(mode==2 ? NC_SYS : NC_AGAIN));
-        NC_ASSERT(errno==(mode==2 ? EIO : EAGAIN) && !nc_udp_buffered(io));
-        zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==3 && bytes[0]==i+1);
+        errno=0; NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==(mode==2 ? NC_SYS : NC_AGAIN));
+        NC_ASSERT(errno==(mode==2 ? EIO : EAGAIN) && !nc_udp_buffered(&io->tunnel));
+        rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2740,19 +2829,19 @@ static void refill_preserves_partial_gro_and_cancels_only_new_staging(void) {
         uint8_t aggregate[10]={1,2,3,4,5,6,7,8,9,10},fresh[3]={11,12,13},bytes[8];
         nc_test_rx((nc_span){aggregate,10},s.endpoint,0); gro_control(4);
         nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==4 && !memcmp(bytes,aggregate,4));
-        uint8_t *arena=io->udp_rx.data; arena[2097151]=0xa5;
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4 && !memcmp(bytes,aggregate,4));
+        uint8_t *arena=io->tunnel.udp_rx.data; arena[2097151]=0xa5;
         if (!mode) { nc_endpoint peer=s.endpoint; peer.port=19002; nc_test_rx((nc_span){fresh,3},peer,0); }
         else if (mode<3) nc_test_batch_result(mode==1 ? 0 : 33);
         else nc_test_syscall_fail("recvmmsg",EIO,1);
-        nc_udp_refill(io);
-        NC_ASSERT(io->udp_rx.start[0]==0 && io->udp_rx.offset[0]==4 && !memcmp(arena+4,aggregate+4,6));
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==4 && !memcmp(bytes,aggregate+4,4) && from.port==s.endpoint.port);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==2 && !memcmp(bytes,aggregate+8,2) && from.port==s.endpoint.port);
-        if (!mode) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==3 && !memcmp(bytes,fresh,3) && from.port==19002);
-        errno=0; NC_ASSERT(nc_udp_receive(io,&out,&from)==(mode ? NC_SYS : NC_AGAIN));
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(io->tunnel.udp_rx.start[0]==0 && io->tunnel.udp_rx.offset[0]==4 && !memcmp(arena+4,aggregate+4,6));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==4 && !memcmp(bytes,aggregate+4,4) && from.port==s.endpoint.port);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==2 && !memcmp(bytes,aggregate+8,2) && from.port==s.endpoint.port);
+        if (!mode) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==3 && !memcmp(bytes,fresh,3) && from.port==19002);
+        errno=0; NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==(mode ? NC_SYS : NC_AGAIN));
         NC_ASSERT(errno==(!mode ? EAGAIN : mode<3 ? EPROTO : EIO));
-        zero_bytes(arena,2097151); NC_ASSERT(arena[2097151]==0xa5); batch_metadata_zero(io,0);
+        rx_arena_released(io); NC_ASSERT(arena[2097151]==0xa5); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2762,14 +2851,14 @@ static void refill_zero_length_objects_stay_bounded_after_partial_release(void) 
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     for (unsigned i=0;i<512;++i) nc_test_rx((nc_span){0},s.endpoint,0);
     uint8_t packet[3]={7,8,9},bytes[8]; nc_test_rx((nc_span){packet,3},s.endpoint,0);
-    nc_udp_refill(io); NC_ASSERT(nc_test_calls("recvmmsg")==16 && nc_test_rx_available()==1);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("recvmmsg")==16 && nc_test_rx_available()==1);
     nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from={0};
-    for (unsigned i=0;i<8;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len);
-    nc_udp_refill(io); NC_ASSERT(nc_test_calls("recvmmsg")==17 && !nc_test_rx_available());
-    for (unsigned i=8;i<512;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==3 && !memcmp(bytes,packet,3));
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+    for (unsigned i=0;i<8;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("recvmmsg")==17 && !nc_test_rx_available());
+    for (unsigned i=8;i<512;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==3 && !memcmp(bytes,packet,3));
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
+    rx_arena_released(io); batch_metadata_zero(io,0);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 
@@ -2778,13 +2867,13 @@ static void refill_zero_length_objects_stay_bounded_after_partial_release(void) 
 static nc_linux *refill_loop_io;
 static void refill_loop_hook(unsigned turn) {
     if (turn==2) {
-        NC_ASSERT(refill_loop_io->engine_rx_rejects==8);
+        NC_ASSERT(refill_loop_io->tunnel.engine_rx_rejects==8);
         uint8_t fresh[3]={7,8,9};
         for (unsigned i=0;i<8;++i) nc_test_rx((nc_span){fresh,3},nc_test_source,0);
         nc_test_poll_ready(0,0);
     }
     if (turn==3) {
-        NC_ASSERT(refill_loop_io->engine_rx_rejects==16);
+        NC_ASSERT(refill_loop_io->tunnel.engine_rx_rejects==16);
         NC_ASSERT(!nc_test_rx_available());
     }
 }
@@ -2795,14 +2884,14 @@ static void refill_loop_admits_new_kernel_data_before_old_fifo_drains(void) {
     uint8_t bad[3]={1,2,3};
     for (unsigned i=0;i<64;++i) nc_test_rx((nc_span){bad,3},nc_test_source,0);
     nc_test_poll_script(3,refill_loop_hook);
-    NC_ASSERT(nc_linux_run(refill_loop_io,e)==0 && refill_loop_io->engine_rx_rejects==24);
-    NC_ASSERT(!nc_udp_buffered(refill_loop_io)); zero_bytes(refill_loop_io->udp_rx.data,sizeof refill_loop_io->udp_rx.data);
+    NC_ASSERT(nc_linux_run(refill_loop_io,e)==0 && refill_loop_io->tunnel.engine_rx_rejects==24);
+    NC_ASSERT(!nc_udp_buffered(&refill_loop_io->tunnel)); rx_arena_released(refill_loop_io);
     nc_engine_free(e); nc_crypto_free(c); nc_linux_close(refill_loop_io); refill_loop_io=NULL;
     NC_ASSERT(!nc_test_open_fds());
 }
 
-/* Repeating an erase, wiping a neighbour, or retaining a lease through TUN
- * is observable here without timing or replacing the real crypto wipe. */
+/* Cleansing ciphertext, changing a neighbour, or retaining a lease through
+ * TUN is observable without timing or replacing the real crypto wipe. */
 static const uint8_t *borrow_watch; static size_t borrow_watch_len;
 static unsigned borrow_wipes[1600];
 static void borrow_observe_wipe(void *data,size_t len) {
@@ -2817,37 +2906,37 @@ static void borrow_watch_start(const uint8_t *data,size_t len) {
     borrow_watch=data; borrow_watch_len=len; memset(borrow_wipes,0,sizeof borrow_wipes);
     nc_test_wipe_hook(borrow_observe_wipe);
 }
-static void borrow_wiped_once(size_t n) {
-    for (size_t i=0;i<borrow_watch_len;++i) NC_ASSERT(borrow_wipes[i]==(i<n ? 1u : 0u));
+static void borrow_not_wiped(void) {
+    for (size_t i=0;i<borrow_watch_len;++i) NC_ASSERT(!borrow_wipes[i]);
 }
-static void borrow_aliases_gro_and_releases_each_byte_once(void) {
+static void borrow_aliases_gro_and_releases_without_wiping(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     const uint8_t aggregate[10]={1,2,3,4,5,6,7,8,9,10};
-    nc_test_rx((nc_span){aggregate,10},s.endpoint,0); gro_control(4); nc_udp_refill(io);
-    uint8_t *arena=io->udp_rx.data; arena[64]=0xa5; borrow_watch_start(arena,64);
+    nc_test_rx((nc_span){aggregate,10},s.endpoint,0); gro_control(4); nc_udp_refill(io,&io->tunnel);
+    uint8_t *arena=io->tunnel.udp_rx.data; arena[64]=0xa5; borrow_watch_start(arena,64);
     nc_span wire={0}; nc_endpoint from={0}; nc_udp_lease lease={0};
     for (unsigned i=0;i<3;++i) {
         size_t offset=i*4,n=i==2 ? 2 : 4;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK);
         NC_ASSERT(wire.data==arena+offset && wire.len==n && !memcmp(wire.data,aggregate+offset,n));
-        NC_ASSERT(from.port==s.endpoint.port && io->udp_rx.offset[0]==offset);
-        borrow_wiped_once(offset);
+        NC_ASSERT(from.port==s.endpoint.port && io->tunnel.udp_rx.offset[0]==offset);
+        borrow_not_wiped();
         if (!i) {
             nc_udp_lease original=lease; nc_span original_wire=wire;
             unsigned calls=nc_test_calls("recvmmsg"); uint8_t fresh=42; nc_test_rx((nc_span){&fresh,1},s.endpoint,0);
-            NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_INVALID);
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_INVALID);
             NC_ASSERT(wire.data==original_wire.data && wire.len==original_wire.len && lease.serial==original.serial);
-            nc_udp_refill(io); NC_ASSERT(nc_test_calls("recvmmsg")==calls && nc_test_rx_available()==1);
+            nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("recvmmsg")==calls && nc_test_rx_available()==1);
             uint8_t bytes[8]; memset(bytes,0xa5,sizeof bytes); nc_buf out={bytes,sizeof bytes,7};
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_INVALID && !out.len);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_INVALID && !out.len);
             clean_prefix_only(bytes,0,sizeof bytes); NC_ASSERT(!memcmp(arena,aggregate,10));
         }
-        NC_ASSERT(nc_udp_release(io,&lease)==NC_OK);
-        borrow_wiped_once(i==2 ? 64 : offset+n);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);
+        borrow_not_wiped();
         if (!i) memset(arena,0xa5,4); /* A later release must skip the old prefix. */
     }
-    clean_prefix_only(arena,0,4); zero_bytes(arena+4,60); NC_ASSERT(arena[64]==0xa5);
-    NC_ASSERT(nc_udp_release(io,&lease)==NC_INVALID); borrow_wiped_once(64);
+    clean_prefix_only(arena,0,4); NC_ASSERT(!memcmp(arena+4,aggregate+4,6) && arena[64]==0xa5);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_INVALID); borrow_not_wiped();
     nc_test_wipe_hook(NULL); nc_linux_pending_clear(io); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void borrow_copy_refusal_keeps_public_dirty_prefix_and_short_tail(void) {
@@ -2856,70 +2945,71 @@ static void borrow_copy_refusal_keeps_public_dirty_prefix_and_short_tail(void) {
     nc_test_rx((nc_span){aggregate,10},s.endpoint,0); gro_control(4);
     uint8_t bytes[8]; memset(bytes,0xa5,sizeof bytes); nc_buf out={bytes,3,99};
     nc_endpoint sentinel={.port=1234,.ipv4={1,1,1,1}},from=sentinel;
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len && !memcmp(&from,&sentinel,sizeof from));
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len && !memcmp(&from,&sentinel,sizeof from));
     clean_prefix_only(bytes,3,sizeof bytes);
     nc_span wire; nc_udp_lease lease;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.data==io->udp_rx.data+4 && wire.len==4);
-    NC_ASSERT(!memcmp(wire.data,aggregate+4,4) && nc_udp_release(io,&lease)==NC_OK);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.data==io->tunnel.udp_rx.data+4 && wire.len==4);
+    NC_ASSERT(!memcmp(wire.data,aggregate+4,4) && nc_udp_release(&io->tunnel,&lease)==NC_OK);
     memset(bytes,0xa5,sizeof bytes); out.cap=sizeof bytes;
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==2 && !memcmp(bytes,aggregate+8,2));
-    NC_ASSERT(from.port==s.endpoint.port && io->udp_gro_aggregates==1 && io->udp_gro_segments==3);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && !nc_udp_buffered(io));
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==2 && !memcmp(bytes,aggregate+8,2));
+    NC_ASSERT(from.port==s.endpoint.port && io->tunnel.udp_gro_aggregates==1 && io->tunnel.udp_gro_segments==3);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !nc_udp_buffered(&io->tunnel));
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void borrow_tokens_reject_foreign_stale_double_and_changed_fields(void) {
     nc_test_linux_reset(); nc_settings s,t; nc_linux *io=opened(&s),*other=opened(&t);
     const uint8_t packet[3]={7,8,9};
-    io->udp_rx.next=io->udp_rx.count=UINT_MAX;
+    io->tunnel.udp_rx.next=io->tunnel.udp_rx.count=UINT_MAX;
     for (unsigned i=0;i<2;++i) nc_test_rx((nc_span){packet,3},s.endpoint,0);
-    nc_udp_refill(io); nc_span wire; nc_endpoint from; nc_udp_lease lease;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && lease.record==UINT_MAX);
+    nc_udp_refill(io,&io->tunnel); nc_span wire; nc_endpoint from; nc_udp_lease lease;
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && lease.record==UINT_MAX &&
+        lease.owner==&io->tunnel);
     borrow_watch_start(wire.data,3);
-    NC_ASSERT(nc_udp_release(other,&lease)==NC_INVALID);
+    NC_ASSERT(nc_udp_release(&other->tunnel,&lease)==NC_INVALID);
     for (unsigned i=0;i<7;++i) {
         nc_udp_lease wrong=lease;
-        if (i==0) wrong.owner=other;
+        if (i==0) wrong.owner=&other->tunnel;
         if (i==1) ++wrong.generation;
         if (i==2) ++wrong.serial;
         if (i==3) ++wrong.record;
         if (i==4) ++wrong.offset;
         if (i==5) ++wrong.len;
         if (i==6) wrong.serial=0;
-        NC_ASSERT(nc_udp_release(io,&wrong)==NC_INVALID && !memcmp(wire.data,packet,3));
-        borrow_wiped_once(0);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&wrong)==NC_INVALID && !memcmp(wire.data,packet,3));
+        borrow_not_wiped();
     }
-    NC_ASSERT(nc_udp_release(io,&lease)==NC_OK); borrow_wiped_once(3);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK); borrow_not_wiped();
     nc_udp_lease stale=lease;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && lease.record==0 && lease.serial!=stale.serial);
-    NC_ASSERT(nc_udp_release(io,&stale)==NC_INVALID && !memcmp(wire.data,packet,3));
-    NC_ASSERT(nc_udp_release(io,&lease)==NC_OK && nc_udp_release(io,&lease)==NC_INVALID);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && lease.record==0 && lease.serial!=stale.serial);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&stale)==NC_INVALID && !memcmp(wire.data,packet,3));
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_udp_release(&io->tunnel,&lease)==NC_INVALID);
     nc_test_wipe_hook(NULL); nc_linux_close(other); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void borrow_cancel_and_rebind_invalidate_only_the_old_lease(void) {
     for (unsigned mode=0;mode<3;++mode) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
         const uint8_t aggregate[10]={1,2,3,4,5,6,7,8,9,10};
-        io->generation=UINT64_MAX-1;
-        nc_test_rx((nc_span){aggregate,10},s.endpoint,0); gro_control(4); nc_udp_refill(io);
+        io->tunnel.generation=UINT64_MAX-1;
+        nc_test_rx((nc_span){aggregate,10},s.endpoint,0); gro_control(4); nc_udp_refill(io,&io->tunnel);
         nc_span wire; nc_endpoint from; nc_udp_lease first,old;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&first)==NC_OK && nc_udp_release(io,&first)==NC_OK);
-        memset(io->udp_rx.data,0xa5,4); borrow_watch_start(io->udp_rx.data,64);
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&old)==NC_OK);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&first)==NC_OK && nc_udp_release(&io->tunnel,&first)==NC_OK);
+        memset(io->tunnel.udp_rx.data,0xa5,4); borrow_watch_start(io->tunnel.udp_rx.data,64);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&old)==NC_OK);
         if (mode==0) {
             nc_test_syscall_fail("bind",EIO,1);
-            NC_ASSERT(nc_udp_rebind(io)==NC_SYS && io->generation==UINT64_MAX-1);
-            NC_ASSERT(!memcmp(wire.data,aggregate+4,4) && nc_udp_release(io,&old)==NC_OK);
-            NC_ASSERT(nc_udp_borrow(io,&wire,&from,&old)==NC_OK && wire.len==2);
+            NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.generation==UINT64_MAX-1);
+            NC_ASSERT(!memcmp(wire.data,aggregate+4,4) && nc_udp_release(&io->tunnel,&old)==NC_OK);
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&old)==NC_OK && wire.len==2);
         }
-        if (mode==2) NC_ASSERT(nc_udp_rebind(io)==NC_OK && io->generation==UINT64_MAX);
+        if (mode==2) NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.generation==UINT64_MAX);
         else nc_linux_pending_clear(io);
-        clean_prefix_only(io->udp_rx.data,0,4); zero_bytes(io->udp_rx.data+4,60);
-        for (size_t i=0;i<64;++i) NC_ASSERT(borrow_wipes[i]==(i<4 ? 0u : 1u));
+        clean_prefix_only(io->tunnel.udp_rx.data,0,4); NC_ASSERT(!memcmp(io->tunnel.udp_rx.data+4,aggregate+4,6));
+        borrow_not_wiped();
         nc_test_wipe_hook(NULL);
         uint8_t fresh[3]={91,92,93}; nc_test_rx((nc_span){fresh,3},s.endpoint,0);
-        nc_udp_lease current; NC_ASSERT(nc_udp_borrow(io,&wire,&from,&current)==NC_OK);
-        NC_ASSERT(nc_udp_release(io,&old)==NC_INVALID && nc_udp_release(io,&first)==NC_INVALID);
-        NC_ASSERT(!memcmp(wire.data,fresh,3) && nc_udp_release(io,&current)==NC_OK);
+        nc_udp_lease current; NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&current)==NC_OK);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&old)==NC_INVALID && nc_udp_release(&io->tunnel,&first)==NC_INVALID);
+        NC_ASSERT(!memcmp(wire.data,fresh,3) && nc_udp_release(&io->tunnel,&current)==NC_OK);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -2927,63 +3017,63 @@ static void borrow_serial_exhaustion_is_fatal_without_consuming_or_spinning(void
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     uint8_t packet[3]={1,2,3};
     for (unsigned i=0;i<2;++i) nc_test_rx((nc_span){packet,3},s.endpoint,0);
-    nc_udp_refill(io); io->udp_rx.serial=UINT64_MAX-1;
+    nc_udp_refill(io,&io->tunnel); io->tunnel.udp_rx.serial=UINT64_MAX-1;
     nc_span wire; nc_endpoint from; nc_udp_lease lease;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && lease.serial==UINT64_MAX);
-    NC_ASSERT(nc_udp_release(io,&lease)==NC_OK);
-    unsigned cursor=io->udp_rx.next; errno=0;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_SYS && errno==EOVERFLOW && io->udp_rx.next==cursor);
-    NC_ASSERT(!memcmp(io->udp_rx.data+io->udp_rx.start[cursor%512],packet,3));
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && lease.serial==UINT64_MAX);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);
+    unsigned cursor=io->tunnel.udp_rx.next; errno=0;
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_SYS && errno==EOVERFLOW && io->tunnel.udp_rx.next==cursor);
+    NC_ASSERT(!memcmp(io->tunnel.udp_rx.data+io->tunnel.udp_rx.start[cursor%512],packet,3));
     nc_crypto *c=NULL; nc_engine *e=NULL;
     NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
-    nc_test_poll_script(4,NULL); NC_ASSERT(nc_linux_run(io,e)==1 && nc_test_calls("poll")==1 && !nc_udp_buffered(io));
+    nc_test_poll_script(4,NULL); NC_ASSERT(nc_linux_run(io,e)==1 && nc_test_calls("poll")==1 && !nc_udp_buffered(&io->tunnel));
     nc_engine_free(e); nc_crypto_free(c); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void borrow_wrapped_partial_gro_cancellation_skips_released_prefix(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     uint8_t full[65536],small[13],bytes[32768]; memset(full,0x69,sizeof full); memset(small,0x42,sizeof small);
     for (unsigned i=0;i<31;++i) { nc_test_rx((nc_span){full,sizeof full},s.endpoint,0); gro_control(32768); }
-    nc_test_rx((nc_span){small,sizeof small},s.endpoint,0); nc_udp_refill(io);
+    nc_test_rx((nc_span){small,sizeof small},s.endpoint,0); nc_udp_refill(io,&io->tunnel);
     nc_buf out={bytes,sizeof bytes,0}; nc_endpoint from;
-    for (unsigned i=0;i<2;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768);
+    for (unsigned i=0;i<2;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768);
     const uint8_t tail[10]={1,2,3,4,5,6,7,8,9,10};
-    nc_test_rx((nc_span){tail,10},s.endpoint,0); gro_control(4); nc_udp_refill(io);
-    NC_ASSERT(io->udp_rx.start[32]==0 && io->udp_rx.reserved[32]==65536);
-    for (unsigned i=0;i<60;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==32768);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==13);
-    uint8_t *arena=io->udp_rx.data; arena[64]=arena[2097151]=0xa5; borrow_watch_start(arena,64);
+    nc_test_rx((nc_span){tail,10},s.endpoint,0); gro_control(4); nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_rx.start[32]==0 && io->tunnel.udp_rx.reserved[32]==65536);
+    for (unsigned i=0;i<60;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==32768);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==13);
+    uint8_t *arena=io->tunnel.udp_rx.data; arena[64]=arena[2097151]=0xa5; borrow_watch_start(arena,64);
     nc_span wire; nc_udp_lease lease;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.data==arena && wire.len==4);
-    NC_ASSERT(nc_udp_release(io,&lease)==NC_OK); borrow_wiped_once(4); memset(arena,0xa5,4);
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.data==arena+4 && !memcmp(wire.data,tail+4,4));
-    nc_linux_pending_clear(io); borrow_wiped_once(64); clean_prefix_only(arena,0,4);
-    zero_bytes(arena+4,60); NC_ASSERT(arena[64]==0xa5 && !arena[2097151]);
-    NC_ASSERT(nc_udp_release(io,&lease)==NC_INVALID && !nc_udp_buffered(io));
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.data==arena && wire.len==4);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK); borrow_not_wiped(); memset(arena,0xa5,4);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.data==arena+4 && !memcmp(wire.data,tail+4,4));
+    nc_linux_pending_clear(io); borrow_not_wiped(); clean_prefix_only(arena,0,4);
+    NC_ASSERT(!memcmp(arena+4,tail+4,6) && arena[64]==0xa5 && arena[2097151]==0xa5);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_INVALID && !nc_udp_buffered(&io->tunnel));
     nc_test_wipe_hook(NULL); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void borrow_active_lease_is_cancelled_on_stop_and_loop_faults(void) {
     for (unsigned mode=0;mode<4;++mode) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
-        uint8_t packet[3]={1,2,3}; nc_test_rx((nc_span){packet,3},s.endpoint,0); nc_udp_refill(io);
+        uint8_t packet[3]={1,2,3}; nc_test_rx((nc_span){packet,3},s.endpoint,0); nc_udp_refill(io,&io->tunnel);
         nc_span wire; nc_endpoint from; nc_udp_lease lease;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK); borrow_watch_start(wire.data,64);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK); borrow_watch_start(wire.data,64);
         unsigned calls=nc_test_calls("recvmmsg"); nc_crypto *c=NULL; nc_engine *e=NULL;
         NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
         nc_test_poll_script(mode ? 1 : 0,NULL);
         if (mode==1) nc_test_syscall_fail("poll",EIO,1);
         if (mode==2) nc_test_syscall_fail("clock_gettime",EIO,1);
         if (mode==3) nc_test_poll_fault(POLLERR);
-        NC_ASSERT(nc_linux_run(io,e)==(mode ? 1 : 0)); borrow_wiped_once(64);
-        NC_ASSERT(!nc_udp_buffered(io) && !io->udp_rx.lease.owner && nc_test_calls("recvmmsg")==calls);
-        NC_ASSERT(nc_udp_release(io,&lease)==NC_INVALID);
+        NC_ASSERT(nc_linux_run(io,e)==(mode ? 1 : 0)); borrow_not_wiped();
+        NC_ASSERT(!nc_udp_buffered(&io->tunnel) && !io->tunnel.udp_rx.lease.owner && nc_test_calls("recvmmsg")==calls);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_INVALID);
         nc_test_wipe_hook(NULL); nc_engine_free(e); nc_crypto_free(c); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
-static nc_linux *borrow_loop_io; static size_t borrow_loop_wire; static unsigned borrow_tun_attempts;
+static nc_linux *borrow_loop_io; static size_t borrow_loop_wire; static uint8_t borrow_loop_cipher[64]; static unsigned borrow_tun_attempts;
 static void borrow_before_tun(nc_span ip) {
-    ++borrow_tun_attempts; NC_ASSERT(ip.len==24 && !borrow_loop_io->udp_rx.lease.owner);
-    zero_bytes(borrow_loop_io->udp_rx.data,borrow_loop_wire); borrow_wiped_once(64);
-    clean_prefix_only(borrow_loop_io->rx,0,sizeof borrow_loop_io->rx);
+    ++borrow_tun_attempts; NC_ASSERT(ip.len==24 && !borrow_loop_io->tunnel.udp_rx.lease.owner);
+    NC_ASSERT(!memcmp(borrow_loop_io->tunnel.udp_rx.data,borrow_loop_cipher,borrow_loop_wire)); borrow_not_wiped();
+    clean_prefix_only(borrow_loop_io->tunnel.rx,0,sizeof borrow_loop_io->tunnel.rx);
 }
 static void borrow_loop_releases_before_tun_and_on_engine_rejection(void) {
     for (unsigned mode=0;mode<5;++mode) {
@@ -2996,18 +3086,19 @@ static void borrow_loop_releases_before_tun_and_on_engine_rejection(void) {
         NC_ASSERT(nc_engine_enqueue(a,(nc_span){packet,24},now)==NC_OK && nc_engine_next(a,now,&wire,&kind)==NC_OK);
         nc_engine_sent(a,NC_OK,now); NC_ASSERT(wire.len<=64); borrow_loop_wire=wire.len;
         if (mode==3) bytes[wire.len-1]^=1;
-        nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0); nc_udp_refill(borrow_loop_io);
-        memset(borrow_loop_io->rx,0xa5,sizeof borrow_loop_io->rx);
-        borrow_watch_start(borrow_loop_io->udp_rx.data,64); borrow_tun_attempts=0; nc_test_tun_attempt_hook(borrow_before_tun);
+        memcpy(borrow_loop_cipher,bytes,wire.len);
+        nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0); nc_udp_refill(borrow_loop_io,&borrow_loop_io->tunnel);
+        memset(borrow_loop_io->tunnel.rx,0xa5,sizeof borrow_loop_io->tunnel.rx);
+        borrow_watch_start(borrow_loop_io->tunnel.udp_rx.data,64); borrow_tun_attempts=0; nc_test_tun_attempt_hook(borrow_before_tun);
         if (mode==1) nc_test_syscall_fail("write",EAGAIN,1);
         if (mode==2) nc_test_send_short(true);
         if (mode==4) nc_test_crypto_fault(c,NC_CRYPTO,1);
         nc_test_poll_script(2,NULL);
         NC_ASSERT(nc_linux_run(borrow_loop_io,b)==(mode==2 || mode==4 ? 1 : 0));
         NC_ASSERT(borrow_tun_attempts==(mode==1 ? 2u : mode<3 ? 1u : 0u));
-        NC_ASSERT(borrow_loop_io->engine_rx_rejects==(mode>=3 ? 1u : 0u));
-        NC_ASSERT(!borrow_loop_io->udp_rx.lease.owner && !borrow_loop_io->tun_pending_len); borrow_wiped_once(64);
-        clean_prefix_only(borrow_loop_io->rx,0,sizeof borrow_loop_io->rx);
+        NC_ASSERT(borrow_loop_io->tunnel.engine_rx_rejects==(mode>=3 ? 1u : 0u));
+        NC_ASSERT(!borrow_loop_io->tunnel.udp_rx.lease.owner && !borrow_loop_io->tunnel.tun_pending_len); borrow_not_wiped();
+        clean_prefix_only(borrow_loop_io->tunnel.rx,0,sizeof borrow_loop_io->tunnel.rx);
         nc_test_wipe_hook(NULL); nc_test_tun_attempt_hook(NULL); nc_test_crypto_fault(c,NC_OK,0);
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(borrow_loop_io); borrow_loop_io=NULL;
         NC_ASSERT(!nc_test_open_fds());
@@ -3020,18 +3111,18 @@ static void udp_service_off_has_no_optional_backend_calls(void) {
     nc_test_linux_reset(); nc_settings s; nc_netplan p; settings(&s,&p);
     p.disable_udp_service_diagnostics=true; nc_linux *io=NULL;
     NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK); unsigned samples=meminfo_calls();
-    errno=ENOBUFS; nc_udp_diag_wait(io); nc_udp_stamp t=nc_udp_diag_service_begin(io);
-    nc_udp_diag_service_end(io,t); t=nc_udp_diag_refill_begin(io); nc_udp_diag_refill_end(io,t);
-    nc_udp_diag_elapsed(io,&io->udp_diag.rx8,t); nc_udp_diag_stop(io);
+    errno=ENOBUFS; nc_udp_diag_wait(&io->tunnel); nc_udp_stamp t=nc_udp_diag_service_begin(&io->tunnel);
+    nc_udp_diag_service_end(&io->tunnel,t); t=nc_udp_diag_refill_begin(&io->tunnel); nc_udp_diag_refill_end(&io->tunnel,t);
+    nc_udp_diag_elapsed(&io->tunnel,&io->tunnel.udp_diag.rx8,t); nc_udp_diag_stop(&io->tunnel);
     NC_ASSERT(errno==ENOBUFS && !nc_test_calls("diag_clock_gettime") && meminfo_calls()==samples);
     uint8_t bytes[3]={1,2,3},out[8]; nc_buf b={out,sizeof out,0}; nc_endpoint from;
-    nc_test_rx((nc_span){bytes,3},s.endpoint,0); NC_ASSERT(nc_udp_receive(io,&b,&from)==NC_OK && b.len==3);
+    nc_test_rx((nc_span){bytes,3},s.endpoint,0); NC_ASSERT(nc_udp_receive(io,&io->tunnel,&b,&from)==NC_OK && b.len==3);
     NC_ASSERT(!nc_test_calls("diag_clock_gettime") && meminfo_calls()==samples);
     nc_time now; NC_ASSERT(nc_clock_read(&now)==NC_OK && nc_test_calls("clock_gettime")==2);
     uint32_t mem[SK_MEMINFO_VARS]={0}; mem[SK_MEMINFO_DROPS]=7;
     nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && meminfo_calls()==samples+1);
-    nc_udp_diagnostics d=nc_linux_udp_diagnostics(io);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && meminfo_calls()==samples+1);
+    nc_udp_diagnostics d=nc_linux_udp_diagnostics(&io->tunnel);
     NC_ASSERT(d.drops_ok && d.rx_drops==14 && meminfo_calls()==samples+2 && !nc_test_calls("diag_clock_gettime"));
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
@@ -3049,17 +3140,17 @@ static nc_linux *audit_open(nc_settings *s,bool off) {
 static void udp_flow_audit_tracks_payload_retry_failure_and_cancel(void) {
     for (unsigned off=0;off<2;++off) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=audit_open(&s,off); uint8_t p[33]; audit_packet(p);
-        nc_span ip={p,33}; nc_udp_flow_audit_accept(io,ip);
-        NC_ASSERT(io->udp_flow.accepted.datagrams==1 && io->udp_flow.accepted.payload_bytes==5 && io->udp_flow.active);
-        nc_udp_flow_audit_tun(io,ip,NC_AGAIN); nc_udp_flow_audit_tun(io,ip,NC_AGAIN);
-        NC_ASSERT(io->udp_flow.active && !io->udp_flow.delivered.datagrams);
-        nc_udp_flow_audit_tun(io,ip,NC_OK); nc_udp_flow_audit_tun(io,ip,NC_OK);
-        NC_ASSERT(io->udp_flow.delivered.datagrams==1 && io->udp_flow.delivered.payload_bytes==5 && !io->udp_flow.active);
-        nc_udp_flow_audit_accept(io,ip); nc_udp_flow_audit_tun(io,ip,NC_SYS);
-        nc_udp_flow_audit_accept(io,ip); memcpy(io->tun_pending,p,33); io->tun_pending_len=33;
-        NC_ASSERT(nc_udp_rebind(io)==NC_OK);
-        NC_ASSERT(io->udp_flow.accepted.datagrams==3 && io->udp_flow.failed.datagrams==1 &&
-            io->udp_flow.cancelled.datagrams==1 && io->udp_flow.cancelled.payload_bytes==5 && !io->udp_flow.active && !io->udp_flow.incomplete);
+        nc_span ip={p,33}; nc_udp_flow_audit_accept(&io->tunnel,ip);
+        NC_ASSERT(io->tunnel.udp_flow.accepted.datagrams==1 && io->tunnel.udp_flow.accepted.payload_bytes==5 && io->tunnel.udp_flow.active);
+        nc_udp_flow_audit_tun(&io->tunnel,ip,NC_AGAIN); nc_udp_flow_audit_tun(&io->tunnel,ip,NC_AGAIN);
+        NC_ASSERT(io->tunnel.udp_flow.active && !io->tunnel.udp_flow.delivered.datagrams);
+        nc_udp_flow_audit_tun(&io->tunnel,ip,NC_OK); nc_udp_flow_audit_tun(&io->tunnel,ip,NC_OK);
+        NC_ASSERT(io->tunnel.udp_flow.delivered.datagrams==1 && io->tunnel.udp_flow.delivered.payload_bytes==5 && !io->tunnel.udp_flow.active);
+        nc_udp_flow_audit_accept(&io->tunnel,ip); nc_udp_flow_audit_tun(&io->tunnel,ip,NC_SYS);
+        nc_udp_flow_audit_accept(&io->tunnel,ip); memcpy(io->tunnel.tun_pending,p,33); io->tunnel.tun_pending_len=33;
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
+        NC_ASSERT(io->tunnel.udp_flow.accepted.datagrams==3 && io->tunnel.udp_flow.failed.datagrams==1 &&
+            io->tunnel.udp_flow.cancelled.datagrams==1 && io->tunnel.udp_flow.cancelled.payload_bytes==5 && !io->tunnel.udp_flow.active && !io->tunnel.udp_flow.incomplete);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -3068,8 +3159,8 @@ static void udp_flow_audit_tracks_payload_retry_failure_and_cancel(void) {
 static void udp_flow_audit_filters_marks_ambiguity_and_saturates(void) {
     for (unsigned mode=0;mode<10;++mode) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=audit_open(&s,false); uint8_t p[33]; audit_packet(p);
-        nc_span ip={p,33}; nc_udp_flow_audit_accept(io,ip); nc_udp_flow_audit_tun(io,ip,NC_OK);
-        NC_ASSERT(io->udp_flow.pinned && io->udp_flow.accepted.datagrams==1);
+        nc_span ip={p,33}; nc_udp_flow_audit_accept(&io->tunnel,ip); nc_udp_flow_audit_tun(&io->tunnel,ip,NC_OK);
+        NC_ASSERT(io->tunnel.udp_flow.pinned && io->tunnel.udp_flow.accepted.datagrams==1);
         if (mode==0) p[12]=11; /* unrelated source */
         if (mode==1) p[21]=0x50; /* unrelated source port */
         if (mode==2) p[19]=4; /* destination change */
@@ -3079,25 +3170,25 @@ static void udp_flow_audit_filters_marks_ambiguity_and_saturates(void) {
         if (mode==6) p[3]=34; /* incomplete IP */
         if (mode==7) p[25]=14; /* UDP length exceeds IP */
         if (mode==8) ip.len=22; /* incomplete matching UDP header */
-        if (mode==9) { io->udp_flow.accepted.datagrams=UINT64_MAX; io->udp_flow.accepted.payload_bytes=UINT64_MAX-1; }
-        nc_udp_flow_audit_accept(io,ip);
-        if (mode<2) NC_ASSERT(io->udp_flow.accepted.datagrams==1 && !io->udp_flow.incomplete);
-        else NC_ASSERT(io->udp_flow.incomplete);
-        if (mode==9) NC_ASSERT(io->udp_flow.overflow && io->udp_flow.accepted.datagrams==UINT64_MAX && io->udp_flow.accepted.payload_bytes==UINT64_MAX);
+        if (mode==9) { io->tunnel.udp_flow.accepted.datagrams=UINT64_MAX; io->tunnel.udp_flow.accepted.payload_bytes=UINT64_MAX-1; }
+        nc_udp_flow_audit_accept(&io->tunnel,ip);
+        if (mode<2) NC_ASSERT(io->tunnel.udp_flow.accepted.datagrams==1 && !io->tunnel.udp_flow.incomplete);
+        else NC_ASSERT(io->tunnel.udp_flow.incomplete);
+        if (mode==9) NC_ASSERT(io->tunnel.udp_flow.overflow && io->tunnel.udp_flow.accepted.datagrams==UINT64_MAX && io->tunnel.udp_flow.accepted.payload_bytes==UINT64_MAX);
         nc_linux_pending_clear(io); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
 static nc_linux *audit_loop_io;
 static unsigned audit_release_observations;
-static void audit_release_wipe(void *data,size_t len) {
-    uintptr_t at=(uintptr_t)data,base=(uintptr_t)audit_loop_io->udp_rx.data;
-    if (len && at>=base && at-base<sizeof audit_loop_io->udp_rx.data && audit_loop_io->udp_rx.lease.owner) {
-        NC_ASSERT(audit_loop_io->udp_flow.accepted.datagrams==1 && audit_loop_io->udp_flow.accepted.payload_bytes==5);
+static void audit_release_metadata(void *data,size_t len) {
+    uintptr_t at=(uintptr_t)data,base=(uintptr_t)audit_loop_io->tunnel.udp_rx.from;
+    if (len && at>=base && at-base<sizeof audit_loop_io->tunnel.udp_rx.from && audit_loop_io->tunnel.udp_rx.lease.owner) {
+        NC_ASSERT(audit_loop_io->tunnel.udp_flow.accepted.datagrams==1 && audit_loop_io->tunnel.udp_flow.accepted.payload_bytes==5);
         ++audit_release_observations;
     }
 }
 static void audit_before_tun(nc_span ip) {
-    NC_ASSERT(ip.len==33 && !audit_loop_io->udp_rx.lease.owner && audit_loop_io->udp_flow.accepted.datagrams==1);
+    NC_ASSERT(ip.len==33 && !audit_loop_io->tunnel.udp_rx.lease.owner && audit_loop_io->tunnel.udp_flow.accepted.datagrams==1);
 }
 /* Real authenticated engine output must be counted before releasing the lease,
  * with one delivery after retry, one terminal failure, or explicit cancellation. */
@@ -3112,7 +3203,7 @@ static void udp_flow_audit_integrates_authenticated_delivery(void) {
         uint8_t packet[33],bytes[1600]; audit_packet(packet); packet[15]=3; packet[19]=1; nc_buf wire={bytes,sizeof bytes,0}; nc_kind kind;
         NC_ASSERT(nc_engine_enqueue(a,(nc_span){packet,33},now)==NC_OK && nc_engine_next(a,now,&wire,&kind)==NC_OK);
         nc_engine_sent(a,NC_OK,now); nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);
-        audit_release_observations=0; nc_test_wipe_hook(audit_release_wipe);
+        audit_release_observations=0; nc_test_wipe_hook(audit_release_metadata);
         nc_test_tun_attempt_hook(audit_before_tun);
         if (mode==1 || mode==3) nc_test_syscall_fail("write",EAGAIN,1);
         if (mode==2) nc_test_send_short(true);
@@ -3140,7 +3231,7 @@ static void udp_service_modes_preserve_fifo_gro_fairness_and_wipes(void) {
     for (unsigned off=0;off<2;++off) {
         parity_service_off=off;
         refill_full_ring_reuses_only_released_records();
-        borrow_aliases_gro_and_releases_each_byte_once();
+        borrow_aliases_gro_and_releases_without_wiping();
         rx_delivery_services_generated_reverse_ip_without_large_backlog();
         receive_wipes_packet_spans_including_short_tun_write();
         borrow_loop_releases_before_tun_and_on_engine_rejection();
@@ -3238,7 +3329,7 @@ static void udp_rx_budget_netplan_rejects_before_io_and_preserves_zero_legacy(vo
         NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,now,&e)==NC_OK);
         uint8_t bad[3]={1,2,3}; nc_test_rx_continuous((nc_span){bad,3},s.endpoint,0);
         nc_test_poll_script(1,NULL); char log[NC_TEST_LOOP_LOG_CAP(16384)]; NC_ASSERT(run_log(io,e,log,sizeof log)==0);
-        NC_ASSERT(io->engine_rx_rejects==want[i] && !io->drops && !nc_test_calls("diag_clock_gettime"));
+        NC_ASSERT(io->tunnel.engine_rx_rejects==want[i] && !io->drops && !nc_test_calls("diag_clock_gettime"));
         nc_engine_free(e); nc_crypto_free(c); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -3247,7 +3338,7 @@ static void budget_turn_poll(unsigned turn) {
     /* A timer/STOP checkpoint is required between complete logical turns. */
     NC_ASSERT(nc_test_calls("clock_gettime")==1+turn);
     if (turn<2) return;
-    NC_ASSERT(budget_turn_io->drops+budget_turn_io->engine_rx_rejects==(turn-1)*budget_turn_cap);
+    NC_ASSERT(budget_turn_io->drops+budget_turn_io->tunnel.engine_rx_rejects==(turn-1)*budget_turn_cap);
     NC_ASSERT(nc_test_calls("sendto")==8*(turn-1) && nc_test_calls("tun-read")>=1);
 }
 /* Successful transport output still gets TX8 and TUN input is read after every
@@ -3267,7 +3358,7 @@ static void udp_rx_budget_mixed_turns_preserve_tx8_and_tun_service(void) {
         for (unsigned i=0;i<17;++i) NC_ASSERT(nc_engine_enqueue(b,(nc_span){reply,24},now)==NC_OK);
         nc_test_tun_rx((nc_span){reply,24}); nc_test_poll_script(2,budget_turn_poll); char log[NC_TEST_LOOP_LOG_CAP(16384)];
         NC_ASSERT(run_log(budget_turn_io,b,log,sizeof log)==0);
-        NC_ASSERT(budget_turn_io->drops==caps[m] && budget_turn_io->engine_rx_rejects==caps[m]);
+        NC_ASSERT(budget_turn_io->drops==caps[m] && budget_turn_io->tunnel.engine_rx_rejects==caps[m]);
         NC_ASSERT(nc_test_calls("sendto")==16 && !nc_test_calls("diag_clock_gettime"));
         unsigned sends=0;
         for (size_t i=0;i<nc_test_journal_count;++i) if (!strcmp(nc_test_journal[i].name,"sendto")) {
@@ -3282,8 +3373,8 @@ static void udp_rx_budget_mixed_turns_preserve_tx8_and_tun_service(void) {
 static nc_linux *budget_pending_io;
 static void budget_pending_poll(unsigned turn) {
     if (turn>=2) {
-        NC_ASSERT(budget_pending_io->tun_pending_len==24 && nc_test_tun_writes()==1);
-        NC_ASSERT(!budget_pending_io->udp_rx.lease.owner && budget_pending_io->udp_gro_segments==1);
+        NC_ASSERT(budget_pending_io->tunnel.tun_pending_len==24 && nc_test_tun_writes()==1);
+        NC_ASSERT(!budget_pending_io->tunnel.udp_rx.lease.owner && budget_pending_io->tunnel.udp_gro_segments==1);
         nc_test_poll_ready(0,0); /* Retain plaintext until the scripted STOP. */
     }
 }
@@ -3315,12 +3406,12 @@ static void udp_rx_budget_authenticated_gro_pending_stop_and_fatal_cleanup(void)
         char log[NC_TEST_LOOP_LOG_CAP(16384)]; NC_ASSERT(run_log(budget_pending_io,b,log,sizeof log)==(mode>=2 ? 1 : 0));
         unsigned accepted=mode==0 ? caps[m] : mode==1 ? 1 : mode==2 ? 0 : 40;
         nc_stats after; nc_engine_stats(b,&after); NC_ASSERT(after.rx==before.rx+accepted);
-        NC_ASSERT(nc_test_tun_writes()==accepted && budget_pending_io->engine_rx_rejects==(mode==2 ? 1u : 0u));
-        NC_ASSERT(budget_pending_io->udp_gro_segments==(mode==2 ? 1u : accepted));
+        NC_ASSERT(nc_test_tun_writes()==accepted && budget_pending_io->tunnel.engine_rx_rejects==(mode==2 ? 1u : 0u));
+        NC_ASSERT(budget_pending_io->tunnel.udp_gro_segments==(mode==2 ? 1u : accepted));
         NC_ASSERT(budget_pending_io->drops==(mode==3 ? 1u : 0u));
-        NC_ASSERT(!budget_pending_io->tun_pending_len && !nc_udp_buffered(budget_pending_io) && !budget_pending_io->udp_rx.lease.owner);
-        zero_bytes(budget_pending_io->udp_rx.data,sizeof budget_pending_io->udp_rx.data);
-        zero_bytes(budget_pending_io->tun_pending,sizeof budget_pending_io->tun_pending);
+        NC_ASSERT(!budget_pending_io->tunnel.tun_pending_len && !nc_udp_buffered(&budget_pending_io->tunnel) && !budget_pending_io->tunnel.udp_rx.lease.owner);
+        rx_arena_released(budget_pending_io);
+        zero_bytes(budget_pending_io->tunnel.tun_pending,sizeof budget_pending_io->tunnel.tun_pending);
         NC_ASSERT(!nc_test_calls("diag_clock_gettime")); nc_test_crypto_fault(c,NC_OK,0);
         nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(budget_pending_io); budget_pending_io=NULL;
         NC_ASSERT(!nc_test_open_fds());
@@ -3344,12 +3435,12 @@ static void split2k_netplan_validates_before_io_and_snapshots_policy(void) {
         p.udp_rx_layout=split ? NC_UDP_RX_SPLIT2K : NC_UDP_RX_COMPACT; p.udp_rx_budget=16;
         nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
         p.udp_rx_layout=split ? NC_UDP_RX_COMPACT : NC_UDP_RX_SPLIT2K; p.udp_rx_budget=32;
-        NC_ASSERT(io->udp_rx_layout==(split ? NC_UDP_RX_SPLIT2K : NC_UDP_RX_COMPACT) && io->udp_rx_budget==16);
+        NC_ASSERT(io->tunnel.udp_rx_layout==(split ? NC_UDP_RX_SPLIT2K : NC_UDP_RX_COMPACT) && io->tunnel.udp_rx_budget==16);
         uint8_t packet[33]={7}; nc_test_rx((nc_span){packet,sizeof packet},s.endpoint,0);
         nc_span wire; nc_endpoint from; nc_udp_lease lease;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==33 && !memcmp(wire.data,packet,33));
-        NC_ASSERT(io->udp_rx.messages[0].msg_hdr.msg_iovlen==(split ? 2u : 1u));
-        NC_ASSERT(nc_udp_release(io,&lease)==NC_OK); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==33 && !memcmp(wire.data,packet,33));
+        NC_ASSERT(io->tunnel.udp_rx.messages[0].msg_hdr.msg_iovlen==(split ? 2u : 1u));
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
 /* Wrong thresholds, head-only receive, a missing prepend, oversized acceptance
@@ -3365,7 +3456,7 @@ static void split2k_boundaries_keep_full_wire_and_gro_and_reject_invalid(void) {
         if (c==8) nc_test_rx_metadata(AF_INET,sizeof(struct sockaddr_in),65537);
         if (c==11) gro_control(-1);
         const uint8_t neighbour[3]={91,92,93}; nc_endpoint peer=s.endpoint; ++peer.port;
-        nc_test_rx((nc_span){neighbour,3},peer,0); nc_udp_refill(io);
+        nc_test_rx((nc_span){neighbour,3},peer,0); nc_udp_refill(io,&io->tunnel);
         bool valid=c==1 || c==2 || c==3 || c==4 || c==6 || c==7;
         nc_endpoint sentinel={.port=123,.ipv4={1,2,3,4}},from=sentinel;
         nc_span wire; nc_udp_lease lease;
@@ -3375,21 +3466,21 @@ static void split2k_boundaries_keep_full_wire_and_gro_and_reject_invalid(void) {
                 size_t want=lengths[c]-offset;
                 if (c==6 && want>65507) want=65507;
                 if (c==7 && want>2048) want=2048;
-                NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==want);
-                NC_ASSERT(wire.data==io->udp_rx.data+(lengths[c]>2048 ? 1048576 : 0)+offset);
+                NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==want);
+                NC_ASSERT(wire.data==io->tunnel.udp_rx.data+(lengths[c]>2048 ? 1048576 : 0)+offset);
                 NC_ASSERT(!memcmp(wire.data,source+offset,want) && from.port==s.endpoint.port);
-                if (lengths[c]>2048) zero_bytes(io->udp_rx.data,2048);
-                NC_ASSERT(nc_udp_release(io,&lease)==NC_OK); offset+=want;
+                if (lengths[c]>2048) NC_ASSERT(!memcmp(io->tunnel.udp_rx.data,source,2048));
+                NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK); offset+=want;
             } while (offset<lengths[c]);
         } else {
-            NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_DROP && !wire.len && !lease.owner);
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_DROP && !wire.len && !lease.owner);
             NC_ASSERT(!memcmp(&from,&sentinel,sizeof from));
         }
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==3 && from.port==peer.port);
-        NC_ASSERT(wire.data==io->udp_rx.data+2048 && !memcmp(wire.data,neighbour,3));
-        NC_ASSERT(nc_udp_release(io,&lease)==NC_OK && !io->udp_rx.used && !io->udp_rx.large_used_mask);
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_AGAIN);
-        zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==3 && from.port==peer.port);
+        NC_ASSERT(wire.data==io->tunnel.udp_rx.data+2048 && !memcmp(wire.data,neighbour,3));
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && !io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN);
+        rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -3399,35 +3490,35 @@ static void split2k_small_capacity_refill_and_cursor_wrap_preserve_fifo(void) {
     const unsigned counts[]={1,8,32,512};
     for (unsigned k=0;k<4;++k) for (unsigned wrap=0;wrap<2;++wrap) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=split_opened(&s);
-        unsigned begin=wrap ? UINT_MAX-7 : 0; io->udp_rx.next=io->udp_rx.count=begin;
+        unsigned begin=wrap ? UINT_MAX-7 : 0; io->tunnel.udp_rx.next=io->tunnel.udp_rx.count=begin;
         uint8_t packet[2048];
         for (unsigned i=0;i<=counts[k];++i) {
             memset(packet,(int)(i%251+1),sizeof packet); nc_endpoint peer=s.endpoint; peer.port=(uint16_t)(9000+i);
             nc_test_rx((nc_span){packet,sizeof packet},peer,0);
         }
-        nc_udp_refill(io); unsigned retained=counts[k]<512 ? counts[k]+1 : 512;
-        NC_ASSERT(io->udp_rx.count-io->udp_rx.next==retained && !io->udp_rx.large_used_mask);
-        NC_ASSERT(io->udp_rx.used==(size_t)retained*2048 && nc_test_rx_available()==(counts[k]==512 ? 1u : 0u));
+        nc_udp_refill(io,&io->tunnel); unsigned retained=counts[k]<512 ? counts[k]+1 : 512;
+        NC_ASSERT(io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==retained && !io->tunnel.udp_rx.large_used_mask);
+        NC_ASSERT(io->tunnel.udp_rx.used==(size_t)retained*2048 && nc_test_rx_available()==(counts[k]==512 ? 1u : 0u));
         for (size_t j=0;j<nc_test_journal_count;++j) if (!strcmp(nc_test_journal[j].name,"recvmmsg"))
             NC_ASSERT(nc_test_journal[j].arg>=1 && nc_test_journal[j].arg<=16);
         for (unsigned i=0;i<retained;++i) {
             nc_span wire; nc_endpoint from; nc_udp_lease lease;
-            NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==2048 && from.port==9000+i);
-            NC_ASSERT(wire.data==io->udp_rx.data+(size_t)((begin+i)%512)*2048);
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==2048 && from.port==9000+i);
+            NC_ASSERT(wire.data==io->tunnel.udp_rx.data+(size_t)((begin+i)%512)*2048);
             for (size_t j=0;j<2048;++j) NC_ASSERT(wire.data[j]==i%251+1);
-            NC_ASSERT(nc_udp_release(io,&lease)==NC_OK);
+            NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);
             if (!i && counts[k]==512) {
-                nc_udp_refill(io);
-                NC_ASSERT(!nc_test_rx_available() && io->udp_rx.count-io->udp_rx.next==512 && !io->udp_rx.large_used_mask);
+                nc_udp_refill(io,&io->tunnel);
+                NC_ASSERT(!nc_test_rx_available() && io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==512 && !io->tunnel.udp_rx.large_used_mask);
             }
         }
         if (counts[k]==512) {
             nc_span wire; nc_endpoint from; nc_udp_lease lease;
-            NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && from.port==9512 && wire.len==2048 && wire.data[0]==11);
-            NC_ASSERT(nc_udp_release(io,&lease)==NC_OK);
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && from.port==9512 && wire.len==2048 && wire.data[0]==11);
+            NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);
         }
-        NC_ASSERT(!io->udp_rx.used && !io->udp_rx.large_used_mask && io->udp_rx_arena_high_water<=1048576);
-        nc_linux_pending_clear(io); zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+        NC_ASSERT(!io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask && io->tunnel.udp_rx_arena_high_water<=1048576);
+        nc_linux_pending_clear(io); rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -3437,23 +3528,23 @@ static void split2k_large_capacity_pauses_and_refills_after_final_release(void) 
     nc_test_linux_reset(); nc_settings s; nc_linux *io=split_opened(&s);
     uint8_t source[65536]; memset(source,0x63,sizeof source);
     for (unsigned i=0;i<17;++i) { nc_test_rx((nc_span){source,sizeof source},s.endpoint,0); gro_control(32768); }
-    uint8_t small[3]={7,8,9}; nc_test_rx((nc_span){small,3},s.endpoint,0); nc_udp_refill(io);
-    NC_ASSERT(io->udp_rx.count==16 && io->udp_rx.large_used_mask==UINT16_MAX && io->udp_rx.used==1048576);
-    NC_ASSERT(nc_test_rx_available()==2 && io->udp_rx_max_batch==16 && io->udp_rx_max_prefill==16);
+    uint8_t small[3]={7,8,9}; nc_test_rx((nc_span){small,3},s.endpoint,0); nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_rx.count==16 && io->tunnel.udp_rx.large_used_mask==UINT16_MAX && io->tunnel.udp_rx.used==1048576);
+    NC_ASSERT(nc_test_rx_available()==2 && io->tunnel.udp_rx_max_batch==16 && io->tunnel.udp_rx_max_prefill==16);
     nc_span wire; nc_endpoint from; nc_udp_lease lease;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==32768 && nc_udp_release(io,&lease)==NC_OK);
-    unsigned calls=nc_test_calls("recvmmsg"); nc_udp_refill(io);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==32768 && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+    unsigned calls=nc_test_calls("recvmmsg"); nc_udp_refill(io,&io->tunnel);
     NC_ASSERT(nc_test_calls("recvmmsg")==calls && nc_test_rx_available()==2);
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==32768 && nc_udp_release(io,&lease)==NC_OK);
-    nc_udp_refill(io); NC_ASSERT(nc_test_rx_available()==1 && io->udp_rx.large_used_mask==UINT16_MAX);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==32768 && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_rx_available()==1 && io->tunnel.udp_rx.large_used_mask==UINT16_MAX);
     for (unsigned i=1;i<17;++i) for (unsigned segment=0;segment<2;++segment) {
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==32768 && !memcmp(wire.data,source+segment*32768,32768));
-        NC_ASSERT(nc_udp_release(io,&lease)==NC_OK);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==32768 && !memcmp(wire.data,source+segment*32768,32768));
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);
     }
-    NC_ASSERT(!io->udp_rx.large_used_mask && !io->udp_rx.used); nc_udp_refill(io);
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==3 && !memcmp(wire.data,small,3));
-    NC_ASSERT(wire.data==io->udp_rx.data+17*2048 && nc_udp_release(io,&lease)==NC_OK);
-    nc_linux_pending_clear(io); zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+    NC_ASSERT(!io->tunnel.udp_rx.large_used_mask && !io->tunnel.udp_rx.used); nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==3 && !memcmp(wire.data,small,3));
+    NC_ASSERT(wire.data==io->tunnel.udp_rx.data+17*2048 && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+    nc_linux_pending_clear(io); rx_arena_released(io); batch_metadata_zero(io,0);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Short batches must release every unused provisional buffer. A negative or
@@ -3466,31 +3557,31 @@ static void split2k_partial_batches_and_terminal_rollback_preserve_live_bytes(vo
         for (unsigned i=0;i<33;++i) nc_test_rx((nc_span){packet,i%3 ? 17u : 2049u},s.endpoint,0);
         /* Each artificial short result ends one inline service. Explicit
          * subsequent services still exercise every provisional reservation. */
-        for (unsigned service=0;service<33 && nc_test_rx_available();++service) nc_udp_refill(io);
-        NC_ASSERT(io->udp_rx.count==33 && io->udp_rx.used==11*65536+22*2048);
+        for (unsigned service=0;service<33 && nc_test_rx_available();++service) nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(io->tunnel.udp_rx.count==33 && io->tunnel.udp_rx.used==11*65536+22*2048);
         NC_ASSERT(!nc_test_rx_available());
         /* Batch reservations precede publication: returned small heads can
          * leave holes between live IDs. Verify ownership, not ID ordering. */
         uint16_t owned=0; unsigned large_count=0;
         for (unsigned i=0;i<33;++i) {
-            unsigned id=io->udp_rx.large_id[i]; size_t start=(size_t)i*2048;
+            unsigned id=io->tunnel.udp_rx.large_id[i]; size_t start=(size_t)i*2048;
             if (i%3==0) {
                 NC_ASSERT(id<16 && !(owned&(1u<<id))); owned|=(uint16_t)(1u<<id); ++large_count;
                 start=1048576+(size_t)id*65536;
             } else NC_ASSERT(id==UINT8_MAX);
-            NC_ASSERT(io->udp_rx.start[i]==start && !memcmp(io->udp_rx.data+start,packet,i%3 ? 17u : 2049u));
+            NC_ASSERT(io->tunnel.udp_rx.start[i]==start && !memcmp(io->tunnel.udp_rx.data+start,packet,i%3 ? 17u : 2049u));
         }
-        NC_ASSERT(large_count==11 && io->udp_rx.large_used_mask==owned);
+        NC_ASSERT(large_count==11 && io->tunnel.udp_rx.large_used_mask==owned);
         for (unsigned i=0;i<33;++i) {
-            unsigned id=io->udp_rx.large_id[i]; nc_span wire; nc_endpoint from; nc_udp_lease lease;
-            NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==(i%3 ? 17u : 2049u));
-            NC_ASSERT(!memcmp(wire.data,packet,wire.len) && from.port==s.endpoint.port && nc_udp_release(io,&lease)==NC_OK);
+            unsigned id=io->tunnel.udp_rx.large_id[i]; nc_span wire; nc_endpoint from; nc_udp_lease lease;
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==(i%3 ? 17u : 2049u));
+            NC_ASSERT(!memcmp(wire.data,packet,wire.len) && from.port==s.endpoint.port && nc_udp_release(&io->tunnel,&lease)==NC_OK);
             if (i%3==0) owned&=(uint16_t)~(1u<<id);
-            NC_ASSERT(io->udp_rx.large_used_mask==owned);
+            NC_ASSERT(io->tunnel.udp_rx.large_used_mask==owned);
         }
-        NC_ASSERT(!owned && !io->udp_rx.used);
-        nc_linux_pending_clear(io); NC_ASSERT(!io->udp_rx.large_used_mask && !io->udp_rx.used);
-        zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+        NC_ASSERT(!owned && !io->tunnel.udp_rx.used);
+        nc_linux_pending_clear(io); NC_ASSERT(!io->tunnel.udp_rx.large_used_mask && !io->tunnel.udp_rx.used);
+        rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
     const int errors[]={EAGAIN,EINTR,EIO,0,17};
@@ -3498,55 +3589,55 @@ static void split2k_partial_batches_and_terminal_rollback_preserve_live_bytes(vo
         nc_test_linux_reset(); nc_settings s; nc_linux *io=split_opened(&s);
         uint8_t large[2049],small[17]; memset(large,0x51,sizeof large); memset(small,0x39,sizeof small);
         nc_test_rx((nc_span){large,sizeof large},s.endpoint,0); nc_test_rx((nc_span){small,sizeof small},s.endpoint,0);
-        nc_udp_refill(io); NC_ASSERT(io->udp_rx.large_used_mask==1 && io->udp_rx.used==67584);
-        io->udp_rx.data[1048575]=0xa5;
+        nc_udp_refill(io,&io->tunnel); NC_ASSERT(io->tunnel.udp_rx.large_used_mask==1 && io->tunnel.udp_rx.used==67584);
+        io->tunnel.udp_rx.data[1048575]=0xa5;
         if (k<3) nc_test_syscall_fail("recvmmsg",errors[k],1);
         else nc_test_batch_result(errors[k]);
-        nc_udp_refill(io);
-        NC_ASSERT(io->udp_rx.count==2 && io->udp_rx.large_used_mask==1 && io->udp_rx.used==67584);
-        NC_ASSERT(!memcmp(io->udp_rx.data+1048576,large,2049) && !memcmp(io->udp_rx.data+2048,small,17));
-        NC_ASSERT(io->udp_rx.data[1048575]==0xa5);
-        zero_bytes(io->udp_rx.data+4096,15*2048); zero_bytes(io->udp_rx.data+1114112,15*65536);
-        NC_ASSERT(io->udp_rx.terminal==(k<2 ? NC_AGAIN : NC_SYS));
-        NC_ASSERT(io->udp_rx.terminal_errno==(k<3 ? errors[k] : EPROTO));
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(io->tunnel.udp_rx.count==2 && io->tunnel.udp_rx.large_used_mask==1 && io->tunnel.udp_rx.used==67584);
+        NC_ASSERT(!memcmp(io->tunnel.udp_rx.data+1048576,large,2049) && !memcmp(io->tunnel.udp_rx.data+2048,small,17));
+        NC_ASSERT(io->tunnel.udp_rx.data[1048575]==0xa5);
+        zero_bytes(io->tunnel.udp_rx.data+4096,15*2048); zero_bytes(io->tunnel.udp_rx.data+1114112,15*65536);
+        NC_ASSERT(io->tunnel.udp_rx.terminal==(k<2 ? NC_AGAIN : NC_SYS));
+        NC_ASSERT(io->tunnel.udp_rx.terminal_errno==(k<3 ? errors[k] : EPROTO));
         nc_span wire; nc_endpoint from; nc_udp_lease lease;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==2049 && nc_udp_release(io,&lease)==NC_OK);
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==17 && nc_udp_release(io,&lease)==NC_OK);
-        errno=0; NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==(k<2 ? NC_AGAIN : NC_SYS));
-        NC_ASSERT(errno==(k<3 ? errors[k] : EPROTO) && !io->udp_rx.large_used_mask);
-        io->udp_rx.data[1048575]=0; zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==2049 && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==17 && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+        errno=0; NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==(k<2 ? NC_AGAIN : NC_SYS));
+        NC_ASSERT(errno==(k<3 ? errors[k] : EPROTO) && !io->tunnel.udp_rx.large_used_mask);
+        io->tunnel.udp_rx.data[1048575]=0; rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
-/* Promotion erases its old head, release erases only the borrowed segment,
- * and successful rebind/cancel skips an already erased prefix. */
-static void split2k_large_lease_wipe_and_rebind_preserve_generation(void) {
+/* Promotion keeps its old wire head; release/rebind revoke ownership without
+ * cleansing the aggregate, including a previously released prefix. */
+static void split2k_large_lease_release_and_rebind_preserve_generation(void) {
     for (unsigned rebind=0;rebind<2;++rebind) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=split_opened(&s);
         uint8_t source[65536]; memset(source,0x61,sizeof source);
-        borrow_watch_start(io->udp_rx.data,64); nc_test_rx((nc_span){source,sizeof source},s.endpoint,0); gro_control(32768);
-        nc_udp_refill(io); borrow_wiped_once(64); zero_bytes(io->udp_rx.data,2048);
-        uint8_t *large=io->udp_rx.data+1048576; borrow_watch_start(large,64);
+        borrow_watch_start(io->tunnel.udp_rx.data,64); nc_test_rx((nc_span){source,sizeof source},s.endpoint,0); gro_control(32768);
+        nc_udp_refill(io,&io->tunnel); borrow_not_wiped(); NC_ASSERT(!memcmp(io->tunnel.udp_rx.data,source,2048));
+        uint8_t *large=io->tunnel.udp_rx.data+1048576; borrow_watch_start(large,64);
         nc_span wire; nc_endpoint from; nc_udp_lease first,lease;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&first)==NC_OK && wire.data==large);
-        unsigned calls=nc_test_calls("recvmmsg"); nc_udp_refill(io); NC_ASSERT(nc_test_calls("recvmmsg")==calls);
-        NC_ASSERT(nc_udp_release(io,&first)==NC_OK); borrow_wiped_once(64); memset(large,0xa5,64);
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.data==large+32768 && wire.len==32768);
-        int fd=io->udp; uint64_t generation=io->generation;
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&first)==NC_OK && wire.data==large);
+        unsigned calls=nc_test_calls("recvmmsg"); nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("recvmmsg")==calls);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&first)==NC_OK); borrow_not_wiped(); memset(large,0xa5,64);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.data==large+32768 && wire.len==32768);
+        int fd=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
         nc_test_syscall_fail("bind",EIO,1);
-        NC_ASSERT(nc_udp_rebind(io)==NC_SYS && io->udp==fd && io->generation==generation && io->udp_rx.large_used_mask==1);
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.udp==fd && io->tunnel.generation==generation && io->tunnel.udp_rx.large_used_mask==1);
         NC_ASSERT(!memcmp(wire.data,source+32768,32768));
-        if (rebind) NC_ASSERT(nc_udp_rebind(io)==NC_OK && io->udp!=fd && io->generation==generation+1);
+        if (rebind) NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=fd && io->tunnel.generation==generation+1);
         else nc_linux_pending_clear(io);
-        borrow_wiped_once(64); for (size_t i=0;i<64;++i) NC_ASSERT(large[i]==0xa5);
-        zero_bytes(large+64,65536-64);
-        NC_ASSERT(!io->udp_rx.large_used_mask && !io->udp_rx.used && !io->udp_rx.lease.owner);
-        NC_ASSERT(nc_udp_release(io,&lease)==NC_INVALID && nc_udp_release(io,&first)==NC_INVALID);
+        borrow_not_wiped(); for (size_t i=0;i<64;++i) NC_ASSERT(large[i]==0xa5);
+        NC_ASSERT(!memcmp(large+64,source+64,65536-64));
+        NC_ASSERT(!io->tunnel.udp_rx.large_used_mask && !io->tunnel.udp_rx.used && !io->tunnel.udp_rx.lease.owner);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_INVALID && nc_udp_release(&io->tunnel,&first)==NC_INVALID);
         nc_test_wipe_hook(NULL); memset(large,0,64);
         uint8_t fresh[2049]; memset(fresh,0x42,sizeof fresh); nc_test_rx((nc_span){fresh,sizeof fresh},s.endpoint,0);
-        nc_udp_lease next; NC_ASSERT(nc_udp_borrow(io,&wire,&from,&next)==NC_OK && next.serial>lease.serial && wire.len==2049);
-        NC_ASSERT(!memcmp(wire.data,fresh,2049) && nc_udp_release(io,&next)==NC_OK);
-        nc_linux_pending_clear(io); zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+        nc_udp_lease next; NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&next)==NC_OK && next.serial>lease.serial && wire.len==2049);
+        NC_ASSERT(!memcmp(wire.data,fresh,2049) && nc_udp_release(&io->tunnel,&next)==NC_OK);
+        nc_linux_pending_clear(io); rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -3554,7 +3645,7 @@ static void split2k_large_lease_wipe_and_rebind_preserve_generation(void) {
  * stale token, signal/fatal cleanup and logical-budget behavior. */
 static void split2k_preserves_existing_gro_lease_and_budget_semantics(void) {
     parity_split=true;
-    borrow_aliases_gro_and_releases_each_byte_once();
+    borrow_aliases_gro_and_releases_without_wiping();
     borrow_copy_refusal_keeps_public_dirty_prefix_and_short_tail();
     borrow_tokens_reject_foreign_stale_double_and_changed_fields();
     borrow_cancel_and_rebind_invalidate_only_the_old_lease();
@@ -3579,24 +3670,24 @@ static void split_observe_small_wipes(void *data,size_t len) {
  * clearing of whole staging windows would add work and violate that ownership. */
 static void split2k_small_admission_avoids_overflow_wipes_and_bounds_empty_records(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=split_opened(&s);
-    split_wipe_arena=(uintptr_t)io->udp_rx.data; split_arena_wipes=split_overflow_wipes=0;
+    split_wipe_arena=(uintptr_t)io->tunnel.udp_rx.data; split_arena_wipes=split_overflow_wipes=0;
     nc_test_wipe_hook(split_observe_small_wipes);
     uint8_t packet[17]={7}; nc_test_rx((nc_span){packet,sizeof packet},s.endpoint,0);
-    nc_udp_refill(io); NC_ASSERT(!split_arena_wipes && !split_overflow_wipes && !io->udp_rx.large_used_mask);
-    nc_udp_refill(io); NC_ASSERT(!split_arena_wipes && !split_overflow_wipes && !io->udp_rx.large_used_mask);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(!split_arena_wipes && !split_overflow_wipes && !io->tunnel.udp_rx.large_used_mask);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(!split_arena_wipes && !split_overflow_wipes && !io->tunnel.udp_rx.large_used_mask);
     nc_span wire; nc_endpoint from; nc_udp_lease lease;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.data==io->udp_rx.data && wire.len==17);
-    NC_ASSERT(nc_udp_release(io,&lease)==NC_OK && split_arena_wipes==64 && !split_overflow_wipes);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.data==io->tunnel.udp_rx.data && wire.len==17);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && !split_arena_wipes && !split_overflow_wipes);
     nc_test_wipe_hook(NULL); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 
     nc_test_linux_reset(); io=split_opened(&s); nc_test_batch_limit(1);
     for (unsigned i=0;i<513;++i) nc_test_rx((nc_span){0},s.endpoint,0);
-    for (unsigned i=0;i<512;++i) nc_udp_refill(io);
-    NC_ASSERT(io->udp_rx.count==512 && io->udp_rx.used==1048576 && !io->udp_rx.large_used_mask);
+    for (unsigned i=0;i<512;++i) nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_rx.count==512 && io->tunnel.udp_rx.used==1048576 && !io->tunnel.udp_rx.large_used_mask);
     NC_ASSERT(nc_test_calls("recvmmsg")==512 && nc_test_rx_available()==1);
-    for (unsigned i=0;i<512;++i) NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_DROP);
-    NC_ASSERT(!io->udp_rx.used && !io->udp_rx.large_used_mask && nc_test_calls("recvmmsg")==512);
-    nc_linux_pending_clear(io); zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data);
+    for (unsigned i=0;i<512;++i) NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_DROP);
+    NC_ASSERT(!io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask && nc_test_calls("recvmmsg")==512);
+    nc_linux_pending_clear(io); rx_arena_released(io);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Exercise selection through the real CLI/adapter/loop. Returning success from
@@ -3630,19 +3721,19 @@ static void split2k_cli_applies_layout_and_preserves_logical_budget(void) {
 static void udp_rx_generation_exhaustion_preserves_socket_queue_and_lease(void) {
     for (unsigned split=0;split<2;++split) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=split ? split_opened(&s) : opened(&s);
-        io->generation=UINT64_MAX;
+        io->tunnel.generation=UINT64_MAX;
         uint8_t packet[2049]; memset(packet,0x53,sizeof packet);
         nc_test_rx((nc_span){packet,sizeof packet},s.endpoint,0);
         nc_span wire; nc_endpoint from; nc_udp_lease lease;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==2049);
-        int fd=io->udp; uint16_t bound_port=io->bound_port; size_t journal=nc_test_journal_count;
-        unsigned next=io->udp_rx.next,count=io->udp_rx.count; size_t used=io->udp_rx.used;
-        uint16_t large_mask=io->udp_rx.large_used_mask; errno=0;
-        NC_ASSERT(nc_udp_rebind(io)==NC_SYS && errno==EOVERFLOW);
-        NC_ASSERT(nc_test_journal_count==journal && io->udp==fd && io->bound_port==bound_port && io->generation==UINT64_MAX);
-        NC_ASSERT(io->udp_rx.next==next && io->udp_rx.count==count && io->udp_rx.used==used && io->udp_rx.large_used_mask==large_mask);
-        NC_ASSERT(!memcmp(wire.data,packet,sizeof packet) && nc_udp_release(io,&lease)==NC_OK);
-        nc_linux_pending_clear(io); zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); batch_metadata_zero(io,0);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==2049);
+        int fd=io->tunnel.udp; uint16_t bound_port=io->tunnel.bound_port; size_t journal=nc_test_journal_count;
+        unsigned next=io->tunnel.udp_rx.next,count=io->tunnel.udp_rx.count; size_t used=io->tunnel.udp_rx.used;
+        uint16_t large_mask=io->tunnel.udp_rx.large_used_mask; errno=0;
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && errno==EOVERFLOW);
+        NC_ASSERT(nc_test_journal_count==journal && io->tunnel.udp==fd && io->tunnel.bound_port==bound_port && io->tunnel.generation==UINT64_MAX);
+        NC_ASSERT(io->tunnel.udp_rx.next==next && io->tunnel.udp_rx.count==count && io->tunnel.udp_rx.used==used && io->tunnel.udp_rx.large_used_mask==large_mask);
+        NC_ASSERT(!memcmp(wire.data,packet,sizeof packet) && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+        nc_linux_pending_clear(io); rx_arena_released(io); batch_metadata_zero(io,0);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -3685,8 +3776,8 @@ static void cpu_affinity_mask_failure_and_unavailable_roles_precede_all_io(void)
         NC_ASSERT(rx_resource_fd_count()==before && affinity_task_count()==tasks);
     }
 }
-/* mode0 owner only, mode1 actual writer, mode2 actual RX reader. Existing
- * netplan deliberately forbids combining threaded writer and RX reader. */
+/* mode0 owner only, mode1 actual writer, mode2 actual RX reader. Keep the
+ * independent role checks even when writer and reader may now coexist. */
 static size_t affinity_runtime(unsigned mode,bool enabled,unsigned fail_cpu,nc_test_affinity_call notes[8]) {
     nc_test_linux_reset();unsigned before=rx_resource_fd_count(),tasks=affinity_task_count();
     nc_test_affinity_config(UINT64_MAX,0,fail_cpu,fail_cpu==UINT_MAX ? 0 : EACCES,0);
@@ -3708,8 +3799,8 @@ static size_t affinity_runtime(unsigned mode,bool enabled,unsigned fail_cpu,nc_t
         /* No packets or synthetic fd are touched by the actual reader. Full
          * arena + no records yields capacity=false and records=false, so its
          * only poll fd is its real control eventfd until STOP/join. */
-        NC_ASSERT(io->udp_rx.next==io->udp_rx.count);
-        io->udp_rx.used=sizeof io->udp_rx.data;
+        NC_ASSERT(io->tunnel.udp_rx.next==io->tunnel.udp_rx.count);
+        io->tunnel.udp_rx.used=sizeof io->tunnel.udp_rx.data;
     }
     nc_crypto *crypto=NULL;nc_engine *engine=NULL;
     NC_ASSERT(nc_crypto_new(&crypto)==NC_OK && nc_engine_new(crypto,&s,(nc_time){1000,1700000000,0},&engine)==NC_OK);
@@ -3722,7 +3813,7 @@ static size_t affinity_runtime(unsigned mode,bool enabled,unsigned fail_cpu,nc_t
     if (fail_cpu==3) NC_ASSERT(strstr(log,"field=TUN_writer_start"));
     if (fail_cpu==4) NC_ASSERT(strstr(log,"field=UDP_reader_start"));
     if (io->tun_writer) NC_ASSERT(nc_tun_writer_joined(io->tun_writer));
-    if (io->rx_worker) NC_ASSERT(nc_rx_worker_joined(io->rx_worker));
+    if (io->tunnel.rx_worker) NC_ASSERT(nc_rx_worker_joined(io->tunnel.rx_worker));
     if (mode==2) NC_ASSERT(!nc_test_calls("recvmmsg"));
     NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL));
     nc_engine_free(engine);nc_crypto_free(crypto);nc_linux_close(io);
@@ -3775,24 +3866,24 @@ static void cpu_affinity_reader_cond_failure_retry_keeps_same_worker_cpu_option(
     nc_test_linux_reset();unsigned before=rx_resource_fd_count(),tasks=affinity_task_count();
     nc_settings s;nc_netplan p;settings(&s,&p);
     p.cpu_affinity=true;p.cpu_owner=2;p.cpu_rx_set=true;p.cpu_rx=4;p.udp_rx_reader=NC_UDP_RX_THREAD;
-    nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io && !io->rx_worker);
-    io->udp_rx.used=sizeof io->udp_rx.data; /* Actual reader polls only control. */
+    nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io && !io->tunnel.rx_worker);
+    io->tunnel.udp_rx.used=sizeof io->tunnel.udp_rx.data; /* Actual reader polls only control. */
     sigset_t shutdown,old;sigemptyset(&shutdown);sigaddset(&shutdown,SIGTERM);sigaddset(&shutdown,SIGINT);
     NC_ASSERT(!pthread_sigmask(SIG_BLOCK,&shutdown,&old));
     nc_test_rx_worker_fail(NC_TEST_RX_CPU_COND,ENOMEM);errno=0;
-    NC_ASSERT(nc_udp_reader_start(io)==NC_SYS && errno==ENOMEM);
-    NC_ASSERT(io->rx_worker && nc_rx_worker_joined(io->rx_worker) && nc_test_rx_worker_fault_hits()==1);
-    nc_rx_worker *same=io->rx_worker;
+    NC_ASSERT(nc_udp_reader_start(io,&io->tunnel)==NC_SYS && errno==ENOMEM);
+    NC_ASSERT(io->tunnel.rx_worker && nc_rx_worker_joined(io->tunnel.rx_worker) && nc_test_rx_worker_fault_hits()==1);
+    nc_rx_worker *same=io->tunnel.rx_worker;
     nc_test_affinity_call notes[8];NC_ASSERT(nc_test_affinity_snapshot(notes,8)==1);
     NC_ASSERT(!strcmp(notes[0].name,"sched_getaffinity"));
     nc_test_rx_worker_fail(0,0);
-    NC_ASSERT(nc_udp_reader_start(io)==NC_OK && io->rx_worker==same && !nc_rx_worker_joined(same));
+    NC_ASSERT(nc_udp_reader_start(io,&io->tunnel)==NC_OK && io->tunnel.rx_worker==same && !nc_rx_worker_joined(same));
     NC_ASSERT(nc_test_affinity_snapshot(notes,8)==2);
     NC_ASSERT(!strcmp(notes[1].name,"sched_setaffinity") && notes[1].cpu==4 && !notes[1].error);
     NC_ASSERT(!pthread_equal(notes[1].thread,pthread_self()) && !nc_test_rx_worker_fault_hits());
-    NC_ASSERT(nc_udp_reader_stop(io)==NC_OK && nc_rx_worker_joined(same));
+    NC_ASSERT(nc_udp_reader_stop(&io->tunnel)==NC_OK && nc_rx_worker_joined(same));
     NC_ASSERT(!nc_test_calls("recvmmsg"));
-    io->udp_rx.used=0;
+    io->tunnel.udp_rx.used=0;
     nc_linux_close(io);
     NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL));
     NC_ASSERT(!nc_test_open_fds() && rx_resource_fd_count()==before);
@@ -3811,9 +3902,9 @@ static void udp_rx_reader_netplan_validation_and_inline_resource_independence(vo
     }
     nc_test_linux_reset(); nc_settings s; nc_linux *io=opened(&s);
     nc_test_rx_worker_fail(NC_TEST_RX_ALLOC,ENOMEM);
-    NC_ASSERT(io->udp_rx_reader==NC_UDP_RX_INLINE && !io->rx_worker && nc_udp_reader_start(io)==NC_OK);
-    NC_ASSERT(!nc_test_rx_worker_fault_hits() && !io->rx_worker);
-    NC_ASSERT(nc_udp_reader_stop(io)==NC_OK && nc_udp_reader_stop(io)==NC_OK);
+    NC_ASSERT(io->tunnel.udp_rx_reader==NC_UDP_RX_INLINE && !io->tunnel.rx_worker && nc_udp_reader_start(io,&io->tunnel)==NC_OK);
+    NC_ASSERT(!nc_test_rx_worker_fault_hits() && !io->tunnel.rx_worker);
+    NC_ASSERT(nc_udp_reader_stop(&io->tunnel)==NC_OK && nc_udp_reader_stop(&io->tunnel)==NC_OK);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 /* Every injected failure occurs before actual pthread_create. Real eventfds,
@@ -3824,15 +3915,15 @@ static void udp_rx_reader_resource_failures_are_explicit_and_leak_free(void) {
     for (unsigned step=NC_TEST_RX_ALLOC;step<=NC_TEST_RX_CREATE;++step) {
         nc_test_linux_reset(); unsigned fds=rx_resource_fd_count();
         nc_settings s; nc_netplan p; settings(&s,&p); p.udp_rx_reader=NC_UDP_RX_THREAD;
-        nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && !io->rx_worker);
-        NC_ASSERT(io->udp_service_diagnostics_requested && io->disable_udp_service_diagnostics);
-        p.udp_rx_reader=NC_UDP_RX_INLINE; NC_ASSERT(io->udp_rx_reader==NC_UDP_RX_THREAD);
+        nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && !io->tunnel.rx_worker);
+        NC_ASSERT(io->tunnel.udp_service_diagnostics_requested && io->tunnel.disable_udp_service_diagnostics);
+        p.udp_rx_reader=NC_UDP_RX_INLINE; NC_ASSERT(io->tunnel.udp_rx_reader==NC_UDP_RX_THREAD);
         int error=step==NC_TEST_RX_ALLOC ? ENOMEM : step==NC_TEST_RX_READY || step==NC_TEST_RX_CONTROL ? EMFILE : EAGAIN;
         nc_test_rx_worker_fail(step,error); errno=0;
-        NC_ASSERT(nc_udp_reader_start(io)==(step==NC_TEST_RX_ALLOC ? NC_NOMEM : NC_SYS) && errno==error);
-        NC_ASSERT(nc_test_rx_worker_fault_hits()==1 && (!io->rx_worker || nc_rx_worker_joined(io->rx_worker)));
+        NC_ASSERT(nc_udp_reader_start(io,&io->tunnel)==(step==NC_TEST_RX_ALLOC ? NC_NOMEM : NC_SYS) && errno==error);
+        NC_ASSERT(nc_test_rx_worker_fault_hits()==1 && (!io->tunnel.rx_worker || nc_rx_worker_joined(io->tunnel.rx_worker)));
         NC_ASSERT(rx_resource_fd_count()==fds+(step>=NC_TEST_RX_ATTR ? 2u : 0u));
-        NC_ASSERT(nc_udp_reader_stop(io)==NC_OK && nc_udp_reader_stop(io)==NC_OK);
+        NC_ASSERT(nc_udp_reader_stop(&io->tunnel)==NC_OK && nc_udp_reader_stop(&io->tunnel)==NC_OK);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds() && rx_resource_fd_count()==fds);
     }
     NC_ASSERT(pthread_sigmask(SIG_SETMASK,&old,NULL)==0);
@@ -3867,7 +3958,10 @@ static void tun_writer_mode_and_incompatibilities_reject_before_linux_io(void) {
             p.tun_writer_mode=test<6 ? NC_TUN_WRITER_THREAD : test<9 ? NC_TUN_WRITER_UDP_HYBRID : NC_TUN_WRITER_UDP_ADAPTIVE;
             unsigned incompatible=(test-3)%3;
             if (incompatible!=1) p.udp_rx_reader=NC_UDP_RX_THREAD;
-            if (incompatible!=0) p.udp_flow_audit_source=(nc_endpoint){{10,22,33,44},5060};
+            /* Plain thread now composes with RX threading. Other special
+             * writer modes retain their reader incompatibility. */
+            if (incompatible!=0 || p.tun_writer_mode==NC_TUN_WRITER_THREAD)
+                p.udp_flow_audit_source=(nc_endpoint){{10,22,33,44},5060};
         }
         nc_linux *io=NULL;
         NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
@@ -3881,7 +3975,7 @@ static void spill_packet(uint8_t packet[28],unsigned protocol,unsigned marker) {
     memset(packet,0,28);packet[0]=0x45;packet[3]=28;packet[8]=64;packet[9]=(uint8_t)protocol;
     packet[20]=(uint8_t)marker;packet[25]=8;
 }
-static void spill_pause(void) { (void)syscall(SYS_poll,NULL,0,1); }
+static void spill_pause(void) { (void)poll(NULL,0,1); }
 static size_t spill_block_pipe(int descriptors[2]) {
     NC_ASSERT(!pipe2(descriptors,O_NONBLOCK|O_CLOEXEC));
     uint8_t block[4096];memset(block,0xa5,sizeof block);size_t filled=0;ssize_t n;
@@ -3890,11 +3984,12 @@ static size_t spill_block_pipe(int descriptors[2]) {
 }
 static void spill_close_fd(int fd) { NC_ASSERT(!syscall(SYS_close,fd)); }
 static void tun_two_selection_preserves_non_udp_and_spills_at_depth(void) {
-    const unsigned protocols[]={6,1,17,17,17,17};
-    const unsigned first_depth[]={64,64,NC_TUN_SPILL_DEPTH-1,NC_TUN_SPILL_DEPTH,NC_TUN_SPILL_DEPTH,64},second_depth[]={0,0,0,0,64,64};
-    for (unsigned test=0;test<6;++test) {
+    const unsigned depths[]={0,1,8,16,63},protocols[]={6,1,17,17,17,17};
+    for (unsigned depth=0;depth<sizeof depths/sizeof depths[0];++depth) for (unsigned test=0;test<6;++test) {
+        unsigned threshold=depths[depth] ? depths[depth] : NC_TUN_SPILL_DEPTH;
+        const unsigned first_depth[]={64,64,threshold-1,threshold,threshold,64},second_depth[]={0,0,0,0,64,64};
         nc_test_linux_reset();nc_linux *io=calloc(1,sizeof *io);NC_ASSERT(io);
-        io->tun_writer_mode=NC_TUN_WRITER_THREAD;io->tun_writers=2;
+        io->tun_writer_mode=NC_TUN_WRITER_THREAD;io->tun_writers=2;io->tun_spill_depth=threshold;
         NC_ASSERT(!nc_tun_writer_create(28,&io->tun_writer) && !nc_tun_writer_create(28,&io->tun_writer2));
         int pipes[2][2];size_t filled[2];
         for (unsigned i=0;i<2;++i)filled[i]=spill_block_pipe(pipes[i]);
@@ -3909,8 +4004,8 @@ static void tun_two_selection_preserves_non_udp_and_spills_at_depth(void) {
         NC_ASSERT(nc_tun_writer_depth(io->tun_writer)==first_depth[test]+(test==2 || test==4));
         NC_ASSERT(nc_tun_writer_depth(io->tun_writer2)==second_depth[test]+(test==3));
         NC_ASSERT(io->tun_spill_packets==(test==3));
-        if (expected==NC_AGAIN)NC_ASSERT(io->tun_pending_len==sizeof packet &&
-            io->tun_pending_target==NC_TUN_PENDING_QUEUE && !memcmp(io->tun_pending,packet,sizeof packet));
+        if (expected==NC_AGAIN)NC_ASSERT(io->tunnel.tun_pending_len==sizeof packet &&
+            io->tunnel.tun_pending_target==NC_TUN_PENDING_QUEUE && !memcmp(io->tunnel.tun_pending,packet,sizeof packet));
         unsigned retried=0;
         if (test==5) {
             /* Both failed offers armed waiting. Release only queue2; its ready
@@ -3922,11 +4017,11 @@ static void tun_two_selection_preserves_non_udp_and_spills_at_depth(void) {
             for (unsigned i=0;i<2000 && nc_tun_writer_depth(io->tun_writer2)==64;++i)spill_pause();
             NC_ASSERT(nc_tun_writer_depth(io->tun_writer2)<64 && nc_tun_writer_depth(io->tun_writer)==64);
             NC_ASSERT(!nc_tun_writer_acknowledge(io->tun_writer2));
-            while (io->tun_pending_len && retried++<2000) {
-                NC_ASSERT(nc_test_linux_retry_tun(io)==NC_OK);if(io->tun_pending_len)spill_pause();
+            while (io->tunnel.tun_pending_len && retried++<2000) {
+                NC_ASSERT(nc_test_linux_retry_tun(io)==NC_OK);if(io->tunnel.tun_pending_len)spill_pause();
             }
-            NC_ASSERT(!io->tun_pending_len && io->tun_pending_target==NC_TUN_PENDING_NONE);
-            for (size_t i=0;i<sizeof packet;++i)NC_ASSERT(!io->tun_pending[i]);
+            NC_ASSERT(!io->tunnel.tun_pending_len && io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE);
+            for (size_t i=0;i<sizeof packet;++i)NC_ASSERT(!io->tunnel.tun_pending[i]);
         }
         NC_ASSERT(!nc_tun_writer_stop(io->tun_writer) && !nc_tun_writer_stop(io->tun_writer2));
         nc_tun_writer_stats a,b;NC_ASSERT(!nc_tun_writer_statistics(io->tun_writer,&a) && !nc_tun_writer_statistics(io->tun_writer2,&b));
@@ -3938,16 +4033,1263 @@ static void tun_two_selection_preserves_non_udp_and_spills_at_depth(void) {
         free(io);NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
     }
 }
+/* The receive helper runs the real loop.c engine/delivery path with the owner
+ * syscall fixture; workers write only to private pipes. A nonzero sentinel in
+ * io->ip catches even a temporary write followed by the legacy epilogue wipe. */
+extern nc_status nc_test_linux_receive_udp(nc_linux *,nc_engine *,nc_time);
+static void reserve_rx_packet(uint8_t packet[28],unsigned protocol,unsigned marker) {
+    nc_test_ip4(packet,true);memset(packet+24,0,4);packet[3]=28;
+    packet[9]=(uint8_t)protocol;packet[20]=(uint8_t)marker;packet[25]=8;
+}
+static void reserve_rx_wire(nc_engine *sender,nc_time now,const uint8_t packet[28]) {
+    uint8_t bytes[1600];nc_buf wire={bytes,sizeof bytes,0};nc_kind kind;
+    NC_ASSERT(nc_engine_enqueue(sender,(nc_span){packet,28},now)==NC_OK);
+    NC_ASSERT(nc_engine_next(sender,now,&wire,&kind)==NC_OK && kind==NC_TRANSPORT);
+    nc_engine_sent(sender,NC_OK,now);nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);
+}
+static void reserve_rx_block_signals(sigset_t *old) {
+    sigset_t shutdown;sigemptyset(&shutdown);sigaddset(&shutdown,SIGTERM);sigaddset(&shutdown,SIGINT);
+    NC_ASSERT(!pthread_sigmask(SIG_BLOCK,&shutdown,old));
+}
+static nc_linux *reserve_rx_loop_io;
+static int reserve_rx_loop_reader;
+static uint8_t reserve_rx_loop_packet[28];
+static bool reserve_rx_loop_delivered;
+static void reserve_rx_loop_poll(unsigned turn) {
+    if (turn!=2) return;
+    struct pollfd ready={reserve_rx_loop_reader,POLLIN,0};
+    NC_ASSERT(poll(&ready,1,2000)>0 && (ready.revents&POLLIN));
+    uint8_t actual[28];NC_ASSERT(syscall(SYS_read,reserve_rx_loop_reader,actual,sizeof actual)==sizeof actual);
+    NC_ASSERT(!memcmp(actual,reserve_rx_loop_packet,sizeof actual));
+    filled_bytes(reserve_rx_loop_io->ip,sizeof reserve_rx_loop_io->ip,0xa5);
+    reserve_rx_loop_delivered=true;
+}
+static void tun_thread_receive_slot_delivers_exact_ip_without_owner_buffer(void) {
+    for (unsigned writers=1;writers<=2;++writers) {
+        nc_test_linux_reset();nc_crypto *c=NULL;nc_engine *a=NULL,*b=NULL;nc_settings sa,sb;
+        nc_time now={1000,1700000000,0};NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+        nc_test_pair(c,&sa,&sb,&a,&b,now);nc_test_exchange(a,b,now);
+        nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},
+            .router_gateway4={4,{172,31,32,1}},.disable_udp_service_diagnostics=true,
+            .tun_writer_mode=NC_TUN_WRITER_THREAD,.tun_writers=writers};
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&sb,&p,&io)==NC_OK);
+        int descriptors[2];NC_ASSERT(!pipe2(descriptors,O_NONBLOCK|O_CLOEXEC));
+        NC_ASSERT(dup2(descriptors[1],io->tun)==io->tun);FILE *tun=fdopen(io->tun,"w");NC_ASSERT(tun);
+        reserve_rx_packet(reserve_rx_loop_packet,17,91);reserve_rx_wire(a,now,reserve_rx_loop_packet);
+        memset(io->ip,0xa5,sizeof io->ip);reserve_rx_loop_io=io;reserve_rx_loop_reader=descriptors[0];
+        reserve_rx_loop_delivered=false;sigset_t old;reserve_rx_block_signals(&old);
+        nc_test_poll_script(2,reserve_rx_loop_poll);char log[NC_TEST_LOOP_LOG_CAP(16384)];
+        NC_ASSERT(!run_log(io,b,log,sizeof log) && reserve_rx_loop_delivered);
+        filled_bytes(io->ip,sizeof io->ip,0xa5);
+        nc_tun_writer_stats first,second={0};NC_ASSERT(!nc_tun_writer_statistics(io->tun_writer,&first));
+        if (writers==2)NC_ASSERT(!nc_tun_writer_statistics(io->tun_writer2,&second));
+        NC_ASSERT(first.enqueued==1 && first.delivered==1 && !first.cancelled && !first.failed &&
+            !second.enqueued && !io->tunnel.tun_pending_len && !io->tun_spill_packets);
+        nc_engine_free(a);nc_engine_free(b);nc_crypto_free(c);nc_linux_close(io);NC_ASSERT(!fclose(tun));
+        spill_close_fd(descriptors[0]);spill_close_fd(descriptors[1]);
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
+    }
+    reserve_rx_loop_io=NULL;
+}
+static void tun_thread_receive_slots_preserve_dual_order_and_pending_retry(void) {
+    const unsigned depths[]={0,1,8,16,63};
+    const unsigned second_depth[]={0,0,0,0,0,64,64,0};
+    const unsigned protocols[]={17,17,6,6,17,17,17,1};
+    /* Destination0 retains a packet; destination2 is the only spill case. */
+    const unsigned destination[]={1,2,1,0,2,1,0,0};
+    for(unsigned depth=0;depth<sizeof depths/sizeof depths[0];++depth) for (unsigned test=0;test<8;++test) {
+        unsigned threshold=depths[depth] ? depths[depth] : NC_TUN_SPILL_DEPTH;
+        const unsigned first_depth[]={0,threshold,threshold,64,64,threshold,64,64};
+        nc_test_linux_reset();nc_crypto *c=NULL;nc_engine *a=NULL,*b=NULL;nc_settings sa,sb;
+        nc_time now={1000,1700000000,0};NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+        nc_test_pair(c,&sa,&sb,&a,&b,now);nc_test_exchange(a,b,now);
+        nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},
+            .router_gateway4={4,{172,31,32,1}},.disable_udp_service_diagnostics=true,
+            .tun_writer_mode=NC_TUN_WRITER_THREAD,.tun_writers=2,.tun_spill_depth=depths[depth],
+            .tun_writer_overflow=depth && (test==2 || test==3 || test==7) ? NC_TUN_OVERFLOW_INLINE : NC_TUN_OVERFLOW_WAIT};
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&sb,&p,&io)==NC_OK);
+        NC_ASSERT(io->tun_spill_depth==threshold);
+        int pipes[2][2];size_t filled[2];for (unsigned i=0;i<2;++i)filled[i]=spill_block_pipe(pipes[i]);
+        sigset_t old;reserve_rx_block_signals(&old);
+        NC_ASSERT(!nc_tun_writer_start(io->tun_writer,pipes[0][1]) &&
+            !nc_tun_writer_start(io->tun_writer2,pipes[1][1]));
+        uint8_t packet[28];reserve_rx_packet(packet,17,0);
+        for(unsigned i=0;i<first_depth[test];++i)NC_ASSERT(!nc_tun_writer_enqueue(io->tun_writer,packet,sizeof packet));
+        for(unsigned i=0;i<second_depth[test];++i)NC_ASSERT(!nc_tun_writer_enqueue(io->tun_writer2,packet,sizeof packet));
+        nc_buf second_slot={0};
+        if (test==2 || test==3 || test==7) {
+            NC_ASSERT(!nc_tun_writer_reserve(io->tun_writer2,&second_slot));
+            zero_bytes(second_slot.data,second_slot.cap);NC_ASSERT(!nc_tun_writer_release(io->tun_writer2,0));
+        }
+        reserve_rx_packet(packet,protocols[test],99);reserve_rx_wire(a,now,packet);memset(io->ip,0xa5,sizeof io->ip);
+        NC_ASSERT(nc_test_linux_receive_udp(io,b,now)==NC_OK && !nc_test_tun_writes());
+        NC_ASSERT(nc_tun_writer_depth(io->tun_writer)==first_depth[test]+(destination[test]==1) &&
+            nc_tun_writer_depth(io->tun_writer2)==second_depth[test]+(destination[test]==2));
+        NC_ASSERT(io->tun_spill_packets==(destination[test]==2));
+        if (first_depth[test]<64 || second_depth[test]<64)filled_bytes(io->ip,sizeof io->ip,0xa5);
+        else {zero_bytes(io->ip,sizeof packet);filled_bytes(io->ip+sizeof packet,sizeof io->ip-sizeof packet,0xa5);}
+        if (second_slot.data) {
+            nc_buf released={0};NC_ASSERT(!nc_tun_writer_reserve(io->tun_writer2,&released));
+            NC_ASSERT(released.data==second_slot.data);zero_bytes(released.data,released.cap);
+            NC_ASSERT(!nc_tun_writer_release(io->tun_writer2,0));
+        }
+        if (!destination[test]) {
+            NC_ASSERT(io->tunnel.tun_pending_len==sizeof packet && io->tunnel.tun_pending_target==NC_TUN_PENDING_QUEUE &&
+                !memcmp(io->tunnel.tun_pending,packet,sizeof packet));
+            /* A pending packet gates further engine calls, even with another
+             * authenticated datagram already available at the UDP boundary. */
+            reserve_rx_wire(a,now,packet);nc_stats before,after;nc_engine_stats(b,&before);
+            NC_ASSERT(nc_test_linux_receive_udp(io,b,now)==NC_OK);nc_engine_stats(b,&after);
+            NC_ASSERT(after.rx==before.rx && io->tunnel.tun_pending_len==sizeof packet &&
+                !memcmp(io->tunnel.tun_pending,packet,sizeof packet));
+        }
+        if (test==6) {
+            NC_ASSERT(!nc_tun_writer_kick(io->tun_writer2));uint8_t block[4096];size_t remaining=filled[1];
+            while(remaining){ssize_t n=syscall(SYS_read,pipes[1][0],block,sizeof block);NC_ASSERT(n>0);remaining-=(size_t)n;}
+            for(unsigned i=0;i<2000 && nc_tun_writer_depth(io->tun_writer2)==64;++i)spill_pause();
+            NC_ASSERT(nc_tun_writer_depth(io->tun_writer2)<64 && nc_tun_writer_depth(io->tun_writer)==64);
+            NC_ASSERT(nc_test_linux_retry_tun(io)==NC_OK && !io->tunnel.tun_pending_len &&
+                io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && io->tun_spill_packets==1);
+            zero_bytes(io->tunnel.tun_pending,sizeof packet);
+            for(unsigned i=0;i<2000 && nc_tun_writer_depth(io->tun_writer2);++i)spill_pause();
+            NC_ASSERT(!nc_tun_writer_depth(io->tun_writer2));
+            uint8_t delivered[65*28];size_t got=0;
+            while(got<sizeof delivered){ssize_t n=syscall(SYS_read,pipes[1][0],delivered+got,sizeof delivered-got);NC_ASSERT(n>0);got+=(size_t)n;}
+            NC_ASSERT(!memcmp(delivered+64*28,packet,sizeof packet));
+        }
+        nc_linux_close(io);nc_engine_free(a);nc_engine_free(b);nc_crypto_free(c);
+        for(unsigned i=0;i<2;++i)for(unsigned j=0;j<2;++j)spill_close_fd(pipes[i][j]);
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
+    }
+}
+typedef struct {
+    nc_crypto *crypto;nc_engine *sender,*receiver;nc_linux *io;nc_time now;
+    int pipes[2][2];size_t filled[2];sigset_t old_mask;
+} idle_rx_fixture;
+static void idle_rx_open_options(idle_rx_fixture *f,unsigned writers,unsigned limit,bool ring,
+        nc_tun_idle_inline_proto proto,bool ipv6) {
+    *f=(idle_rx_fixture){.now={1000,1700000000,0}};
+    nc_test_linux_reset();nc_settings sa,sb;NC_ASSERT(nc_crypto_new(&f->crypto)==NC_OK);
+    nc_test_pair(f->crypto,&sa,&sb,&f->sender,&f->receiver,f->now);
+    if(ipv6) {
+        nc_engine_free(f->sender);nc_engine_free(f->receiver);
+        sa.addresses[1]=(nc_cidr){6,{0xfd,1},128};sa.allowed[1]=(nc_cidr){6,{0xfd,2},128};
+        sb.addresses[1]=sa.allowed[1];sb.allowed[1]=sa.addresses[1];
+        sa.address_count=sa.allowed_count=sb.address_count=sb.allowed_count=2;
+        NC_ASSERT(nc_engine_new(f->crypto,&sa,f->now,&f->sender)==NC_OK &&
+            nc_engine_new(f->crypto,&sb,f->now,&f->receiver)==NC_OK);
+    }
+    nc_test_exchange(f->sender,f->receiver,f->now);nc_engine_tick(f->sender,f->now);
+    nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},
+        .router_gateway4={4,{172,31,32,1}},.disable_udp_service_diagnostics=true,
+        .tun_writer_mode=NC_TUN_WRITER_THREAD,.tun_writers=writers,.tun_writer_idle_inline=limit,
+        .tun_writer_idle_inline_proto=proto,
+        .udp_connect=true,.udp_syscall_cheap=true,.udp_rx_ring_frames=ring ? 256 : 0};
+    if(ipv6)p.router_gateway6=(nc_ipaddr){6,{0xfd,3}};
+    NC_ASSERT(nc_linux_open(&sb,&p,&f->io)==NC_OK);reserve_rx_block_signals(&f->old_mask);
+    nc_tun_writer *w[]={f->io->tun_writer,f->io->tun_writer2};
+    for(unsigned i=0;i<writers;++i) {
+        f->filled[i]=spill_block_pipe(f->pipes[i]);NC_ASSERT(!nc_tun_writer_start(w[i],f->pipes[i][1]));
+    }
+    memset(f->io->ip,0xa5,sizeof f->io->ip);
+}
+static void idle_rx_open_mode(idle_rx_fixture *f,unsigned writers,unsigned limit,bool ring) {
+    idle_rx_open_options(f,writers,limit,ring,NC_TUN_IDLE_INLINE_ANY,false);
+}
+static void idle_rx_open(idle_rx_fixture *f,unsigned writers,unsigned limit) {
+    idle_rx_open_mode(f,writers,limit,false);
+}
+static void idle_rx_drain(idle_rx_fixture *f,unsigned index,uint8_t *packets,size_t len) {
+    uint8_t block[4096];size_t remaining=f->filled[index];
+    while(remaining) {ssize_t n=syscall(SYS_read,f->pipes[index][0],block,sizeof block);NC_ASSERT(n>0);remaining-=(size_t)n;}
+    f->filled[index]=0;
+    nc_tun_writer *w=index ? f->io->tun_writer2 : f->io->tun_writer;
+    for(unsigned i=0;i<2000 && !nc_tun_writer_idle(w);++i)spill_pause();
+    NC_ASSERT(nc_tun_writer_idle(w));
+    size_t got=0;while(got<len) {ssize_t n=syscall(SYS_read,f->pipes[index][0],packets+got,len-got);NC_ASSERT(n>0);got+=(size_t)n;}
+}
+static void idle_rx_close(idle_rx_fixture *f,nc_tun_writer_stats stats[2]) {
+    nc_tun_writer *w[]={f->io->tun_writer,f->io->tun_writer2};unsigned writers=f->io->tun_writers;
+    memset(stats,0,2*sizeof *stats);
+    for(unsigned i=0;i<writers;++i) {
+        NC_ASSERT(!nc_tun_writer_stop(w[i]) && !nc_tun_writer_statistics(w[i],&stats[i]));
+        NC_ASSERT(!stats[i].failed && stats[i].enqueued==stats[i].delivered+stats[i].cancelled);
+    }
+    nc_linux_close(f->io);nc_engine_free(f->sender);nc_engine_free(f->receiver);nc_crypto_free(f->crypto);
+    for(unsigned i=0;i<writers;++i)for(unsigned j=0;j<2;++j)spill_close_fd(f->pipes[i][j]);
+    NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&f->old_mask,NULL) && !nc_test_open_fds());
+}
+static void tun_idle_busy_netplan_validation_and_snapshot(void) {
+    const unsigned invalid[]={100,UINT_MAX,40,40};
+    for(unsigned test=0;test<4;++test) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writer_idle_inline=test==2 ? 0 : 1500;
+        p.clock_counter=test!=3;p.tun_writer_idle_busy=invalid[test];nc_linux *io=NULL;
+        NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID && nc_linux_open(&s,&p,&io)==NC_INVALID &&
+            !io && !nc_test_journal_count && !nc_test_open_fds());
+    }
+    const unsigned valid[]={1,40,99};
+    for(unsigned test=0;test<3;++test) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writer_idle_inline=1500;
+        p.clock_counter=true;p.tun_writer_idle_busy=valid[test];nc_linux *io=NULL;
+        NC_ASSERT(nc_netplan_validate(&s,&p)==NC_OK && nc_linux_open(&s,&p,&io)==NC_OK && io &&
+            io->tun_writer_idle_busy==valid[test] && io->tun_idle_busy_pct_last==100 &&
+            !io->tun_idle_inline_busy_refusals && !nc_tun_idle_busy_allowed(io));
+        p.tun_writer_idle_busy=0;NC_ASSERT(io->tun_writer_idle_busy==valid[test]);
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static uint64_t idle_busy_counter;
+static unsigned idle_busy_counter_reads;
+static uint64_t idle_busy_read_counter(void) { ++idle_busy_counter_reads;return idle_busy_counter; }
+static void idle_busy_calibrate(nc_linux *io,nc_clock_cache *cache,nc_time *now,unsigned threshold) {
+    io->tun_writer_idle_busy=threshold;idle_busy_counter=1000000;idle_busy_counter_reads=0;
+    nc_test_clock_counter_reader(idle_busy_read_counter);
+    NC_ASSERT(nc_clock_counter_enable(cache)==NC_OK);
+    nc_test_clock_timespec((struct timespec){1,0},(struct timespec){1700000000,0});
+    NC_ASSERT(nc_clock_tick(cache,now)==NC_OK);nc_tun_idle_busy_tick(io,cache);
+    idle_busy_counter+=500000;
+    nc_test_clock_timespec((struct timespec){1,500000000},(struct timespec){1700000000,500000000});
+    NC_ASSERT(nc_clock_tick(cache,now)==NC_OK && cache->counter_hz==1000000);
+    nc_tun_idle_busy_tick(io,cache);
+    NC_ASSERT(threshold ? !nc_tun_idle_busy_allowed(io) : !nc_tun_idle_busy_tcp_allowed(io));
+}
+static void idle_busy_window(nc_linux *io,nc_clock_cache *cache,nc_time *now,unsigned busy_us) {
+    idle_busy_counter+=busy_us;nc_tun_idle_busy_poll(io,cache);
+    idle_busy_counter+=10000-busy_us;NC_ASSERT(nc_clock_tick(cache,now)==NC_OK);nc_tun_idle_busy_tick(io,cache);
+}
+static void tun_gso_busy_publishes_owner_estimate_without_other_gates(void) {
+    nc_test_linux_reset();nc_linux *io=calloc(1,sizeof *io);NC_ASSERT(io);
+    nc_tun_packet_path_init(&io->tun_packet);io->tun_writer_gso_busy=60;
+    NC_ASSERT(nc_tun_idle_busy_enabled(io) && !atomic_load(&io->tun_packet.gso_busy_allowed));
+    nc_clock_cache cache={0};nc_time now={0};idle_busy_calibrate(io,&cache,&now,1);
+    io->tun_writer_idle_busy=0;NC_ASSERT(nc_tun_idle_busy_enabled(io));
+    NC_ASSERT(!atomic_load(&io->tun_packet.gso_busy_allowed));
+    const unsigned loads[]={6000,4000,9000,2000},expected[]={60,50,70,45};
+    for (unsigned step=0;step<4;++step) {
+        idle_busy_window(io,&cache,&now,loads[step]);
+        NC_ASSERT(io->tun_idle_busy_pct_last==expected[step] &&
+            atomic_load_explicit(&io->tun_packet.gso_busy_allowed,memory_order_acquire)==(expected[step]<60));
+    }
+    cache.counter_hz=0;nc_tun_idle_busy_tick(io,&cache);
+    NC_ASSERT(!io->tun_idle_busy.started && io->tun_idle_busy.estimated &&
+        !atomic_load(&io->tun_packet.gso_busy_allowed));
+    cache.counter_hz=1000000;nc_tun_idle_busy_tick(io,&cache);
+    NC_ASSERT(io->tun_idle_busy.started && atomic_load(&io->tun_packet.gso_busy_allowed));
+    --idle_busy_counter;nc_tun_idle_busy_poll(io,&cache);
+    NC_ASSERT(io->tun_idle_busy.failed && !atomic_load(&io->tun_packet.gso_busy_allowed));
+    io->tun_idle_busy.failed=false;atomic_store(&io->tun_packet.gso_busy_allowed,true);
+    cache.counter_enabled=false;nc_tun_idle_busy_tick(io,&cache);
+    NC_ASSERT(io->tun_idle_busy.failed && !atomic_load(&io->tun_packet.gso_busy_allowed));
+    nc_test_clock_counter_reader(NULL);free(io);
+}
+static void tun_idle_busy_load_transitions_select_inline_or_fifo(void) {
+    const unsigned thresholds[]={40,55,60},load[]={2000,9000,9000,2000,2000},pct[]={20,55,72,46,33};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned threshold=0;threshold<3;++threshold) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);nc_clock_cache cache={0};nc_time now={0};
+        idle_busy_calibrate(f.io,&cache,&now,thresholds[threshold]);
+        unsigned clocks=nc_test_calls("clock_gettime"),reads=idle_busy_counter_reads,inlined=0,queued=0;
+        for(unsigned step=0;step<5;++step) {
+            idle_busy_window(f.io,&cache,&now,load[step]);NC_ASSERT(f.io->tun_idle_busy_pct_last==pct[step]);
+            bool allowed=pct[step]<thresholds[threshold];
+            NC_ASSERT(nc_tun_idle_busy_allowed(f.io)==allowed);
+            uint8_t packet[28];reserve_rx_packet(packet,6,71+step);reserve_rx_wire(f.sender,f.now,packet);
+            NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !f.io->tunnel.tun_pending_len);
+            if(allowed)++inlined;
+            else {
+                ++queued;uint8_t actual[28];idle_rx_drain(&f,0,actual,sizeof actual);
+                NC_ASSERT(!memcmp(actual,packet,sizeof actual));
+            }
+            NC_ASSERT(nc_test_tun_writes()==inlined && f.io->tun_idle_inline_packets==inlined &&
+                f.io->tun_idle_inline_busy_refusals==queued && !f.io->tun_idle_inline_backlog &&
+                !f.io->tun_idle_inline_deferred && idle_busy_counter_reads==reads+2*(step+1) &&
+                nc_test_calls("clock_gettime")==clocks);
+        }
+        nc_test_clock_counter_reader(NULL);nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==queued && stats[0].delivered==queued && !stats[1].enqueued);
+    }
+}
+static void tun_idle_busy_preserves_short_service_and_size_gates(void) {
+    for(unsigned test=0;test<4;++test) {
+        idle_rx_fixture f;idle_rx_open(&f,2,test==3 ? 27 : 1500);
+        nc_clock_cache cache={0};nc_time now={0};idle_busy_calibrate(f.io,&cache,&now,40);
+        idle_busy_window(f.io,&cache,&now,test==1 ? 9000 : 2000);
+        unsigned count=test<2 ? 8 : 1;uint8_t packets[8][28];
+        for(unsigned i=0;i<count;++i) {reserve_rx_packet(packets[i],6,81+i);reserve_rx_wire(f.sender,f.now,packets[i]);}
+        if(test==2) {uint8_t bad[3]={1,2,3};nc_test_rx((nc_span){bad,sizeof bad},nc_test_source,0);}
+        /* Busy admission augments 062: low load cannot allow a full service;
+         * high load refusals count only otherwise eligible authenticated IP. */
+        if(test==2) nc_test_syscall_fail("read",EINTR,3);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !nc_test_tun_writes() &&
+            !f.io->tun_idle_inline_packets && !f.io->tun_idle_inline_busy_refusals);
+        nc_test_syscall_fail(NULL,0,0);uint8_t actual[8][28];idle_rx_drain(&f,0,(uint8_t *)actual,count*28);
+        NC_ASSERT(!memcmp(actual,packets,count*28));nc_test_clock_counter_reader(NULL);
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);NC_ASSERT(stats[0].enqueued==count && !stats[1].enqueued);
+    }
+}
+static void tun_idle_busy_retry_rechecks_load_without_overtaking(void) {
+    for(unsigned writers=1;writers<=2;++writers) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);nc_clock_cache cache={0};nc_time now={0};
+        idle_busy_calibrate(f.io,&cache,&now,40);idle_busy_window(f.io,&cache,&now,2000);
+        uint8_t packet[28];reserve_rx_packet(packet,6,99);reserve_rx_wire(f.sender,f.now,packet);
+        nc_test_syscall_fail("write",EINTR,1);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && f.io->tunnel.tun_pending_len==28 &&
+            f.io->tunnel.tun_pending_target==NC_TUN_PENDING_INLINE && nc_test_tun_writes()==1);
+        nc_test_syscall_fail(NULL,0,0);idle_busy_window(f.io,&cache,&now,9000);
+        NC_ASSERT(!nc_tun_idle_busy_allowed(f.io));
+        NC_ASSERT(nc_test_linux_retry_tun(f.io)==NC_OK && !f.io->tunnel.tun_pending_len &&
+            f.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && nc_test_tun_writes()==1 &&
+            !f.io->tun_idle_inline_packets && f.io->tun_idle_inline_busy_refusals==1 &&
+            f.io->tun_idle_inline_deferred==1);
+        zero_bytes(f.io->tunnel.tun_pending,28);uint8_t actual[28];idle_rx_drain(&f,0,actual,sizeof actual);
+        NC_ASSERT(!memcmp(actual,packet,sizeof actual));nc_test_clock_counter_reader(NULL);
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);NC_ASSERT(stats[0].enqueued==1 && !stats[1].enqueued);
+    }
+}
+static void tun_idle_busy_diagnostics_fit_at_maximum_counters(void) {
+    nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+    p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writer_idle_inline=1500;
+    p.clock_counter=p.disable_udp_service_diagnostics=true;p.tun_writer_idle_busy=40;
+    nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io);
+    io->tun_idle_inline_packets=io->tun_idle_inline_deferred=io->tun_idle_inline_errors=UINT64_MAX;
+    io->tun_idle_inline_backlog=io->tun_idle_inline_batch_max=io->tun_idle_inline_busy_refusals=UINT64_MAX;
+    int descriptors[2];NC_ASSERT(!pipe2(descriptors,O_NONBLOCK|O_CLOEXEC));
+    NC_ASSERT(dup2(descriptors[1],io->tun)==io->tun);FILE *tun=fdopen(io->tun,"w");NC_ASSERT(tun);
+    nc_crypto *c=NULL;nc_engine *e=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK &&
+        nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
+    sigset_t old;reserve_rx_block_signals(&old);idle_busy_counter=1000000;idle_busy_counter_reads=0;
+    nc_test_clock_counter_reader(idle_busy_read_counter);nc_test_poll_script(0,NULL);
+    char log[NC_TEST_LOOP_LOG_CAP(16384)];NC_ASSERT(!run_log(io,e,log,sizeof log));
+    NC_ASSERT(diagnostic(log,"tun_idle_inline_busy_refusals")==UINT64_MAX &&
+        diagnostic(log,"tun_idle_busy_pct_last")==100 && diagnostic(log,"tun_idle_inline_batch_max")==UINT64_MAX);
+    const char *row=strstr(log,"io_diag tun_idle_inline_max="),*end=row ? strchr(row,'\n') : NULL;
+    NC_ASSERT(end && end-row<960 && strstr(row," tun_idle_inline_busy_refusals=")<end &&
+        strstr(row," tun_idle_busy_pct_last=")<end);
+    nc_test_clock_counter_reader(NULL);nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);NC_ASSERT(!fclose(tun));
+    spill_close_fd(descriptors[0]);spill_close_fd(descriptors[1]);
+    NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
+}
+static void tun_idle_busy_tcp_netplan_validation_and_snapshot(void) {
+    const unsigned invalid[]={100,UINT_MAX,40,40,40};
+    for(unsigned test=0;test<5;++test) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+        NC_ASSERT(!p.tun_writer_idle_busy_tcp);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writer_idle_inline=test==2 ? 0 : 1500;
+        p.clock_counter=test!=3;p.tun_writer_idle_busy_tcp=invalid[test];
+        if(test==4)p.tun_writer_idle_inline_proto=NC_TUN_IDLE_INLINE_UDP;
+        nc_linux *io=NULL;
+        NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID && nc_linux_open(&s,&p,&io)==NC_INVALID &&
+            !io && !nc_test_journal_count && !nc_test_open_fds());
+    }
+    const unsigned valid[]={1,40,99};
+    for(unsigned test=0;test<3;++test)for(unsigned both=0;both<2;++both) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writer_idle_inline=1500;
+        p.clock_counter=true;p.tun_writer_idle_busy_tcp=valid[test];p.tun_writer_idle_busy=both ? 55 : 0;
+        nc_linux *io=NULL;
+        NC_ASSERT(nc_netplan_validate(&s,&p)==NC_OK && nc_linux_open(&s,&p,&io)==NC_OK && io &&
+            io->tun_writer_idle_busy_tcp==valid[test] && io->tun_idle_busy_pct_last==100 &&
+            !io->tun_idle_inline_tcp && !io->tun_idle_inline_tcp_busy_refusals && !nc_tun_idle_busy_tcp_allowed(io));
+        p.tun_writer_idle_busy_tcp=0;NC_ASSERT(io->tun_writer_idle_busy_tcp==valid[test]);
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+/* IPv6 variant two places TCP/UDP behind a validated destination-options
+ * header, ensuring the gate classifies the authenticated upper layer. */
+static size_t idle_busy_ip_wire(idle_rx_fixture *f,unsigned variant,unsigned protocol,unsigned marker,uint8_t packet[56]) {
+    memset(packet,0,56);size_t len=variant ? (variant==2 ? 56 : 48) : 28;
+    if(!variant)reserve_rx_packet(packet,protocol,marker);
+    else {
+        packet[0]=0x60;packet[5]=(uint8_t)(len-40);packet[6]=variant==2 ? 60 : (uint8_t)protocol;packet[7]=64;
+        memcpy(packet+8,f->sender->s.addresses[1].addr,16);
+        memcpy(packet+24,f->receiver->s.addresses[1].addr,16);
+        if(variant==2)packet[40]=(uint8_t)protocol;
+        packet[len-8]=(uint8_t)marker;
+    }
+    uint8_t bytes[1600];nc_buf wire={bytes,sizeof bytes,0};nc_kind kind;
+    nc_engine_tick(f->sender,f->now);
+    NC_ASSERT(nc_engine_enqueue(f->sender,(nc_span){packet,len},f->now)==NC_OK &&
+        nc_engine_next(f->sender,f->now,&wire,&kind)==NC_OK && kind==NC_TRANSPORT);
+    nc_engine_sent(f->sender,NC_OK,f->now);nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);
+    return len;
+}
+static void tun_idle_busy_tcp_load_transitions_keep_udp_inline(void) {
+    const unsigned thresholds[]={40,55},load[]={2000,9000,9000,2000,2000},pct[]={20,55,72,46,33};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned variant=0;variant<3;++variant)
+    for(unsigned threshold=0;threshold<2;++threshold) {
+        idle_rx_fixture f;idle_rx_open_options(&f,writers,1500,false,NC_TUN_IDLE_INLINE_ANY,variant!=0);
+        f.io->tun_writer_idle_busy_tcp=thresholds[threshold];nc_clock_cache cache={0};nc_time now={0};
+        idle_busy_calibrate(f.io,&cache,&now,0);
+        unsigned clocks=nc_test_calls("clock_gettime"),reads=idle_busy_counter_reads,inlined=0,queued=0;
+        for(unsigned step=0;step<5;++step) {
+            idle_busy_window(f.io,&cache,&now,load[step]);NC_ASSERT(f.io->tun_idle_busy_pct_last==pct[step]);
+            bool allowed=pct[step]<thresholds[threshold];NC_ASSERT(nc_tun_idle_busy_tcp_allowed(f.io)==allowed);
+            uint8_t packet[56],actual[56];size_t len=idle_busy_ip_wire(&f,variant,6,71+step,packet);
+            NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !f.io->tunnel.tun_pending_len);
+            if(allowed)++inlined;
+            else {++queued;idle_rx_drain(&f,0,actual,len);NC_ASSERT(!memcmp(actual,packet,len));}
+            NC_ASSERT(f.io->tun_idle_inline_tcp==inlined && f.io->tun_idle_inline_tcp_busy_refusals==queued);
+            (void)idle_busy_ip_wire(&f,variant,17,91+step,packet);
+            NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !f.io->tunnel.tun_pending_len &&
+                nc_test_tun_writes()==inlined+step+1 && f.io->tun_idle_inline_packets==inlined+step+1 &&
+                f.io->tun_idle_inline_tcp==inlined && f.io->tun_idle_inline_tcp_busy_refusals==queued &&
+                !f.io->tun_idle_inline_busy_refusals && !f.io->tun_idle_inline_backlog && !f.io->tun_idle_inline_deferred &&
+                idle_busy_counter_reads==reads+2*(step+1) && nc_test_calls("clock_gettime")==clocks);
+        }
+        nc_test_clock_counter_reader(NULL);nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==queued && stats[0].delivered==queued && !stats[1].enqueued);
+    }
+}
+static void tun_idle_busy_tcp_unavailable_estimate_queues_tcp_only(void) {
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned fault=0;fault<3;++fault) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);f.io->tun_writer_idle_busy_tcp=40;
+        nc_clock_cache cache={0};nc_time now={0};idle_busy_calibrate(f.io,&cache,&now,0);
+        if(fault) {
+            idle_busy_window(f.io,&cache,&now,2000);NC_ASSERT(nc_tun_idle_busy_tcp_allowed(f.io));
+            if(fault==1) {--idle_busy_counter;nc_tun_idle_busy_poll(f.io,&cache);}
+            else {cache.counter_enabled=false;nc_tun_idle_busy_tick(f.io,&cache);}
+        }
+        NC_ASSERT(!nc_tun_idle_busy_tcp_allowed(f.io) && f.io->tun_idle_busy_pct_last==100);
+        unsigned reads=idle_busy_counter_reads,clocks=nc_test_calls("clock_gettime");
+        uint8_t packet[56],actual[56];size_t len=idle_busy_ip_wire(&f,0,6,71,packet);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !nc_test_tun_writes() &&
+            f.io->tun_idle_inline_tcp_busy_refusals==1 && !f.io->tun_idle_inline_tcp && !f.io->tunnel.tun_pending_len);
+        idle_rx_drain(&f,0,actual,len);NC_ASSERT(!memcmp(actual,packet,len));
+        (void)idle_busy_ip_wire(&f,0,17,72,packet);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==1 &&
+            f.io->tun_idle_inline_packets==1 && f.io->tun_idle_inline_tcp_busy_refusals==1 &&
+            !f.io->tun_idle_inline_tcp && !f.io->tun_idle_inline_busy_refusals && !f.io->tunnel.tun_pending_len &&
+            idle_busy_counter_reads==reads && nc_test_calls("clock_gettime")==clocks);
+        nc_test_clock_counter_reader(NULL);nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==1 && stats[0].delivered==1 && !stats[1].enqueued);
+    }
+}
+static void tun_idle_busy_tcp_and_common_thresholds_both_apply(void) {
+    const unsigned general[]={40,55,40,40},tcp[]={55,40,40,40},busy[]={4500,4500,2000,4500};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned test=0;test<4;++test) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);f.io->tun_writer_idle_busy_tcp=tcp[test];
+        nc_clock_cache cache={0};nc_time now={0};idle_busy_calibrate(f.io,&cache,&now,general[test]);
+        idle_busy_window(f.io,&cache,&now,busy[test]);bool allowed=test==2;
+        uint8_t packet[56],actual[56];size_t len=idle_busy_ip_wire(&f,0,6,71,packet);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==allowed &&
+            f.io->tun_idle_inline_tcp==allowed && f.io->tun_idle_inline_busy_refusals==(test==0 || test==3) &&
+            f.io->tun_idle_inline_tcp_busy_refusals==(test==1 || test==3) && !f.io->tunnel.tun_pending_len);
+        if(!allowed) {idle_rx_drain(&f,0,actual,len);NC_ASSERT(!memcmp(actual,packet,len));}
+        nc_test_clock_counter_reader(NULL);nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==!allowed && stats[0].delivered==!allowed && !stats[1].enqueued);
+    }
+}
+static void tun_idle_busy_tcp_retry_rechecks_load_before_fifo(void) {
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned fault=0;fault<2;++fault) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);f.io->tun_writer_idle_busy_tcp=40;
+        nc_clock_cache cache={0};nc_time now={0};idle_busy_calibrate(f.io,&cache,&now,0);
+        idle_busy_window(f.io,&cache,&now,2000);uint8_t packets[2][28];reserve_rx_packet(packets[0],6,71);
+        reserve_rx_wire(f.sender,f.now,packets[0]);nc_test_syscall_fail("write",EINTR,1);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && f.io->tunnel.tun_pending_len==28 &&
+            f.io->tunnel.tun_pending_target==NC_TUN_PENDING_INLINE && nc_test_tun_writes()==1);
+        nc_test_syscall_fail(NULL,0,0);
+        if(fault) {--idle_busy_counter;nc_tun_idle_busy_poll(f.io,&cache);}
+        else idle_busy_window(f.io,&cache,&now,9000);
+        NC_ASSERT(!nc_tun_idle_busy_tcp_allowed(f.io));
+        NC_ASSERT(nc_test_linux_retry_tun(f.io)==NC_OK && !f.io->tunnel.tun_pending_len &&
+            f.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && nc_test_tun_writes()==1 &&
+            !f.io->tun_idle_inline_tcp && !f.io->tun_idle_inline_packets && f.io->tun_idle_inline_tcp_busy_refusals==1 &&
+            !f.io->tun_idle_inline_busy_refusals && f.io->tun_idle_inline_deferred==1);
+        zero_bytes(f.io->tunnel.tun_pending,28);
+        /* Even after load falls, a later TCP packet must join its predecessor. */
+        if(fault) {f.io->tun_idle_busy.failed=false;f.io->tun_idle_busy.pct_q8=20*256;f.io->tun_idle_busy_pct_last=20;}
+        else {idle_busy_window(f.io,&cache,&now,2000);idle_busy_window(f.io,&cache,&now,2000);}
+        NC_ASSERT(nc_tun_idle_busy_tcp_allowed(f.io));reserve_rx_packet(packets[1],6,72);reserve_rx_wire(f.sender,f.now,packets[1]);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==1 && !f.io->tunnel.tun_pending_len);
+        uint8_t actual[2][28];idle_rx_drain(&f,0,(uint8_t *)actual,sizeof actual);NC_ASSERT(!memcmp(actual,packets,sizeof actual));
+        nc_test_clock_counter_reader(NULL);nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==2 && stats[0].delivered==2 && !stats[1].enqueued);
+    }
+}
+static void tun_idle_busy_tcp_diagnostics_are_opt_in_and_fit(void) {
+    for(unsigned flags=0;flags<4;++flags) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writer_idle_inline=1500;
+        p.clock_counter=p.disable_udp_service_diagnostics=true;
+        p.tun_writer_idle_busy=flags&1 ? 40 : 0;p.tun_writer_idle_busy_tcp=flags&2 ? 55 : 0;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io);
+        io->tun_idle_inline_packets=io->tun_idle_inline_deferred=io->tun_idle_inline_errors=UINT64_MAX;
+        io->tun_idle_inline_backlog=io->tun_idle_inline_batch_max=io->tun_idle_inline_busy_refusals=UINT64_MAX;
+        io->tun_idle_inline_tcp=io->tun_idle_inline_tcp_busy_refusals=UINT64_MAX;
+        int descriptors[2];NC_ASSERT(!pipe2(descriptors,O_NONBLOCK|O_CLOEXEC));
+        NC_ASSERT(dup2(descriptors[1],io->tun)==io->tun);FILE *tun=fdopen(io->tun,"w");NC_ASSERT(tun);
+        nc_crypto *c=NULL;nc_engine *e=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK &&
+            nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
+        sigset_t old;reserve_rx_block_signals(&old);idle_busy_counter=1000000;idle_busy_counter_reads=0;
+        nc_test_clock_counter_reader(idle_busy_read_counter);nc_test_poll_script(0,NULL);
+        char log[NC_TEST_LOOP_LOG_CAP(16384)];NC_ASSERT(!run_log(io,e,log,sizeof log));
+        const char *row=strstr(log,"io_diag tun_idle_inline_max="),*end=row ? strchr(row,'\n') : NULL;
+        NC_ASSERT(end && end-row<960);
+        if(flags&2) {
+            NC_ASSERT(diagnostic(row,"tun_idle_busy_tcp")==55 && diagnostic(row,"tun_idle_inline_tcp")==UINT64_MAX &&
+                diagnostic(row,"tun_idle_inline_tcp_busy_refusals")==UINT64_MAX);
+            const char *keys[]={" tun_idle_busy_tcp="," tun_idle_inline_tcp="," tun_idle_inline_tcp_busy_refusals="};
+            for(unsigned key=0;key<3;++key) {const char *field=strstr(row,keys[key]);NC_ASSERT(field && field<end);}
+        } else NC_ASSERT(!strstr(log,"tun_idle_busy_tcp=") && !strstr(log,"tun_idle_inline_tcp=") &&
+            !strstr(log,"tun_idle_inline_tcp_busy_refusals="));
+        nc_test_clock_counter_reader(NULL);nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);NC_ASSERT(!fclose(tun));
+        spill_close_fd(descriptors[0]);spill_close_fd(descriptors[1]);
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
+    }
+}
+/* Every packet in a drained short service uses owner storage. A full
+ * service and N=0 keep reserved slots, FIFO byte order and the same reads. */
+static void tun_idle_inline_receive_cutoff_batch_and_zero_path(void) {
+    const unsigned limits[]={0,27,28,1500},protocols[]={6,17},counts[]={1,3,7,8};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned limit=0;limit<4;++limit)
+    for(unsigned proto=0;proto<2;++proto)for(unsigned batch=0;batch<4;++batch) {
+        unsigned count=counts[batch];
+        idle_rx_fixture f;idle_rx_open(&f,writers,limits[limit]);uint8_t packet[8][28];
+        for(unsigned i=0;i<count;++i) {reserve_rx_packet(packet[i],protocols[proto],71+i);reserve_rx_wire(f.sender,f.now,packet[i]);}
+        bool inlined=count<8 && limits[limit]>=28;
+        unsigned reads=nc_test_calls("udp-read"),polls=nc_test_calls("poll");
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==(inlined ? count : 0));
+        NC_ASSERT(nc_test_calls("udp-read")==reads+count+1 && nc_test_calls("poll")==polls);
+        NC_ASSERT(count==8 || !nc_udp_buffered(&f.io->tunnel)); /* Consume the saved EAGAIN without another service/read. */
+        NC_ASSERT(f.io->tun_idle_inline_packets==(inlined ? count : 0) &&
+            f.io->tun_idle_inline_batch_max==(inlined ? count : 0) &&
+            f.io->tun_idle_inline_backlog==(count==8 && limits[limit]>=28) &&
+            !f.io->tun_idle_inline_deferred && !f.io->tun_idle_inline_errors && !f.io->tunnel.tun_pending_len);
+        if(!limits[limit] || count==8)filled_bytes(f.io->ip,sizeof f.io->ip,0xa5);
+        else {zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);}
+        if(inlined) {
+            unsigned seen=0;for(size_t j=0;j<nc_test_journal_count;++j)if(!strcmp(nc_test_journal[j].name,"tun-write")) {
+                NC_ASSERT(seen<count && nc_test_journal[j].len==28 && !memcmp(nc_test_journal[j].data,packet[seen],28));++seen;
+            }
+            NC_ASSERT(seen==count && nc_tun_writer_idle(f.io->tun_writer) && (!f.io->tun_writer2 || nc_tun_writer_idle(f.io->tun_writer2)));
+        } else {
+            uint8_t actual[8][28];idle_rx_drain(&f,0,(uint8_t *)actual,count*28);NC_ASSERT(!memcmp(actual,packet,count*28));
+        }
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==(inlined ? 0u : count) && stats[0].delivered==stats[0].enqueued && !stats[1].enqueued);
+    }
+}
+static void tun_idle_inline_proto_filters_authenticated_ip(void) {
+    const unsigned protocols[]={6,17,1,17};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned proto=0;proto<2;++proto)
+    for(unsigned kind=0;kind<4;++kind) {
+        bool ipv6=kind==3,inlined=proto==NC_TUN_IDLE_INLINE_ANY || kind==1;
+        idle_rx_fixture f;idle_rx_open_options(&f,writers,1500,false,(nc_tun_idle_inline_proto)proto,ipv6);
+        NC_ASSERT(nc_tun_writer_idle(f.io->tun_writer) && (!f.io->tun_writer2 || nc_tun_writer_idle(f.io->tun_writer2)));
+        uint8_t packets[3][48]={0};size_t len=ipv6 ? 48 : 28;
+        for(unsigned i=0;i<3;++i) {
+            if(ipv6) {
+                packets[i][0]=0x60;packets[i][5]=8;packets[i][6]=17;packets[i][7]=64;
+                memcpy(packets[i]+8,f.sender->s.addresses[1].addr,16);
+                memcpy(packets[i]+24,f.receiver->s.addresses[1].addr,16);packets[i][40]=(uint8_t)(71+i);
+            } else reserve_rx_packet(packets[i],protocols[kind],71+i);
+            uint8_t bytes[1600];nc_buf wire={bytes,sizeof bytes,0};nc_kind wire_kind;
+            NC_ASSERT(nc_engine_enqueue(f.sender,(nc_span){packets[i],len},f.now)==NC_OK &&
+                nc_engine_next(f.sender,f.now,&wire,&wire_kind)==NC_OK && wire_kind==NC_TRANSPORT);
+            nc_engine_sent(f.sender,NC_OK,f.now);nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);
+        }
+        unsigned reads=nc_test_calls("udp-read"),polls=nc_test_calls("poll");
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==(inlined ? 3u : 0u) &&
+            nc_test_calls("udp-read")==reads+4 && nc_test_calls("poll")==polls && !f.io->tunnel.engine_rx_rejects &&
+            f.io->tun_idle_inline_packets==(inlined ? 3u : 0u) && f.io->tun_idle_inline_batch_max==(inlined ? 3u : 0u) &&
+            !f.io->tun_idle_inline_backlog && !f.io->tun_idle_inline_busy_refusals &&
+            !f.io->tun_idle_inline_deferred && !f.io->tun_idle_inline_errors && !f.io->tunnel.tun_pending_len);
+        if(inlined) {
+            unsigned seen=0;for(size_t j=0;j<nc_test_journal_count;++j)if(!strcmp(nc_test_journal[j].name,"tun-write")) {
+                NC_ASSERT(seen<3 && nc_test_journal[j].len==len && !memcmp(nc_test_journal[j].data,packets[seen],len));++seen;
+            }
+            NC_ASSERT(seen==3);
+        } else {
+            uint8_t actual[3*48];idle_rx_drain(&f,0,actual,3*len);
+            for(unsigned i=0;i<3;++i)NC_ASSERT(!memcmp(actual+i*len,packets[i],len));
+        }
+        zero_bytes(f.io->ip,len);filled_bytes(f.io->ip+len,sizeof f.io->ip-len,0xa5);
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==(inlined ? 0u : 3u) && stats[0].delivered==stats[0].enqueued && !stats[1].enqueued);
+    }
+}
+static void tun_idle_inline_udp_keeps_mixed_tcp_fifo_order(void) {
+    for(unsigned writers=1;writers<=2;++writers) {
+        idle_rx_fixture f;idle_rx_open_options(&f,writers,1500,false,NC_TUN_IDLE_INLINE_UDP,false);
+        uint8_t packets[3][28];
+        for(unsigned i=0;i<3;++i) {reserve_rx_packet(packets[i],i==1 ? 17 : 6,81+i);reserve_rx_wire(f.sender,f.now,packets[i]);}
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !nc_test_tun_writes() &&
+            !f.io->tun_idle_inline_packets && !f.io->tun_idle_inline_deferred && !f.io->tunnel.tun_pending_len);
+        uint8_t actual[3][28];idle_rx_drain(&f,0,(uint8_t *)actual,sizeof actual);NC_ASSERT(!memcmp(actual,packets,sizeof actual));
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==3 && stats[0].delivered==3 && !stats[1].enqueued);
+    }
+}
+/* A rejected first datagram still contributes to the service length. It
+ * does not prevent later valid packets in the same short batch using inline. */
+static void tun_idle_inline_batch_hysteresis_and_next_service_reset(void) {
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned enabled=0;enabled<2;++enabled) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,enabled ? 1500 : 0);uint8_t packet[28],bad[3]={1,2,3};
+        nc_test_rx((nc_span){bad,sizeof bad},nc_test_source,0);reserve_rx_packet(packet,6,77);
+        reserve_rx_wire(f.sender,f.now,packet);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==enabled &&
+            f.io->tunnel.engine_rx_rejects==1 && !f.io->tun_idle_inline_backlog && f.io->tun_idle_inline_packets==enabled &&
+            f.io->tun_idle_inline_batch_max==(enabled ? 2u : 0u));
+        uint8_t actual[28];
+        if(!enabled) {filled_bytes(f.io->ip,sizeof f.io->ip,0xa5);idle_rx_drain(&f,0,actual,sizeof actual);NC_ASSERT(!memcmp(actual,packet,sizeof actual));}
+        else {zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);}
+        reserve_rx_packet(packet,6,78);reserve_rx_wire(f.sender,f.now,packet);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==2*enabled &&
+            f.io->tun_idle_inline_packets==2*enabled && !f.io->tun_idle_inline_backlog &&
+            f.io->tun_idle_inline_batch_max==(enabled ? 2u : 0u));
+        if(!enabled) {idle_rx_drain(&f,0,actual,sizeof actual);NC_ASSERT(!memcmp(actual,packet,sizeof actual));}
+        else {zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);}
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==(enabled ? 0u : 2u) && stats[0].delivered==stats[0].enqueued && !stats[1].enqueued);
+    }
+}
+/* A short positive recvmmsg cannot prove its trailing errno. Likewise,
+ * cheap reads ending with EINTR must queue the entire three-record service. */
+static void tun_idle_inline_short_service_requires_eagain(void) {
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned mode=0;mode<2;++mode) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);uint8_t packets[3][28];
+        if(mode)f.io->tunnel.udp_syscall_cheap=false;
+        for(unsigned i=0;i<3;++i) {reserve_rx_packet(packets[i],6,91+i);reserve_rx_wire(f.sender,f.now,packets[i]);}
+        if(!mode)nc_test_syscall_fail("read",EINTR,4);
+        unsigned reads=nc_test_calls("udp-read"),batches=nc_test_calls("recvmmsg"),polls=nc_test_calls("poll");
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !nc_test_tun_writes() &&
+            !f.io->tun_idle_inline_packets && !f.io->tun_idle_inline_batch_max && f.io->tun_idle_inline_backlog==1 &&
+            !f.io->tun_idle_inline_deferred && !f.io->tunnel.tun_pending_len);
+        NC_ASSERT(nc_test_calls("udp-read")==reads+(mode ? 0u : 4u) &&
+            nc_test_calls("recvmmsg")==batches+mode && nc_test_calls("poll")==polls);
+        filled_bytes(f.io->ip,sizeof f.io->ip,0xa5);nc_test_syscall_fail(NULL,0,0);
+        uint8_t actual[3][28];idle_rx_drain(&f,0,(uint8_t *)actual,sizeof actual);NC_ASSERT(!memcmp(actual,packets,sizeof actual));
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==3 && stats[0].delivered==3 && !stats[1].enqueued);
+    }
+}
+static void tun_idle_inline_unknown_reader_queues_short_service(void) {
+    idle_rx_fixture f;idle_rx_open(&f,2,1500);uint8_t packets[3][28];
+    for(unsigned i=0;i<3;++i) {reserve_rx_packet(packets[i],6,101+i);reserve_rx_wire(f.sender,f.now,packets[i]);}
+    nc_udp_refill(f.io,&f.io->tunnel);NC_ASSERT(f.io->tunnel.udp_rx.eagain && !f.io->tunnel.rx_worker);
+    f.io->tunnel.udp_rx_reader=NC_UDP_RX_THREAD;
+    size_t calls=nc_test_journal_count;
+    NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !nc_test_tun_writes() &&
+        !f.io->tun_idle_inline_packets && !f.io->tun_idle_inline_batch_max && f.io->tun_idle_inline_backlog==1);
+    for(size_t i=calls;i<nc_test_journal_count;++i)
+        NC_ASSERT(strcmp(nc_test_journal[i].name,"udp-read") && strcmp(nc_test_journal[i].name,"recvmmsg") && strcmp(nc_test_journal[i].name,"poll"));
+    f.io->tunnel.udp_rx_reader=NC_UDP_RX_INLINE;filled_bytes(f.io->ip,sizeof f.io->ip,0xa5);
+    uint8_t actual[3][28];idle_rx_drain(&f,0,(uint8_t *)actual,sizeof actual);NC_ASSERT(!memcmp(actual,packets,sizeof actual));
+    nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);NC_ASSERT(stats[0].enqueued==3 && stats[0].delivered==3 && !stats[1].enqueued);
+}
+static void tun_idle_inline_conditional_budgets_do_not_inline_full_eight(void) {
+    for(unsigned mode=0;mode<2;++mode) {
+        idle_rx_fixture f;idle_rx_open(&f,1,1500);uint8_t packets[8][28];
+        if(mode)f.io->tunnel.udp_rx_budget=1;else f.io->tunnel.udp_rx_extra=8;
+        for(unsigned i=0;i<8;++i) {reserve_rx_packet(packets[i],6,111+i);reserve_rx_wire(f.sender,f.now,packets[i]);}
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && !nc_test_tun_writes() &&
+            !f.io->tun_idle_inline_packets && !f.io->tun_idle_inline_batch_max && f.io->tun_idle_inline_backlog==1);
+        uint8_t actual[8][28];idle_rx_drain(&f,0,(uint8_t *)actual,sizeof actual);NC_ASSERT(!memcmp(actual,packets,sizeof actual));
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);NC_ASSERT(stats[0].enqueued==8 && stats[0].delivered==8 && !stats[1].enqueued);
+    }
+}
+static idle_rx_fixture *idle_rx_current;
+static unsigned idle_rx_busy_index,idle_rx_changed;
+static void idle_rx_change_condition(void *data,size_t len) {
+    uintptr_t at=(uintptr_t)data,base=(uintptr_t)idle_rx_current->io->tunnel.udp_rx.from;
+    if(idle_rx_changed || !len || at<base || at-base>=sizeof idle_rx_current->io->tunnel.udp_rx.from ||
+        !idle_rx_current->io->tunnel.udp_rx.lease.owner)return;
+    uint8_t packet[28];reserve_rx_packet(packet,6,11);
+    nc_tun_writer *w=idle_rx_busy_index ? idle_rx_current->io->tun_writer2 : idle_rx_current->io->tun_writer;
+    NC_ASSERT(!nc_tun_writer_enqueue(w,packet,sizeof packet));++idle_rx_changed;
+}
+static void tun_idle_inline_recheck_defers_without_tcp_overtake(void) {
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned busy=0;busy<writers;++busy) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);uint8_t packet[28];reserve_rx_packet(packet,6,99);
+        reserve_rx_wire(f.sender,f.now,packet);idle_rx_current=&f;idle_rx_busy_index=busy;idle_rx_changed=0;
+        nc_test_wipe_hook(idle_rx_change_condition);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK);nc_test_wipe_hook(NULL);
+        NC_ASSERT(idle_rx_changed==1 && !nc_test_tun_writes() && !f.io->tun_idle_inline_packets &&
+            f.io->tun_idle_inline_deferred==1 && !f.io->tun_idle_inline_errors && !f.io->tunnel.tun_pending_len);
+        zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);
+        uint8_t actual[2][28],sentinel[28];reserve_rx_packet(sentinel,6,11);
+        idle_rx_drain(&f,0,(uint8_t *)actual,busy ? 28 : 56);
+        NC_ASSERT(!memcmp(actual[busy ? 0 : 1],packet,28));
+        if(!busy)NC_ASSERT(!memcmp(actual[0],sentinel,28));
+        else {idle_rx_drain(&f,1,(uint8_t *)actual,28);NC_ASSERT(!memcmp(actual[0],sentinel,28));}
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==(busy ? 1u : 2u) && stats[1].enqueued==busy);
+    }
+    idle_rx_current=NULL;
+}
+static void tun_idle_inline_receive_again_errors_and_pending_wipe(void) {
+    const int errors[]={0,EAGAIN,EIO,0,EINTR};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned test=0;test<5;++test) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);uint8_t packet[28];reserve_rx_packet(packet,6,99);
+        reserve_rx_wire(f.sender,f.now,packet);if(errors[test])nc_test_syscall_fail("write",errors[test],1);
+        if(test==3)nc_test_send_short(true);
+        bool failed=test==2 || test==3;
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==(failed ? NC_SYS : NC_OK) && nc_test_tun_writes()==1);
+        NC_ASSERT(f.io->tun_idle_inline_packets==(test==0) && f.io->tun_idle_inline_deferred==(test==1) &&
+            f.io->tun_idle_inline_errors==failed && f.io->drops==failed && f.io->tun_write_again==(test==1 || test==4));
+        zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);
+        if(test==4) {
+            NC_ASSERT(f.io->tunnel.tun_pending_len==28 && f.io->tunnel.tun_pending_target==NC_TUN_PENDING_INLINE && !memcmp(f.io->tunnel.tun_pending,packet,28));
+            nc_test_syscall_fail(NULL,0,0);
+            NC_ASSERT(nc_test_linux_retry_tun(f.io)==NC_OK && !f.io->tunnel.tun_pending_len &&
+                f.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && f.io->tun_idle_inline_packets==1 && nc_test_tun_writes()==2);
+            zero_bytes(f.io->tunnel.tun_pending,28);
+        } else NC_ASSERT(!f.io->tunnel.tun_pending_len && f.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE);
+        if(test==1) {uint8_t actual[28];idle_rx_drain(&f,0,actual,sizeof actual);NC_ASSERT(!memcmp(actual,packet,28));}
+        for(size_t i=0;i<nc_test_journal_count;++i)if(!strcmp(nc_test_journal[i].name,"tun-write"))
+            NC_ASSERT(nc_test_journal[i].len==28 && !memcmp(nc_test_journal[i].data,packet,28));
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==(test==1) && stats[0].delivered==stats[0].enqueued && !stats[1].enqueued);
+    }
+}
+static void tun_idle_inline_interrupted_retry_eagain_enters_fifo(void) {
+    for(unsigned writers=1;writers<=2;++writers) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);uint8_t packet[28];reserve_rx_packet(packet,6,99);
+        reserve_rx_wire(f.sender,f.now,packet);nc_test_syscall_fail("write",EINTR,1);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK &&
+            f.io->tunnel.tun_pending_len==28 && f.io->tunnel.tun_pending_target==NC_TUN_PENDING_INLINE &&
+            !memcmp(f.io->tunnel.tun_pending,packet,28));
+        nc_test_syscall_fail("write",EAGAIN,1);
+        NC_ASSERT(nc_test_linux_retry_tun(f.io)==NC_OK && !f.io->tunnel.tun_pending_len &&
+            f.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && nc_test_tun_writes()==2 &&
+            f.io->tun_idle_inline_deferred==1 && !f.io->tun_idle_inline_packets && !f.io->tun_idle_inline_errors);
+        zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);zero_bytes(f.io->tunnel.tun_pending,28);
+        uint8_t actual[28];idle_rx_drain(&f,0,actual,sizeof actual);NC_ASSERT(!memcmp(actual,packet,28));
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==1 && stats[0].delivered==1 && !stats[1].enqueued);
+    }
+}
+static void tun_idle_inline_receive_reject_and_keepalive_leave_owner_untouched(void) {
+    for(unsigned test=0;test<3;++test) {
+        idle_rx_fixture f;idle_rx_open(&f,2,1500);uint8_t packet[28],bytes[1600];reserve_rx_packet(packet,17,71);
+        if(test==2)f.sender->want_keepalive=true;
+        else NC_ASSERT(nc_engine_enqueue(f.sender,(nc_span){packet,28},f.now)==NC_OK);
+        nc_buf wire={bytes,sizeof bytes,0};nc_kind kind;
+        NC_ASSERT(nc_engine_next(f.sender,f.now,&wire,&kind)==NC_OK && kind==NC_TRANSPORT);
+        nc_engine_sent(f.sender,NC_OK,f.now);if(!test)bytes[wire.len-1]^=1;
+        nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);if(test==1)nc_test_wg_accept_fault(true);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==(test==1 ? NC_INVALID : NC_OK));nc_test_wg_accept_fault(false);
+        NC_ASSERT(f.io->tunnel.engine_rx_rejects==(test<2) && !nc_test_tun_writes() && !f.io->tunnel.tun_pending_len &&
+            !f.io->tun_idle_inline_packets && !f.io->tun_idle_inline_deferred && !f.io->tun_idle_inline_errors);
+        filled_bytes(f.io->ip,sizeof f.io->ip,0xa5);
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);NC_ASSERT(!stats[0].enqueued && !stats[1].enqueued);
+    }
+}
+static void idle_rx_fill_on_attempt(nc_span ip) {
+    NC_ASSERT(ip.data==idle_rx_current->io->ip && ip.len==28);uint8_t sentinel[28];reserve_rx_packet(sentinel,17,11);
+    nc_tun_writer *w[]={idle_rx_current->io->tun_writer,idle_rx_current->io->tun_writer2};
+    for(unsigned i=0;i<idle_rx_current->io->tun_writers;++i)
+        for(unsigned j=0;j<64;++j)NC_ASSERT(!nc_tun_writer_enqueue(w[i],sentinel,28));
+}
+static void tun_idle_inline_eagain_full_fifo_retains_and_retries_same_packet(void) {
+    for(unsigned writers=1;writers<=2;++writers) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,1500);uint8_t packet[28];reserve_rx_packet(packet,6,99);
+        reserve_rx_wire(f.sender,f.now,packet);idle_rx_current=&f;nc_test_tun_attempt_hook(idle_rx_fill_on_attempt);
+        nc_test_tun_again_once();NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK);nc_test_tun_attempt_hook(NULL);
+        NC_ASSERT(nc_test_tun_writes()==1 && f.io->tun_idle_inline_deferred==1 && !f.io->tun_idle_inline_errors &&
+            !f.io->tun_idle_inline_packets && f.io->tunnel.tun_pending_len==28 && f.io->tunnel.tun_pending_target==NC_TUN_PENDING_QUEUE &&
+            !memcmp(f.io->tunnel.tun_pending,packet,28));
+        zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);
+        reserve_rx_wire(f.sender,f.now,packet);nc_stats before,after;nc_engine_stats(f.receiver,&before);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK);nc_engine_stats(f.receiver,&after);
+        NC_ASSERT(before.rx==after.rx && f.io->tunnel.tun_pending_len==28);
+        uint8_t actual[64][28];idle_rx_drain(&f,0,(uint8_t *)actual,sizeof actual);
+        NC_ASSERT(nc_test_linux_retry_tun(f.io)==NC_OK && !f.io->tunnel.tun_pending_len &&
+            f.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && nc_test_tun_writes()==1 && f.io->tun_idle_inline_deferred==1);
+        zero_bytes(f.io->tunnel.tun_pending,28);uint8_t retried[28];idle_rx_drain(&f,0,retried,28);NC_ASSERT(!memcmp(retried,packet,28));
+        if(writers==2)idle_rx_drain(&f,1,(uint8_t *)actual,sizeof actual);
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==65 && stats[0].delivered==65 && stats[1].enqueued==(writers==2 ? 64u : 0u));
+    }
+    idle_rx_current=NULL;
+}
+/* Keep both consumers blocked on private full pipes while the owner writes
+ * through the ordinary TUN syscall double. No helper shares its syscall log. */
+static void overflow_full_writers(nc_linux *io,int pipes[2][2]) {
+    nc_tun_writer *writers[]={io->tun_writer,io->tun_writer2};
+    uint8_t packet[28];spill_packet(packet,17,11);
+    for(unsigned i=0;i<io->tun_writers;++i) {
+        (void)spill_block_pipe(pipes[i]);
+        NC_ASSERT(!nc_tun_writer_start(writers[i],pipes[i][1]));
+        for(unsigned n=0;n<64;++n)NC_ASSERT(!nc_tun_writer_enqueue(writers[i],packet,sizeof packet));
+    }
+}
+static void overflow_close_writers(nc_linux *io,int pipes[2][2]) {
+    unsigned count=io->tun_writers;nc_tun_writer *writers[]={io->tun_writer,io->tun_writer2};
+    for(unsigned i=0;i<count;++i) {
+        NC_ASSERT(!nc_tun_writer_stop(writers[i]));nc_tun_writer_stats stats;
+        NC_ASSERT(!nc_tun_writer_statistics(writers[i],&stats) && stats.enqueued==64 &&
+            !stats.delivered && !stats.failed && stats.cancelled==64);
+    }
+    nc_linux_close(io);
+    for(unsigned i=0;i<count;++i)for(unsigned j=0;j<2;++j)spill_close_fd(pipes[i][j]);
+}
+static void tun_overflow_full_queues_filter_non_udp_and_default_wait(void) {
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned test=0;test<4;++test)for(unsigned resume=1;resume<=8;resume+=7) {
+#if defined(NC_TUN_NAPI) && (NC_TUN_NAPI) == 1
+        if(resume>1)continue;
+#endif
+        nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writers=writers;p.tun_writer_resume=resume;
+        p.tun_writer_overflow=test==3 ? NC_TUN_OVERFLOW_WAIT : NC_TUN_OVERFLOW_INLINE;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+        sigset_t old;reserve_rx_block_signals(&old);int pipes[2][2];overflow_full_writers(io,pipes);
+        uint8_t packet[48];spill_packet(packet,test==0 ? 6 : test==1 ? 1 : 17,99);
+        size_t len=28;
+        if(test==2) {memset(packet,0,sizeof packet);packet[0]=0x60;packet[5]=8;packet[6]=17;len=sizeof packet;}
+        NC_ASSERT(nc_test_linux_deliver_tun(io,(nc_span){packet,len})==NC_AGAIN &&
+            io->tunnel.tun_pending_len==len && io->tunnel.tun_pending_target==NC_TUN_PENDING_QUEUE &&
+            !memcmp(io->tunnel.tun_pending,packet,len) && !nc_test_tun_writes());
+        NC_ASSERT(!io->tun_overflow_inline_packets && !io->tun_overflow_inline_again && !io->tun_overflow_inline_errors);
+        NC_ASSERT(nc_tun_writer_test_waiting(io->tun_writer) && nc_tun_writer_test_capacity_waiting(io->tun_writer));
+        if(writers==2)NC_ASSERT(nc_tun_writer_test_waiting(io->tun_writer2)==(test==3) &&
+            nc_tun_writer_test_capacity_waiting(io->tun_writer2)==(test==3));
+        /* TCP/ICMP/IPv6 keep their owner copy through a retry as well. */
+        NC_ASSERT(nc_test_linux_retry_tun(io)==NC_OK && io->tunnel.tun_pending_len==len &&
+            !memcmp(io->tunnel.tun_pending,packet,len) && !nc_test_tun_writes());
+        overflow_close_writers(io,pipes);
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
+    }
+}
+static void tun_overflow_receive_full_queues_inline_retry_error_and_wipe(void) {
+    const int errors[]={0,EAGAIN,EIO,0,EINTR};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned test=0;test<5;++test)for(unsigned resume=1;resume<=8;resume+=7) {
+#if defined(NC_TUN_NAPI) && (NC_TUN_NAPI) == 1
+        if(resume>1)continue;
+#endif
+        nc_test_linux_reset();nc_crypto *c=NULL;nc_engine *a=NULL,*b=NULL;nc_settings sa,sb;
+        nc_time now={1000,1700000000,0};NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+        nc_test_pair(c,&sa,&sb,&a,&b,now);nc_test_exchange(a,b,now);
+        nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},
+            .router_gateway4={4,{172,31,32,1}},.disable_udp_service_diagnostics=true,
+            .tun_writer_mode=NC_TUN_WRITER_THREAD,.tun_writers=writers,.tun_writer_resume=resume,
+            .tun_writer_overflow=NC_TUN_OVERFLOW_INLINE};
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&sb,&p,&io)==NC_OK);
+        sigset_t old;reserve_rx_block_signals(&old);int pipes[2][2];overflow_full_writers(io,pipes);
+        uint8_t packet[28];reserve_rx_packet(packet,17,99);reserve_rx_wire(a,now,packet);
+        memset(io->ip,0xa5,sizeof io->ip);
+        if(errors[test])nc_test_syscall_fail("write",errors[test],1);
+        if(test==3)nc_test_send_short(true);
+        bool retry=test==1 || test==4,failed=test==2 || test==3;
+        NC_ASSERT(nc_test_linux_receive_udp(io,b,now)==(failed ? NC_SYS : NC_OK));
+        NC_ASSERT(nc_test_tun_writes()==1 && io->tun_overflow_inline_packets==(!retry && !failed) &&
+            io->tun_overflow_inline_again==retry && io->tun_overflow_inline_errors==failed && io->drops==failed);
+        zero_bytes(io->ip,sizeof packet);filled_bytes(io->ip+sizeof packet,sizeof io->ip-sizeof packet,0xa5);
+        NC_ASSERT(nc_tun_writer_depth(io->tun_writer)==64 &&
+            (!io->tun_writer2 || nc_tun_writer_depth(io->tun_writer2)==64));
+        NC_ASSERT(io->tunnel.tun_pending_len==(retry ? sizeof packet : 0) &&
+            io->tunnel.tun_pending_target==(retry ? NC_TUN_PENDING_QUEUE : NC_TUN_PENDING_NONE));
+        /* Speculative reserve and successful/failed inline delivery need no
+         * capacity notification. Only a retained QUEUE packet arms a waiter. */
+        NC_ASSERT(nc_tun_writer_test_waiting(io->tun_writer)==retry &&
+            nc_tun_writer_test_capacity_waiting(io->tun_writer)==retry);
+        if(writers==2 && !retry)NC_ASSERT(!nc_tun_writer_test_waiting(io->tun_writer2) &&
+            !nc_tun_writer_test_capacity_waiting(io->tun_writer2));
+        if(retry) {
+            NC_ASSERT(!memcmp(io->tunnel.tun_pending,packet,sizeof packet));nc_test_syscall_fail(NULL,0,0);
+            NC_ASSERT(nc_test_linux_retry_tun(io)==NC_OK && !io->tunnel.tun_pending_len &&
+                io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && nc_test_tun_writes()==2 &&
+                io->tun_overflow_inline_packets==1 && io->tun_overflow_inline_again==1 &&
+                !io->tun_overflow_inline_errors);
+            zero_bytes(io->tunnel.tun_pending,sizeof packet);
+        }
+        for(size_t i=0;i<nc_test_journal_count;++i)if(!strcmp(nc_test_journal[i].name,"tun-write"))
+            NC_ASSERT(nc_test_journal[i].len==sizeof packet && !memcmp(nc_test_journal[i].data,packet,sizeof packet));
+        for(unsigned i=0;i<writers;++i) {
+            nc_tun_writer *writer=i ? io->tun_writer2 : io->tun_writer;nc_tun_writer_stats stats;
+            NC_ASSERT(!nc_tun_writer_stop(writer) && !nc_tun_writer_statistics(writer,&stats));
+            NC_ASSERT(stats.probe_full==2 && stats.full>=1);
+        }
+        overflow_close_writers(io,pipes);nc_engine_free(a);nc_engine_free(b);nc_crypto_free(c);
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
+    }
+}
+static void tun_overflow_again_arms_before_wait_and_worker_wakes(void) {
+    const int errors[]={EAGAIN,EINTR};const unsigned resumes[]={1,8};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned error=0;error<2;++error)
+        for(unsigned resume=0;resume<2;++resume) {
+#if defined(NC_TUN_NAPI) && (NC_TUN_NAPI) == 1
+        if(resumes[resume]>1)continue;
+#endif
+        nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writers=writers;
+        p.tun_writer_resume=resumes[resume];p.tun_writer_overflow=NC_TUN_OVERFLOW_INLINE;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+        sigset_t old;reserve_rx_block_signals(&old);int pipes[2][2];size_t filled[2];
+        nc_tun_writer *queues[]={io->tun_writer,io->tun_writer2};uint8_t packet[28];spill_packet(packet,17,11);
+        for(unsigned i=0;i<writers;++i) {
+            filled[i]=spill_block_pipe(pipes[i]);NC_ASSERT(!nc_tun_writer_start(queues[i],pipes[i][1]));
+            for(unsigned n=0;n<64;++n)NC_ASSERT(!nc_tun_writer_enqueue(queues[i],packet,sizeof packet));
+        }
+        spill_packet(packet,17,99);nc_test_syscall_fail("write",errors[error],1);
+        NC_ASSERT(nc_test_linux_deliver_tun(io,(nc_span){packet,sizeof packet})==NC_AGAIN &&
+            io->tunnel.tun_pending_len==sizeof packet && io->tunnel.tun_pending_target==NC_TUN_PENDING_QUEUE && nc_test_tun_writes()==1);
+        for(unsigned i=0;i<writers;++i)NC_ASSERT(nc_tun_writer_test_waiting(queues[i]) &&
+            nc_tun_writer_test_capacity_waiting(queues[i]) && !nc_tun_writer_kick(queues[i]));
+        nc_test_syscall_fail(NULL,0,0);
+        /* Only queue one becomes writable. Its ordinary fallback arm must
+         * supply ready even though the first admission was a nonarming probe. */
+        uint8_t block[4096];size_t remaining=filled[0];
+        while(remaining) {ssize_t n=syscall(SYS_read,pipes[0][0],block,remaining<sizeof block ? remaining : sizeof block);NC_ASSERT(n>0);remaining-=(size_t)n;}
+        struct pollfd ready={nc_tun_writer_ready_fd(queues[0]),POLLIN,0};
+        NC_ASSERT(poll(&ready,1,2000)>0 && (ready.revents&POLLIN));
+        NC_ASSERT(!nc_tun_writer_acknowledge(queues[0]) && nc_tun_writer_test_capacity_waiting(queues[0]));
+        NC_ASSERT(nc_test_linux_retry_tun(io)==NC_OK && !io->tunnel.tun_pending_len &&
+            io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && nc_test_tun_writes()==1 && !io->tun_overflow_inline_packets);
+        zero_bytes(io->tunnel.tun_pending,sizeof packet);
+        for(unsigned i=0;i<2000 && !nc_tun_writer_idle(queues[0]);++i)spill_pause();
+        NC_ASSERT(nc_tun_writer_idle(queues[0]));uint8_t actual[65*28];size_t got=0;
+        while(got<sizeof actual) {ssize_t n=syscall(SYS_read,pipes[0][0],actual+got,sizeof actual-got);NC_ASSERT(n>0);got+=(size_t)n;}
+        NC_ASSERT(!memcmp(actual+64*28,packet,sizeof packet));
+        for(unsigned i=0;i<writers;++i) {
+            nc_tun_writer_stats stats;NC_ASSERT(!nc_tun_writer_stop(queues[i]) && !nc_tun_writer_statistics(queues[i],&stats));
+            NC_ASSERT(stats.probe_full==1 && stats.enqueued==(i ? 64u : 65u) &&
+                stats.delivered==(i ? 0u : 65u) && stats.cancelled==(i ? 64u : 0u) && !stats.failed);
+        }
+        nc_linux_close(io);
+        for(unsigned i=0;i<writers;++i)for(unsigned j=0;j<2;++j)spill_close_fd(pipes[i][j]);
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
+    }
+}
+/* With resume8, freeing one 4096-byte pipe buffer admits only three 1280-byte
+ * packets. A capacity token below the eight-slot threshold therefore proves
+ * that the worker has attempted the next head and retained it on EAGAIN. */
+/* The owner syscall hook observes the actual scatter/gather pointers. Workers
+ * remain on private blocked pipes and never touch this owner-only fixture. */
+extern void nc_test_tun_packet_writev_hook(ssize_t (*)(int,const struct iovec *,int));
+static struct {
+    nc_linux *io;const uint8_t *buffer;uint8_t original[48];size_t len;
+    int results[4];unsigned result_count,calls;
+} owner_packet;
+static uint16_t owner_packet_checksum(const uint8_t *ip) {
+    uint32_t sum=0;
+    for(unsigned i=0;i<20;i+=2)if(i!=10)sum+=((uint32_t)ip[i]<<8)|ip[i+1];
+    while(sum>>16)sum=(sum&65535)+(sum>>16);
+    return (uint16_t)~sum;
+}
+static void owner_packet_fix_checksum(uint8_t *ip) {
+    uint16_t checksum=owner_packet_checksum(ip);ip[10]=(uint8_t)(checksum>>8);ip[11]=(uint8_t)checksum;
+}
+static ssize_t owner_packet_writev(int fd,const struct iovec *vectors,int count) {
+    NC_ASSERT(owner_packet.io && fd==owner_packet.io->tun_packet.packet_fd && count==2);
+    NC_ASSERT(vectors[0].iov_len==14 && vectors[1].iov_len==owner_packet.len &&
+        vectors[1].iov_base==owner_packet.buffer);
+    const uint8_t *ethernet=vectors[0].iov_base;
+    NC_ASSERT(!memcmp(ethernet,owner_packet.io->tun_packet.gateway_mac,6) &&
+        !memcmp(ethernet+6,owner_packet.io->tun_packet.source_mac,6) && ethernet[12]==8 && !ethernet[13]);
+    uint8_t expected[sizeof owner_packet.original];memcpy(expected,owner_packet.original,owner_packet.len);
+    --expected[8];owner_packet_fix_checksum(expected);
+    NC_ASSERT(!memcmp(vectors[1].iov_base,expected,owner_packet.len));
+    unsigned call=owner_packet.calls++;
+    int result=call<owner_packet.result_count ? owner_packet.results[call] : 0;
+    if(result<0){errno=-result;return -1;}
+    return result ? result : (ssize_t)(14+owner_packet.len);
+}
+static void owner_packet_prepare(nc_linux *io,const uint8_t *ip,size_t len,const uint8_t *buffer) {
+    NC_ASSERT(len<=sizeof owner_packet.original);
+    memset(&owner_packet,0,sizeof owner_packet);owner_packet.io=io;owner_packet.buffer=buffer;owner_packet.len=len;
+    memcpy(owner_packet.original,ip,len);
+    memset(&io->tun_packet,0,sizeof io->tun_packet);nc_tun_packet_path_init(&io->tun_packet);
+    io->tun_packet.packet_fd=245;io->tun_packet.ifindex=2;io->tun_packet.mtu=io->mtu;
+    io->tun_packet.source_mac[0]=io->tun_packet.gateway_mac[0]=2;
+    io->tun_packet.source_mac[5]=1;io->tun_packet.gateway_mac[5]=2;
+    memcpy(io->tun_packet.destinations[0],ip+16,4);io->tun_packet.destination_count=1;
+    io->tun_writer_path=NC_TUN_WRITER_PATH_PACKET;io->tun_packet_stage="ready";
+    NC_ASSERT(nc_tun_packet_path_arm(&io->tun_packet));
+    nc_test_tun_packet_writev_hook(owner_packet_writev);
+}
+static void owner_packet_reset(void) {
+    nc_test_tun_packet_writev_hook(NULL);memset(&owner_packet,0,sizeof owner_packet);
+}
+static void owner_packet_tun_bytes(const uint8_t *packet,size_t len) {
+    unsigned count=0;
+    for(size_t i=0;i<nc_test_journal_count;++i)if(!strcmp(nc_test_journal[i].name,"tun-write")) {
+        ++count;NC_ASSERT(nc_test_journal[i].len==len && !memcmp(nc_test_journal[i].data,packet,len));
+    }
+    NC_ASSERT(count==nc_test_tun_writes());
+}
+static void tun_packet_owner_writev_errors_restore_exact_header_and_count(void) {
+    const int actions[]={0,-EINTR,-EAGAIN,-EWOULDBLOCK,-ENOBUFS,-ENOMEM,-EIO,-ENETDOWN,1,42,43};
+    for(unsigned test=0;test<sizeof actions/sizeof actions[0];++test) {
+        nc_test_linux_reset();nc_settings s;nc_linux *io=opened(&s);
+        uint8_t packet[28];reserve_rx_packet(packet,17,99);owner_packet_fix_checksum(packet);
+        /* A checksum of negative zero must survive rollback byte for byte. */
+        packet[4]=packet[5]=0;uint16_t adjustment=owner_packet_checksum(packet);
+        packet[4]=(uint8_t)(adjustment>>8);packet[5]=(uint8_t)adjustment;
+        NC_ASSERT(!owner_packet_checksum(packet));packet[10]=packet[11]=255;
+        owner_packet_prepare(io,packet,sizeof packet,packet);
+        owner_packet.results[0]=actions[test];owner_packet.result_count=1;
+        bool success=test<2 || test==9,again=test==2 || test==3,drop=test==4 || test==5;
+        bool disabled=!success && !again && !drop;
+        NC_ASSERT(nc_tun_owner_write(io,(nc_span){packet,sizeof packet})==(again ? NC_AGAIN : drop ? NC_DROP : NC_OK));
+        NC_ASSERT(owner_packet.calls==(test==1 ? 2u : 1u) && nc_test_tun_writes()==disabled);
+        NC_ASSERT(io->tun_packet_owner_frames==success && io->tun_packet_frames==success &&
+            !io->tun_packet_writev_frames && !io->tun_packet_batches && io->tun_packet_dropped==drop &&
+            io->tun_packet_owner_fallback==disabled && !io->drops);
+        NC_ASSERT(nc_tun_packet_path_ready(&io->tun_packet)==!disabled && atomic_load(&io->tun_packet.disabled)==disabled);
+        if(success) {NC_ASSERT(packet[8]+1==owner_packet.original[8] && packet[10]==(uint8_t)(owner_packet_checksum(packet)>>8) &&
+            packet[11]==(uint8_t)owner_packet_checksum(packet));}
+        else NC_ASSERT(!memcmp(packet,owner_packet.original,sizeof packet));
+        if(disabled)owner_packet_tun_bytes(owner_packet.original,sizeof packet);
+        owner_packet_reset();nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void tun_packet_owner_ineligible_pending_disabled_and_default_use_tun(void) {
+    for(unsigned test=0;test<7;++test) {
+        nc_test_linux_reset();nc_settings s;nc_linux *io=opened(&s);
+        uint8_t packet[28];reserve_rx_packet(packet,17,99);owner_packet_fix_checksum(packet);
+        owner_packet_prepare(io,packet,sizeof packet,packet);
+        if(test==0)packet[9]=1;
+        if(test==1)packet[8]=1;
+        if(test==2)packet[1]=1;
+        if(test<3)owner_packet_fix_checksum(packet);
+        if(test==3)packet[10]^=1;
+        if(test==4)atomic_store(&io->tun_packet.state,0);
+        if(test==5)nc_tun_packet_path_disable(&io->tun_packet);
+        if(test==6)io->tun_writer_path=NC_TUN_WRITER_PATH_TUN;
+        uint8_t original[sizeof packet];memcpy(original,packet,sizeof packet);
+        NC_ASSERT(nc_tun_owner_write(io,(nc_span){packet,sizeof packet})==NC_OK && !owner_packet.calls && nc_test_tun_writes()==1);
+        NC_ASSERT(io->tun_packet_owner_fallback==(test!=6) && !io->tun_packet_owner_frames &&
+            !io->tun_packet_frames && !io->tun_packet_writev_frames && !memcmp(packet,original,sizeof packet));
+        owner_packet_tun_bytes(original,sizeof original);owner_packet_reset();nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+    nc_test_linux_reset();nc_settings s;nc_linux *io=opened(&s);uint8_t packet[28];
+    reserve_rx_packet(packet,17,99);owner_packet_fix_checksum(packet);owner_packet_prepare(io,packet,sizeof packet,packet);
+    owner_packet.results[0]=-EIO;owner_packet.result_count=1;nc_test_syscall_fail("write",EAGAIN,1);
+    NC_ASSERT(nc_tun_owner_write(io,(nc_span){packet,sizeof packet})==NC_AGAIN && !io->tun_packet_owner_fallback &&
+        !memcmp(packet,owner_packet.original,sizeof packet) && !nc_tun_packet_path_ready(&io->tun_packet));
+    NC_ASSERT(nc_tun_owner_write(io,(nc_span){packet,sizeof packet})==NC_OK && owner_packet.calls==1 &&
+        io->tun_packet_owner_fallback==1 && nc_test_tun_writes()==2);
+    owner_packet_tun_bytes(owner_packet.original,sizeof packet);owner_packet_reset();nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+}
+static void tun_packet_owner_idle_inline_sends_wipes_and_restores_before_fifo(void) {
+    const int actions[]={0,-EINTR,-EAGAIN,-ENOBUFS,-ENOMEM,-EIO,1};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned proto=0;proto<2;++proto)
+    for(unsigned test=0;test<sizeof actions/sizeof actions[0];++test) {
+        idle_rx_fixture f;idle_rx_open_options(&f,writers,1500,false,(nc_tun_idle_inline_proto)proto,false);
+        uint8_t packet[28];reserve_rx_packet(packet,17,99);
+        owner_packet_fix_checksum(packet);owner_packet_prepare(f.io,packet,sizeof packet,f.io->ip);
+        owner_packet.results[0]=actions[test];owner_packet.result_count=1;reserve_rx_wire(f.sender,f.now,packet);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK);
+        bool success=test<2,deferred=test==2,dropped=test==3 || test==4,fallback=test>=5;
+        NC_ASSERT(owner_packet.calls==(test==1 ? 2u : 1u) && nc_test_tun_writes()==fallback &&
+            f.io->tun_packet_owner_frames==success && f.io->tun_packet_frames==success &&
+            f.io->tun_packet_owner_fallback==fallback && f.io->tun_packet_dropped==dropped && f.io->drops==dropped &&
+            f.io->tun_idle_inline_packets==(success || fallback) && f.io->tun_idle_inline_deferred==deferred &&
+            f.io->tun_idle_inline_errors==dropped && !f.io->tunnel.tun_pending_len);
+        zero_bytes(f.io->ip,sizeof packet);filled_bytes(f.io->ip+sizeof packet,sizeof f.io->ip-sizeof packet,0xa5);
+        if(deferred) {uint8_t actual[28];idle_rx_drain(&f,0,actual,sizeof actual);NC_ASSERT(!memcmp(actual,packet,sizeof packet));}
+        if(fallback)owner_packet_tun_bytes(packet,sizeof packet);
+        owner_packet_reset();nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==deferred && stats[0].delivered==deferred && !stats[1].enqueued);
+    }
+}
+static void tun_packet_owner_overflow_retains_retries_drops_and_wipes(void) {
+    const int actions[]={0,-EINTR,-EAGAIN,-ENOBUFS,-ENOMEM,-EIO,1,-EAGAIN,-EAGAIN};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned test=0;test<sizeof actions/sizeof actions[0];++test) {
+        idle_rx_fixture f;idle_rx_open(&f,writers,0);f.io->tun_writer_overflow=NC_TUN_OVERFLOW_INLINE;
+        uint8_t sentinel[28],packet[28];reserve_rx_packet(sentinel,17,11);
+        nc_tun_writer *workers[]={f.io->tun_writer,f.io->tun_writer2};
+        for(unsigned i=0;i<writers;++i)for(unsigned n=0;n<64;++n)NC_ASSERT(!nc_tun_writer_enqueue(workers[i],sentinel,sizeof sentinel));
+        reserve_rx_packet(packet,17,99);owner_packet_fix_checksum(packet);owner_packet_prepare(f.io,packet,sizeof packet,f.io->ip);
+        owner_packet.results[0]=actions[test];owner_packet.result_count=1;reserve_rx_wire(f.sender,f.now,packet);
+        if(test>=7){owner_packet.results[1]=test==7 ? -ENOBUFS : -ENOMEM;owner_packet.result_count=2;}
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK);
+        bool success=test<2,again=test==2 || test>=7,dropped=test==3 || test==4,fallback=test==5 || test==6;
+        NC_ASSERT(owner_packet.calls==(test==1 ? 2u : 1u) && nc_test_tun_writes()==fallback &&
+            f.io->tun_packet_owner_frames==success && f.io->tun_packet_frames==success &&
+            f.io->tun_packet_owner_fallback==fallback && f.io->tun_packet_dropped==dropped && f.io->drops==dropped &&
+            f.io->tun_overflow_inline_packets==(success || fallback) && f.io->tun_overflow_inline_again==again &&
+            f.io->tun_overflow_inline_errors==dropped);
+        zero_bytes(f.io->ip,sizeof packet);filled_bytes(f.io->ip+sizeof packet,sizeof f.io->ip-sizeof packet,0xa5);
+        if(again) {
+            NC_ASSERT(f.io->tunnel.tun_pending_len==sizeof packet && f.io->tunnel.tun_pending_target==NC_TUN_PENDING_QUEUE &&
+                !memcmp(f.io->tunnel.tun_pending,packet,sizeof packet));owner_packet.buffer=f.io->tunnel.tun_pending;
+            bool retry_drop=test>=7;
+            NC_ASSERT(nc_test_linux_retry_tun(f.io)==NC_OK && !f.io->tunnel.tun_pending_len &&
+                f.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && f.io->tun_packet_owner_frames==!retry_drop &&
+                f.io->tun_packet_frames==!retry_drop && f.io->tun_overflow_inline_packets==!retry_drop &&
+                f.io->drops==retry_drop && f.io->tun_packet_dropped==retry_drop &&
+                f.io->tun_overflow_inline_errors==retry_drop);
+            zero_bytes(f.io->tunnel.tun_pending,sizeof packet);
+        } else NC_ASSERT(!f.io->tunnel.tun_pending_len);
+        for(unsigned i=0;i<writers;++i)NC_ASSERT(nc_tun_writer_depth(workers[i])==64);
+        if(fallback)owner_packet_tun_bytes(packet,sizeof packet);
+        owner_packet_reset();nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==64 && stats[0].cancelled==64 && (!stats[1].enqueued || stats[1].cancelled==64));
+    }
+}
+static void tun_packet_owner_diagnostics_are_opt_in_and_fit_at_maximum_counters(void) {
+    for(unsigned enabled=0;enabled<5;++enabled) {
+        nc_test_linux_reset();nc_settings s;nc_linux *io=opened(&s);uint8_t packet[28];reserve_rx_packet(packet,17,99);
+        owner_packet_fix_checksum(packet);owner_packet_prepare(io,packet,sizeof packet,packet);owner_packet_reset();
+        if(!enabled)io->tun_writer_path=NC_TUN_WRITER_PATH_TUN;
+        if(enabled==2 || enabled==3) {
+            io->tun_writer_gso_tcp=8;io->tun_gso_segments=UINT64_MAX;
+            io->tun_packet_gso=(nc_tun_packet_gso_stats){.frames=UINT64_MAX,.segments=UINT64_MAX,
+                .max_segments=16,.refuse_csum=UINT64_MAX,.refuse_seq=UINT64_MAX,.refuse_flow=UINT64_MAX,
+                .refuse_size=UINT64_MAX,.send_errors=UINT64_MAX,.last_errno=INT_MAX};
+            if(enabled==3) {
+                io->tun_writer_gso_flows=8;io->tun_writer_gso_busy=99;io->tun_packet_nohook=true;
+                io->tun_packet_gso.refuse_window=io->tun_packet_gso.busy_skips=UINT64_MAX;
+            }
+            atomic_store(&io->tun_packet.gso_disabled,1);
+        }
+        if(enabled==4)io->tun_packet_nohook=true;
+        io->tun_packet_frames=io->tun_packet_writev_frames=io->tun_packet_batches=io->tun_packet_partial=UINT64_MAX;
+        io->tun_packet_owner_frames=io->tun_packet_owner_fallback=io->tun_packet_dropped=io->tun_packet_fallback=UINT64_MAX;
+        nc_crypto *crypto=NULL;nc_engine *engine=NULL;NC_ASSERT(nc_crypto_new(&crypto)==NC_OK &&
+            nc_engine_new(crypto,&s,(nc_time){1000,1700000000,0},&engine)==NC_OK);
+        nc_test_poll_script(0,NULL);char log[NC_TEST_LOOP_LOG_CAP(16384)];NC_ASSERT(!run_log(io,engine,log,sizeof log));
+        const char *row=strstr(log,"io_diag tun_packet_path_ready=");
+        NC_ASSERT((row!=NULL)==(enabled!=0));
+        if(enabled) {
+            const char *end=strchr(row,'\n');NC_ASSERT(end && (size_t)(end-row)+1<960);
+            NC_ASSERT(diagnostic(row,"tun_packet_writev_frames")==UINT64_MAX &&
+                diagnostic(row,"tun_packet_owner_frames")==UINT64_MAX && diagnostic(row,"tun_packet_owner_fallback")==UINT64_MAX);
+            size_t maximum=strlen("io_diag")+1;
+            for(const char *cursor=row+strlen("io_diag");cursor<end;) {
+                NC_ASSERT(*cursor==' ');const char *key=++cursor,*equal=strchr(key,'=');NC_ASSERT(equal && equal<end);
+                const char *stop=memchr(equal+1,' ',(size_t)(end-equal-1));if(!stop)stop=end;
+                size_t width=(size_t)(equal-key)==strlen("tun_packet_path_stage") &&
+                    !memcmp(key,"tun_packet_path_stage",strlen("tun_packet_path_stage")) ? 64u : 20u;
+                maximum+=1+(size_t)(equal-key)+1+width;cursor=stop;
+            }
+            NC_ASSERT(maximum<960);
+        } else NC_ASSERT(!strstr(log,"tun_packet_writev_frames=") && !strstr(log,"tun_packet_owner_frames=") &&
+            !strstr(log,"tun_packet_owner_fallback="));
+        const char *gso=strstr(log,"io_diag tun_gso_frames=");
+        NC_ASSERT((gso!=NULL)==(enabled==2 || enabled==3));
+        if(gso) {
+            const char *end=strchr(gso,'\n');NC_ASSERT(end && (size_t)(end-gso)+1<960);
+            NC_ASSERT(diagnostic(gso,"tun_gso_frames")==UINT64_MAX &&
+                diagnostic(gso,"tun_gso_max_segments")==16 && diagnostic(log,"tun_gso_segments")==UINT64_MAX &&
+                diagnostic(gso,"tun_gso_refuse_csum")==UINT64_MAX && diagnostic(gso,"tun_gso_refuse_seq")==UINT64_MAX &&
+                diagnostic(gso,"tun_gso_refuse_flow")==UINT64_MAX && diagnostic(gso,"tun_gso_refuse_size")==UINT64_MAX &&
+                diagnostic(gso,"tun_gso_send_errors")==UINT64_MAX && diagnostic(gso,"tun_gso_last_errno")==INT_MAX &&
+                diagnostic(gso,"tun_gso_disabled")==1);
+            if(enabled==3) {
+                NC_ASSERT(diagnostic(gso,"tun_gso_flows")==8 && diagnostic(gso,"tun_gso_refuse_window")==UINT64_MAX &&
+                    diagnostic(gso,"tun_gso_busy_skips")==UINT64_MAX && diagnostic(gso,"tun_packet_nohook")==1);
+            } else NC_ASSERT(!strstr(gso,"tun_gso_flows=") && !strstr(gso,"tun_gso_refuse_window=") &&
+                !strstr(gso,"tun_gso_busy_skips=") && !strstr(gso,"tun_packet_nohook="));
+        } else NC_ASSERT(!strstr(log,"tun_gso_max_segments=") && !strstr(log,"tun_gso_refuse_") &&
+            !strstr(log,"tun_gso_send_errors=") && !strstr(log,"tun_gso_last_errno=") && !strstr(log,"tun_gso_disabled="));
+        NC_ASSERT((strstr(log,"io_diag tun_packet_nohook=1\n")!=NULL)==(enabled==4));
+        nc_engine_free(engine);nc_crypto_free(crypto);nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void tun_idle_inline_tcp_never_passes_queued_or_inflight_either_writer(void) {
+    for(unsigned tcp_gate=0;tcp_gate<2;++tcp_gate)for(unsigned test=0;test<6;++test) {
+        bool inflight=(test&1)!=0;unsigned writers=test<2 ? 1 : 2,busy=test>=4 ? 1 : 0;
+        nc_test_linux_reset();unsigned before=rx_resource_fd_count();
+        nc_crypto *c=NULL;nc_engine *a=NULL,*b=NULL;nc_settings sa,sb;
+        nc_time now={1000,1700000000,0};NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+        nc_test_pair(c,&sa,&sb,&a,&b,now);nc_test_exchange(a,b,now);
+        nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},
+            .router_gateway4={4,{172,31,32,1}},.disable_udp_service_diagnostics=true,
+            .tun_writer_mode=NC_TUN_WRITER_THREAD,.tun_writers=writers,.tun_writer_resume=8,
+            .tun_writer_idle_inline=1500,.tun_writer_overflow=NC_TUN_OVERFLOW_INLINE,
+            .tun_spill_depth=writers==2 ? 1 : 0,.clock_counter=tcp_gate!=0,
+            .tun_writer_idle_busy_tcp=tcp_gate ? 40 : 0};
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&sb,&p,&io)==NC_OK);
+        if(tcp_gate) {io->tun_idle_busy.estimated=true;io->tun_idle_busy.pct_q8=20*256;io->tun_idle_busy_pct_last=20;}
+        sigset_t old;reserve_rx_block_signals(&old);int pipes[2][2];
+        nc_tun_writer *worker[]={io->tun_writer,io->tun_writer2};
+        for(unsigned i=0;i<writers;++i) {
+            (void)spill_block_pipe(pipes[i]);
+            NC_ASSERT(!nc_tun_writer_start(worker[i],pipes[i][1]));
+        }
+        uint8_t older[1280]={0},packet[28];reserve_rx_packet(older,6,41);
+        older[2]=5;older[3]=0;
+        unsigned initial=inflight ? 64 : 1;
+        for(unsigned i=0;i<initial;++i)NC_ASSERT(!nc_tun_writer_enqueue(worker[busy],older,sizeof older));
+        unsigned retained=initial;
+        if(inflight) {
+            NC_ASSERT(nc_tun_writer_enqueue(worker[busy],older,sizeof older)<0 && errno==EAGAIN);
+            NC_ASSERT(!nc_tun_writer_kick(worker[busy]));
+            uint8_t block[4096];NC_ASSERT(syscall(SYS_read,pipes[busy][0],block,sizeof block)==sizeof block);
+            struct pollfd ready={nc_tun_writer_ready_fd(worker[busy]),POLLIN,0};
+            NC_ASSERT(poll(&ready,1,2000)>0 && (ready.revents&POLLIN));
+            retained=nc_tun_writer_depth(worker[busy]);
+            NC_ASSERT(retained==61 && !nc_tun_writer_error(worker[busy]) &&
+                !nc_tun_writer_idle(worker[busy]) && !nc_tun_writer_acknowledge(worker[busy]));
+        }
+        reserve_rx_packet(packet,6,99);reserve_rx_wire(a,now,packet);
+        memset(io->ip,0xa5,sizeof io->ip);
+        NC_ASSERT(nc_test_linux_receive_udp(io,b,now)==NC_OK && !nc_test_tun_writes() &&
+            !io->tunnel.tun_pending_len && !io->tun_idle_inline_packets && !io->tun_idle_inline_deferred &&
+            !io->tun_idle_inline_errors && !io->tun_overflow_inline_packets && !io->tun_spill_packets &&
+            !io->tun_idle_inline_tcp && !io->tun_idle_inline_tcp_busy_refusals);
+        /* TCP always joins writer one, even when only writer two was busy. */
+        NC_ASSERT(nc_tun_writer_depth(worker[0])==(busy==0 ? retained : 0)+1 &&
+            (writers==1 || nc_tun_writer_depth(worker[1])==(busy==1 ? retained : 0)));
+        filled_bytes(io->ip,sizeof io->ip,0xa5);
+        for(unsigned i=0;i<writers;++i) {
+            NC_ASSERT(!nc_tun_writer_stop(worker[i]));nc_tun_writer_stats stats;
+            NC_ASSERT(!nc_tun_writer_statistics(worker[i],&stats) && !stats.failed &&
+                stats.enqueued==(i==busy ? initial : 0)+(i==0) &&
+                stats.enqueued==stats.delivered+stats.cancelled);
+            if(inflight && i==busy)NC_ASSERT(stats.delivered==3 && stats.write_again>0);
+        }
+        nc_linux_close(io);nc_engine_free(a);nc_engine_free(b);nc_crypto_free(c);
+        for(unsigned i=0;i<writers;++i)for(unsigned j=0;j<2;++j)spill_close_fd(pipes[i][j]);
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds() && rx_resource_fd_count()==before);
+    }
+}
+static void tun_thread_receive_reject_and_empty_leave_zero_unpublished_slot(void) {
+    for(unsigned test=0;test<4;++test) {
+        nc_test_linux_reset();nc_crypto *c=NULL;nc_engine *a=NULL,*b=NULL;nc_settings sa,sb;
+        nc_time now={1000,1700000000,0};NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+        nc_test_pair(c,&sa,&sb,&a,&b,now);if(test!=3)nc_test_exchange(a,b,now);
+        nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},
+            .router_gateway4={4,{172,31,32,1}},.disable_udp_service_diagnostics=true,
+            .tun_writer_mode=NC_TUN_WRITER_THREAD};
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&sb,&p,&io)==NC_OK);
+        int descriptors[2];NC_ASSERT(!pipe2(descriptors,O_NONBLOCK|O_CLOEXEC));sigset_t old;reserve_rx_block_signals(&old);
+        NC_ASSERT(!nc_tun_writer_start(io->tun_writer,descriptors[1]));
+        nc_buf slot={0};NC_ASSERT(!nc_tun_writer_reserve(io->tun_writer,&slot));
+        zero_bytes(slot.data,slot.cap);NC_ASSERT(!nc_tun_writer_release(io->tun_writer,0));
+        uint8_t packet[28],bytes[1600];reserve_rx_packet(packet,17,71);nc_buf wire={bytes,sizeof bytes,0};nc_kind kind;
+        if(test==2)a->want_keepalive=true;
+        else NC_ASSERT(nc_engine_enqueue(a,(nc_span){packet,sizeof packet},now)==NC_OK);
+        nc_engine_tick(a,now);NC_ASSERT(nc_engine_next(a,now,&wire,&kind)==NC_OK && kind==(test==3 ? NC_INIT : NC_TRANSPORT));
+        nc_engine_sent(a,NC_OK,now);if(test==0)bytes[wire.len-1]^=1;
+        nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);memset(io->ip,0xa5,sizeof io->ip);
+        if(test==1)nc_test_wg_accept_fault(true);
+        NC_ASSERT(nc_test_linux_receive_udp(io,b,now)==(test==1 ? NC_INVALID : NC_OK));nc_test_wg_accept_fault(false);
+        NC_ASSERT(io->tunnel.engine_rx_rejects==(test<2) && !nc_tun_writer_depth(io->tun_writer) && !io->tunnel.tun_pending_len);
+        nc_buf next={0};NC_ASSERT(!nc_tun_writer_reserve(io->tun_writer,&next));
+        NC_ASSERT(next.data==slot.data);zero_bytes(next.data,next.cap);NC_ASSERT(!nc_tun_writer_release(io->tun_writer,0));
+        filled_bytes(io->ip,sizeof io->ip,0xa5);uint8_t actual;errno=0;
+        NC_ASSERT(syscall(SYS_read,descriptors[0],&actual,1)<0 && errno==EAGAIN);
+        NC_ASSERT(!nc_tun_writer_stop(io->tun_writer));nc_tun_writer_stats stats;
+        NC_ASSERT(!nc_tun_writer_statistics(io->tun_writer,&stats) && !stats.enqueued && !stats.delivered && !stats.cancelled);
+        nc_linux_close(io);nc_engine_free(a);nc_engine_free(b);nc_crypto_free(c);
+        spill_close_fd(descriptors[0]);spill_close_fd(descriptors[1]);
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds());
+    }
+}
 static nc_linux *spill_loop_io;
 static int spill_loop_reader;
 static bool spill_loop_error,spill_loop_armed,spill_loop_released;
 static void spill_loop_poll(unsigned turn) {
     uint8_t packet[28];spill_packet(packet,17,42);
     if (turn==1) {
+        /* Both owners must contribute to the post-join reload sum, even
+         * though only the second queue carries this fixture's packets. */
+        NC_ASSERT(!nc_tun_writer_depth(spill_loop_io->tun_writer) &&
+            !nc_tun_writer_depth(spill_loop_io->tun_writer2));
         unsigned count=spill_loop_error ? 1 : 64;
         if (spill_loop_error)spill_close_fd(spill_loop_reader);
         for (unsigned i=0;i<count;++i)NC_ASSERT(!nc_tun_writer_enqueue(spill_loop_io->tun_writer2,packet,sizeof packet));
         if (!spill_loop_error) {
+            /* Separate probe refusals from the ordinary waiter below. */
+            NC_ASSERT(nc_tun_writer_try_enqueue(spill_loop_io->tun_writer2,packet,sizeof packet)<0 && errno==EAGAIN);
+            NC_ASSERT(nc_tun_writer_try_enqueue(spill_loop_io->tun_writer2,packet,sizeof packet)<0 && errno==EAGAIN);
+            NC_ASSERT(!nc_tun_writer_test_waiting(spill_loop_io->tun_writer2) &&
+                !nc_tun_writer_test_capacity_waiting(spill_loop_io->tun_writer2));
             NC_ASSERT(nc_tun_writer_enqueue(spill_loop_io->tun_writer2,packet,sizeof packet)<0 && errno==EAGAIN);
             spill_loop_armed=true;
         }
@@ -3960,7 +5302,7 @@ static void spill_loop_poll(unsigned turn) {
     }
     if ((spill_loop_error && turn==1) || (!spill_loop_error && turn==2)) {
         struct pollfd ready={nc_tun_writer_ready_fd(spill_loop_io->tun_writer2),POLLIN,0};
-        NC_ASSERT(syscall(SYS_poll,&ready,1,2000)>0 && (ready.revents&POLLIN));
+        NC_ASSERT(poll(&ready,1,2000)>0 && (ready.revents&POLLIN));
     }
 }
 static void tun_two_loop_poll_count_second_ready_and_error(void) {
@@ -3982,13 +5324,37 @@ static void tun_two_loop_poll_count_second_ready_and_error(void) {
         spill_loop_armed=spill_loop_released=false;nc_test_poll_ready(0,0);
         if(mode)nc_test_writer_ready_poll(io->tun_writer2);
         nc_test_poll_script(mode ? 3 : 0,mode ? spill_loop_poll : NULL);
+        bool saturated=mode==1 && epoll;
+        if(saturated)io->tun_writer_head_reloads=io->tun_writer_depth_reloads=UINT64_MAX-1;
         char log[NC_TEST_LOOP_LOG_CAP(16384)];int result=run_log(io,engine,log,sizeof log);
         NC_ASSERT(result==(mode==2) && nc_tun_writer_joined(io->tun_writer) && nc_tun_writer_joined(io->tun_writer2));
         NC_ASSERT(diagnostic(log,"tun_writers")==p.tun_writers);
+        nc_tun_writer_stats first,second={0};
+        NC_ASSERT(!nc_tun_writer_statistics(io->tun_writer,&first) &&
+            (!mode || !nc_tun_writer_statistics(io->tun_writer2,&second)));
+        uint64_t heads=saturated ? UINT64_MAX : first.head_reloads+second.head_reloads;
+        uint64_t depths=saturated ? UINT64_MAX : first.depth_reloads+second.depth_reloads;
+        NC_ASSERT(diagnostic(log,"tun_writer_head_reloads")==heads &&
+            diagnostic(log,"tun_writer_depth_reloads")==depths &&
+            io->tun_writer_head_reloads==heads && io->tun_writer_depth_reloads==depths);
+        NC_ASSERT(diagnostic(log,"tun_writer_probe_full")==first.probe_full &&
+            diagnostic(log,"tun_writer2_probe_full")==second.probe_full &&
+            io->tun_writer_probe_full==first.probe_full && io->tun_writer2_probe_full==second.probe_full);
+        NC_ASSERT(first.probe_full==0 && second.probe_full==(mode==1 ? 2u : 0u));
+        if(mode)NC_ASSERT(first.head_reloads && second.head_reloads && first.depth_reloads && second.depth_reloads);
         if (!epoll)for(size_t i=0;i<nc_test_journal_count;++i)if(!strcmp(nc_test_journal[i].name,"poll"))
             NC_ASSERT(nc_test_journal[i].len==(mode ? 9u : 5u));
         if(mode==1)NC_ASSERT(spill_loop_armed && spill_loop_released && diagnostic(log,"tun_writer2_ready_writes")>=1);
         if(mode==2)NC_ASSERT(strstr(log,"drop field=TUN_writer line=0 code=") && diagnostic(log,"io_drops")==1 && !nc_tun_writer_error(io->tun_writer));
+        if(mode==1) {
+            /* A later loop exit must not add the joined statistics twice. */
+            nc_test_poll_ready(0,0);nc_test_poll_script(0,NULL);
+            NC_ASSERT(!run_log(io,engine,log,sizeof log) && io->tun_writer_stats_merged && io->tun_writer2_stats_merged);
+            NC_ASSERT(diagnostic(log,"tun_writer_head_reloads")==heads &&
+                diagnostic(log,"tun_writer_depth_reloads")==depths &&
+                diagnostic(log,"tun_writer_probe_full")==first.probe_full &&
+                diagnostic(log,"tun_writer2_probe_full")==second.probe_full);
+        }
         nc_engine_free(engine);nc_crypto_free(crypto);nc_linux_close(io);NC_ASSERT(!fclose(tun));
         for(unsigned i=0;i<2;++i)if(mode!=2 || i!=1)spill_close_fd(descriptors[i]);
         NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds() && rx_resource_fd_count()==before);
@@ -4051,11 +5417,101 @@ static void tun_writer_resume_normalizes_and_reports_joined_counters(void) {
         nc_tun_writer_stats stats;NC_ASSERT(!nc_tun_writer_statistics(io->tun_writer,&stats));
         NC_ASSERT(diagnostic(log,"tun_writer_resume")==expected &&
             diagnostic(log,"tun_writer_full")==stats.full &&
-            diagnostic(log,"tun_writer_ready_writes")==stats.ready_writes);
+            diagnostic(log,"tun_writer_ready_writes")==stats.ready_writes &&
+            diagnostic(log,"tun_writer_head_reloads")==stats.head_reloads &&
+            diagnostic(log,"tun_writer_depth_reloads")==stats.depth_reloads &&
+            diagnostic(log,"tun_writer_probe_full")==stats.probe_full &&
+            !diagnostic(log,"tun_writer2_probe_full"));
         NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL));
         nc_engine_free(engine);nc_crypto_free(crypto);nc_linux_close(io);
         NC_ASSERT(!fclose(tun) && !fclose(write_end) && !fclose(read_end));
         NC_ASSERT(!nc_test_open_fds() && rx_resource_fd_count()==before);
+    }
+}
+#endif
+#if !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+static void tun_queue_options_normalize_and_report_only_when_selected(void) {
+    const unsigned depths[]={0,0,1,63,16,32};
+    for(unsigned test=0;test<sizeof depths/sizeof depths[0];++test) {
+#if defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG)
+        if(test>=2) continue; /* These diagnostic profiles permit one writer. */
+#endif
+        nc_test_linux_reset();unsigned before=rx_resource_fd_count();nc_settings s;nc_netplan p;settings(&s,&p);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writers=test<2 ? 1 : 2;
+        p.tun_spill_depth=depths[test];p.disable_udp_service_diagnostics=true;
+        p.tun_writer_overflow=test==1 || test==4 ? NC_TUN_OVERFLOW_INLINE : NC_TUN_OVERFLOW_WAIT;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io->tun_writer);
+        unsigned expected=depths[test] ? depths[test] : NC_TUN_SPILL_DEPTH;
+        bool enabled=p.tun_writer_overflow==NC_TUN_OVERFLOW_INLINE;
+        NC_ASSERT(io->tun_spill_depth==expected && io->tun_writer_overflow==p.tun_writer_overflow &&
+            io->tun_queue_options_set==(test!=0));
+        p.tun_spill_depth=17;p.tun_writer_overflow=NC_TUN_OVERFLOW_WAIT;
+        NC_ASSERT(io->tun_spill_depth==expected && (io->tun_writer_overflow==NC_TUN_OVERFLOW_INLINE)==enabled);
+        io->tun_overflow_inline_packets=UINT64_MAX;io->tun_overflow_inline_again=UINT64_MAX-1;
+        io->tun_overflow_inline_errors=UINT64_MAX-2;
+        int descriptors[2];NC_ASSERT(!pipe2(descriptors,O_NONBLOCK|O_CLOEXEC));
+        NC_ASSERT(dup2(descriptors[1],io->tun)==io->tun);FILE *tun=fdopen(io->tun,"w");NC_ASSERT(tun);
+        nc_crypto *c=NULL;nc_engine *e=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK &&
+            nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
+        sigset_t shutdown,old;sigemptyset(&shutdown);sigaddset(&shutdown,SIGTERM);sigaddset(&shutdown,SIGINT);
+        NC_ASSERT(!pthread_sigmask(SIG_BLOCK,&shutdown,&old));nc_test_poll_ready(0,0);nc_test_poll_script(0,NULL);
+        char log[NC_TEST_LOOP_LOG_CAP(16384)];NC_ASSERT(!run_log(io,e,log,sizeof log));
+        if(test) {
+            NC_ASSERT(strstr(log,enabled ? " tun_overflow_mode=inline" : " tun_overflow_mode=wait"));
+            NC_ASSERT(diagnostic(log,"tun_spill_depth")==expected &&
+                diagnostic(log,"tun_overflow_inline_packets")==UINT64_MAX &&
+                diagnostic(log,"tun_overflow_inline_again")==UINT64_MAX-1 &&
+                diagnostic(log,"tun_overflow_inline_errors")==UINT64_MAX-2);
+        } else NC_ASSERT(!strstr(log,"tun_overflow_") && !strstr(log,"tun_spill_depth="));
+        nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);NC_ASSERT(!fclose(tun));
+        for(unsigned i=0;i<2;++i)NC_ASSERT(!syscall(SYS_close,descriptors[i]));
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds() && rx_resource_fd_count()==before);
+    }
+}
+static void tun_idle_inline_snapshots_limit_and_reports_only_when_enabled(void) {
+    const unsigned limits[]={0,1,512,1500};
+    for(unsigned test=0;test<sizeof limits/sizeof limits[0];++test)for(unsigned proto=0;proto<2;++proto) {
+        if(!limits[test] && proto==NC_TUN_IDLE_INLINE_UDP)continue;
+        nc_test_linux_reset();unsigned before=rx_resource_fd_count();nc_settings s;nc_netplan p;settings(&s,&p);
+        p.tun_writer_mode=NC_TUN_WRITER_THREAD;p.tun_writer_idle_inline=limits[test];
+        p.tun_writer_idle_inline_proto=(nc_tun_idle_inline_proto)proto;
+        p.disable_udp_service_diagnostics=true;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io->tun_writer);
+        NC_ASSERT(io->tun_writer_idle_inline==limits[test] && io->tun_writer_idle_inline_proto==proto && !io->tun_queue_options_set &&
+            !io->tun_idle_inline_packets && !io->tun_idle_inline_deferred && !io->tun_idle_inline_errors &&
+            !io->tun_idle_inline_backlog && !io->tun_idle_inline_batch_max);
+        p.tun_writer_idle_inline=limits[test] ? 0 : 1500;
+        p.tun_writer_idle_inline_proto=proto==NC_TUN_IDLE_INLINE_ANY ? NC_TUN_IDLE_INLINE_UDP : NC_TUN_IDLE_INLINE_ANY;
+        NC_ASSERT(io->tun_writer_idle_inline==limits[test] && io->tun_writer_idle_inline_proto==proto);
+        io->tun_idle_inline_packets=UINT64_MAX;io->tun_idle_inline_deferred=UINT64_MAX-1;
+        io->tun_idle_inline_errors=UINT64_MAX-2;io->tun_idle_inline_backlog=UINT64_MAX-3;
+        io->tun_idle_inline_batch_max=UINT64_MAX-4;
+        int descriptors[2];NC_ASSERT(!pipe2(descriptors,O_NONBLOCK|O_CLOEXEC));
+        NC_ASSERT(dup2(descriptors[1],io->tun)==io->tun);FILE *tun=fdopen(io->tun,"w");NC_ASSERT(tun);
+        nc_crypto *c=NULL;nc_engine *e=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK &&
+            nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
+        sigset_t shutdown,old;sigemptyset(&shutdown);sigaddset(&shutdown,SIGTERM);sigaddset(&shutdown,SIGINT);
+        NC_ASSERT(!pthread_sigmask(SIG_BLOCK,&shutdown,&old));nc_test_poll_ready(0,0);nc_test_poll_script(0,NULL);
+        char log[NC_TEST_LOOP_LOG_CAP(16384)];NC_ASSERT(!run_log(io,e,log,sizeof log));
+        if(limits[test]) {
+            NC_ASSERT(diagnostic(log,"tun_idle_inline_max")==limits[test] &&
+                diagnostic(log,"tun_idle_inline_packets")==UINT64_MAX &&
+                diagnostic(log,"tun_idle_inline_deferred")==UINT64_MAX-1 &&
+                diagnostic(log,"tun_idle_inline_errors")==UINT64_MAX-2 &&
+                diagnostic(log,"tun_idle_inline_backlog")==UINT64_MAX-3 &&
+                diagnostic(log,"tun_idle_inline_batch_max")==UINT64_MAX-4);
+            const char *row=strstr(log,"io_diag tun_idle_inline_max=");NC_ASSERT(row);
+            const char *end=strchr(row,'\n'),*field=strstr(row,proto==NC_TUN_IDLE_INLINE_UDP ?
+                " tun_idle_inline_proto=udp" : " tun_idle_inline_proto=any");
+            NC_ASSERT(end && end-row<960 && field && field<end);
+        } else NC_ASSERT(!strstr(log,"tun_idle_inline_"));
+        NC_ASSERT(!strstr(log,"tun_overflow_") && !strstr(log,"tun_spill_depth=") &&
+            !strstr(log,"tun_idle_inline_busy_refusals") && !strstr(log,"tun_idle_busy_pct_last") &&
+            !strstr(log,"tun_idle_busy_tcp=") && !strstr(log,"tun_idle_inline_tcp=") &&
+            !strstr(log,"tun_idle_inline_tcp_busy_refusals="));
+        nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);NC_ASSERT(!fclose(tun));
+        for(unsigned i=0;i<2;++i)NC_ASSERT(!syscall(SYS_close,descriptors[i]));
+        NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL) && !nc_test_open_fds() && rx_resource_fd_count()==before);
     }
 }
 #endif
@@ -4069,37 +5525,37 @@ static void tun_writer_rebind_keeps_thread_plaintext_and_inline_cancels(void) {
         nc_test_linux_reset();nc_settings s;nc_linux *io=opened(&s);
         NC_ASSERT(!io->tun_writer);
         io->tun_writer_mode=modes[m];
-        memset(io->tx,0xa5,sizeof io->tx);memset(io->tx,0x91,19);
-        memset(io->tun_pending,0xa5,sizeof io->tun_pending);memset(io->tun_pending,0x92,24);
-        io->pending=io->writable=io->cookie_associated=true;
-        io->pending_len=19;io->tun_pending_len=24;
-        io->pending_to=io->cookie_to=s.endpoint;
-        int old=io->udp;uint64_t generation=io->generation;
+        memset(io->tunnel.tx,0xa5,sizeof io->tunnel.tx);memset(io->tunnel.tx,0x91,19);
+        memset(io->tunnel.tun_pending,0xa5,sizeof io->tunnel.tun_pending);memset(io->tunnel.tun_pending,0x92,24);
+        io->tunnel.pending=io->tunnel.writable=io->tunnel.cookie_associated=true;
+        io->tunnel.pending_len=19;io->tunnel.tun_pending_len=24;
+        io->tunnel.pending_to=io->tunnel.cookie_to=s.endpoint;
+        int old=io->tunnel.udp;uint64_t generation=io->tunnel.generation;
         unsigned descriptors=(unsigned)nc_test_open_fds();
         if (failed) nc_test_syscall_fail("bind",EIO,1);
-        NC_ASSERT(nc_udp_rebind(io)==(failed ? NC_SYS : NC_OK));
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==(failed ? NC_SYS : NC_OK));
         NC_ASSERT(io->tun_writer_mode==modes[m] && !io->tun_writer && !nc_test_tun_writes());
         NC_ASSERT(nc_test_open_fds()==descriptors);
         if (failed) {
-            NC_ASSERT(io->udp==old && io->generation==generation && io->pending && io->writable && io->cookie_associated);
-            NC_ASSERT(io->pending_len==19 && io->tun_pending_len==24);
-            for (unsigned i=0;i<19;++i) NC_ASSERT(io->tx[i]==0x91);
+            NC_ASSERT(io->tunnel.udp==old && io->tunnel.generation==generation && io->tunnel.pending && io->tunnel.writable && io->tunnel.cookie_associated);
+            NC_ASSERT(io->tunnel.pending_len==19 && io->tunnel.tun_pending_len==24);
+            for (unsigned i=0;i<19;++i) NC_ASSERT(io->tunnel.tx[i]==0x91);
         } else {
-            NC_ASSERT(io->udp!=old && io->generation==generation+1 && !io->pending && !io->writable && !io->cookie_associated && !io->pending_len);
-            clean_prefix_only(io->tx,19,sizeof io->tx);
+            NC_ASSERT(io->tunnel.udp!=old && io->tunnel.generation==generation+1 && !io->tunnel.pending && !io->tunnel.writable && !io->tunnel.cookie_associated && !io->tunnel.pending_len);
+            filled_bytes(io->tunnel.tx,19,0x91); clean_prefix_only(io->tunnel.tx+19,0,sizeof io->tunnel.tx-19);
         }
         if (failed || modes[m]==NC_TUN_WRITER_THREAD) {
-            NC_ASSERT(io->tun_pending_len==24);
-            for (unsigned i=0;i<24;++i) NC_ASSERT(io->tun_pending[i]==0x92);
-            for (size_t i=24;i<sizeof io->tun_pending;++i) NC_ASSERT(io->tun_pending[i]==0xa5);
+            NC_ASSERT(io->tunnel.tun_pending_len==24);
+            for (unsigned i=0;i<24;++i) NC_ASSERT(io->tunnel.tun_pending[i]==0x92);
+            for (size_t i=24;i<sizeof io->tunnel.tun_pending;++i) NC_ASSERT(io->tunnel.tun_pending[i]==0xa5);
         } else {
-            NC_ASSERT(!io->tun_pending_len);clean_prefix_only(io->tun_pending,24,sizeof io->tun_pending);
+            NC_ASSERT(!io->tunnel.tun_pending_len);clean_prefix_only(io->tunnel.tun_pending,24,sizeof io->tunnel.tun_pending);
         }
         /* Final owner cleanup cancels the retained plaintext even in thread
          * mode; a NULL worker is joined and owns no descriptor or queue. */
         nc_linux_pending_clear(io);
-        NC_ASSERT(!io->pending && !io->writable && !io->cookie_associated && !io->pending_len && !io->tun_pending_len);
-        clean_prefix_only(io->tx,19,sizeof io->tx);clean_prefix_only(io->tun_pending,24,sizeof io->tun_pending);
+        NC_ASSERT(!io->tunnel.pending && !io->tunnel.writable && !io->tunnel.cookie_associated && !io->tunnel.pending_len && !io->tunnel.tun_pending_len);
+        filled_bytes(io->tunnel.tx,19,0x91); clean_prefix_only(io->tunnel.tx+19,0,sizeof io->tunnel.tx-19);clean_prefix_only(io->tunnel.tun_pending,24,sizeof io->tunnel.tun_pending);
         nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -4115,30 +5571,30 @@ static void tun_writer_pending_clear_refuses_live_writer_until_join(void) {
     nc_tun_writer *writer=NULL;NC_ASSERT(nc_tun_writer_create(s.mtu,&writer)==0 && writer);
     NC_ASSERT(nc_tun_writer_start(writer,descriptors[1])==0 && !nc_tun_writer_joined(writer));
     io->tun_writer_mode=NC_TUN_WRITER_THREAD;io->tun_writer=writer;
-    memset(io->tx,0xa5,sizeof io->tx);memset(io->tx,0x91,19);
-    memset(io->tun_pending,0xa5,sizeof io->tun_pending);memset(io->tun_pending,0x92,24);
-    io->pending=io->writable=io->cookie_associated=true;io->pending_len=19;io->tun_pending_len=24;
-    io->pending_to=io->cookie_to=s.endpoint;
+    memset(io->tunnel.tx,0xa5,sizeof io->tunnel.tx);memset(io->tunnel.tx,0x91,19);
+    memset(io->tunnel.tun_pending,0xa5,sizeof io->tunnel.tun_pending);memset(io->tunnel.tun_pending,0x92,24);
+    io->tunnel.pending=io->tunnel.writable=io->tunnel.cookie_associated=true;io->tunnel.pending_len=19;io->tunnel.tun_pending_len=24;
+    io->tunnel.pending_to=io->tunnel.cookie_to=s.endpoint;
     size_t calls=nc_test_journal_count;errno=0;nc_linux_pending_clear(io);
     NC_ASSERT(errno==EBUSY && !nc_tun_writer_joined(writer) && io->tun_writer==writer);
-    NC_ASSERT(io->pending && io->writable && io->cookie_associated && io->pending_len==19 && io->tun_pending_len==24);
-    NC_ASSERT(io->pending_to.port==s.endpoint.port && io->cookie_to.port==s.endpoint.port);
-    for (unsigned i=0;i<19;++i) NC_ASSERT(io->tx[i]==0x91);
-    for (unsigned i=0;i<24;++i) NC_ASSERT(io->tun_pending[i]==0x92);
+    NC_ASSERT(io->tunnel.pending && io->tunnel.writable && io->tunnel.cookie_associated && io->tunnel.pending_len==19 && io->tunnel.tun_pending_len==24);
+    NC_ASSERT(io->tunnel.pending_to.port==s.endpoint.port && io->tunnel.cookie_to.port==s.endpoint.port);
+    for (unsigned i=0;i<19;++i) NC_ASSERT(io->tunnel.tx[i]==0x91);
+    for (unsigned i=0;i<24;++i) NC_ASSERT(io->tunnel.tun_pending[i]==0x92);
     NC_ASSERT(nc_test_journal_count==calls && !nc_test_tun_writes());
     /* UDP replacement cancels its old ciphertext ownership while the live
      * TUN consumer and already authenticated pending plaintext survive. */
-    int old_udp=io->udp;uint64_t generation=io->generation;
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && io->udp!=old_udp && io->generation==generation+1);
-    NC_ASSERT(io->tun_writer==writer && !nc_tun_writer_joined(writer) && io->tun_pending_len==24);
-    NC_ASSERT(!io->pending && !io->writable && !io->cookie_associated && !io->pending_len);
-    clean_prefix_only(io->tx,19,sizeof io->tx);
-    for (unsigned i=0;i<24;++i) NC_ASSERT(io->tun_pending[i]==0x92);
+    int old_udp=io->tunnel.udp;uint64_t generation=io->tunnel.generation;
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=old_udp && io->tunnel.generation==generation+1);
+    NC_ASSERT(io->tun_writer==writer && !nc_tun_writer_joined(writer) && io->tunnel.tun_pending_len==24);
+    NC_ASSERT(!io->tunnel.pending && !io->tunnel.writable && !io->tunnel.cookie_associated && !io->tunnel.pending_len);
+    filled_bytes(io->tunnel.tx,19,0x91); clean_prefix_only(io->tunnel.tx+19,0,sizeof io->tunnel.tx-19);
+    for (unsigned i=0;i<24;++i) NC_ASSERT(io->tunnel.tun_pending[i]==0x92);
     NC_ASSERT(!nc_test_tun_writes());
     NC_ASSERT(nc_tun_writer_stop(writer)==0 && nc_tun_writer_joined(writer));
     nc_linux_pending_clear(io);
-    NC_ASSERT(io->tun_writer==writer && !io->pending && !io->writable && !io->cookie_associated && !io->pending_len && !io->tun_pending_len);
-    clean_prefix_only(io->tx,19,sizeof io->tx);clean_prefix_only(io->tun_pending,24,sizeof io->tun_pending);
+    NC_ASSERT(io->tun_writer==writer && !io->tunnel.pending && !io->tunnel.writable && !io->tunnel.cookie_associated && !io->tunnel.pending_len && !io->tunnel.tun_pending_len);
+    filled_bytes(io->tunnel.tx,19,0x91); clean_prefix_only(io->tunnel.tx+19,0,sizeof io->tunnel.tx-19);clean_prefix_only(io->tunnel.tun_pending,24,sizeof io->tunnel.tun_pending);
     io->tun_writer=NULL;NC_ASSERT(nc_tun_writer_destroy(writer)==0);
     NC_ASSERT(fcntl(descriptors[0],F_GETFD)>=0 && fcntl(descriptors[1],F_GETFD)>=0);
     NC_ASSERT(fclose(read_end)==0 && fclose(write_end)==0);
@@ -4157,24 +5613,24 @@ static void udp_thread_rebind_preserves_pending_destination_and_plaintext(void) 
             io->tun_writer_mode = NC_TUN_WRITER_UDP_THREAD;
             uint8_t plaintext[37];
             for (unsigned i = 0; i < sizeof plaintext; ++i) plaintext[i] = (uint8_t)(3+7*i);
-            memset(io->tun_pending,0xa5,sizeof io->tun_pending);
-            memcpy(io->tun_pending,plaintext,sizeof plaintext);
-            io->tun_pending_len = sizeof plaintext; io->tun_pending_target = targets[t];
-            memset(io->tx,0xa5,sizeof io->tx); memset(io->tx,0x91,19);
-            io->pending = io->writable = io->cookie_associated = true;
-            io->pending_len = 19; io->pending_kind = NC_TRANSPORT;
-            io->pending_to = io->cookie_to = s.endpoint;
-            ++io->pending_to.port; io->cookie_to.port += 2;
-            int old = io->udp, tun = io->tun, nl = io->nl;
-            uint64_t generation = io->generation; uint16_t port = io->bound_port;
+            memset(io->tunnel.tun_pending,0xa5,sizeof io->tunnel.tun_pending);
+            memcpy(io->tunnel.tun_pending,plaintext,sizeof plaintext);
+            io->tunnel.tun_pending_len = sizeof plaintext; io->tunnel.tun_pending_target = targets[t];
+            memset(io->tunnel.tx,0xa5,sizeof io->tunnel.tx); memset(io->tunnel.tx,0x91,19);
+            io->tunnel.pending = io->tunnel.writable = io->tunnel.cookie_associated = true;
+            io->tunnel.pending_len = 19; io->tunnel.pending_kind = NC_TRANSPORT;
+            io->tunnel.pending_to = io->tunnel.cookie_to = s.endpoint;
+            ++io->tunnel.pending_to.port; io->tunnel.cookie_to.port += 2;
+            int old = io->tunnel.udp, tun = io->tun, nl = io->nl;
+            uint64_t generation = io->tunnel.generation; uint16_t port = io->tunnel.bound_port;
             size_t descriptors = nc_test_open_fds(), start = nc_test_journal_count;
             if (failed) nc_test_syscall_fail("bind",EIO,1);
-            NC_ASSERT(nc_udp_rebind(io) == (failed ? NC_SYS : NC_OK));
+            NC_ASSERT(nc_udp_rebind(io,&io->tunnel) == (failed ? NC_SYS : NC_OK));
             NC_ASSERT(io->tun_writer_mode == NC_TUN_WRITER_UDP_THREAD && !io->tun_writer);
             NC_ASSERT(io->tun == tun && io->nl == nl && nc_test_open_fds() == descriptors);
-            NC_ASSERT(io->tun_pending_target == targets[t] && io->tun_pending_len == sizeof plaintext);
-            NC_ASSERT(!memcmp(io->tun_pending,plaintext,sizeof plaintext));
-            for (size_t i = sizeof plaintext; i < sizeof io->tun_pending; ++i) NC_ASSERT(io->tun_pending[i] == 0xa5);
+            NC_ASSERT(io->tunnel.tun_pending_target == targets[t] && io->tunnel.tun_pending_len == sizeof plaintext);
+            NC_ASSERT(!memcmp(io->tunnel.tun_pending,plaintext,sizeof plaintext));
+            for (size_t i = sizeof plaintext; i < sizeof io->tunnel.tun_pending; ++i) NC_ASSERT(io->tunnel.tun_pending[i] == 0xa5);
             int replacement = -1; unsigned sockets = 0, old_closes = 0, replacement_closes = 0;
             size_t bound = SIZE_MAX, old_closed = SIZE_MAX;
             for (size_t i = start; i < nc_test_journal_count; ++i) {
@@ -4192,28 +5648,28 @@ static void udp_thread_rebind_preserves_pending_destination_and_plaintext(void) 
                 }
             }
             if (failed) {
-                NC_ASSERT(io->udp == old && io->generation == generation && io->bound_port == port);
+                NC_ASSERT(io->tunnel.udp == old && io->tunnel.generation == generation && io->tunnel.bound_port == port);
                 NC_ASSERT(!old_closes && replacement_closes == 1);
-                NC_ASSERT(io->pending && io->writable && io->cookie_associated && io->pending_len == 19 && io->pending_kind == NC_TRANSPORT);
-                NC_ASSERT(io->pending_to.port == s.endpoint.port+1 && io->cookie_to.port == s.endpoint.port+2);
-                for (unsigned i = 0; i < 19; ++i) NC_ASSERT(io->tx[i] == 0x91);
+                NC_ASSERT(io->tunnel.pending && io->tunnel.writable && io->tunnel.cookie_associated && io->tunnel.pending_len == 19 && io->tunnel.pending_kind == NC_TRANSPORT);
+                NC_ASSERT(io->tunnel.pending_to.port == s.endpoint.port+1 && io->tunnel.cookie_to.port == s.endpoint.port+2);
+                for (unsigned i = 0; i < 19; ++i) NC_ASSERT(io->tunnel.tx[i] == 0x91);
             } else {
-                NC_ASSERT(io->udp == replacement && io->generation == generation+1 && io->bound_port != port);
+                NC_ASSERT(io->tunnel.udp == replacement && io->tunnel.generation == generation+1 && io->tunnel.bound_port != port);
                 NC_ASSERT(old_closes == 1 && !replacement_closes && bound < old_closed);
-                NC_ASSERT(!io->pending && !io->writable && !io->cookie_associated && !io->pending_len && !io->pending_kind);
-                NC_ASSERT(!io->pending_to.port && !io->cookie_to.port);
-                zero_bytes(io->pending_to.ipv4,4); zero_bytes(io->cookie_to.ipv4,4);
-                clean_prefix_only(io->tx,19,sizeof io->tx);
+                NC_ASSERT(!io->tunnel.pending && !io->tunnel.writable && !io->tunnel.cookie_associated && !io->tunnel.pending_len && !io->tunnel.pending_kind);
+                NC_ASSERT(!io->tunnel.pending_to.port && !io->tunnel.cookie_to.port);
+                zero_bytes(io->tunnel.pending_to.ipv4,4); zero_bytes(io->tunnel.cookie_to.ipv4,4);
+                filled_bytes(io->tunnel.tx,19,0x91); clean_prefix_only(io->tunnel.tx+19,0,sizeof io->tunnel.tx-19);
             }
             NC_ASSERT(!nc_test_tun_writes());
             /* NULL worker is joined: owner cleanup now erases exactly the
              * retained plaintext and returns its destination to NONE. */
             size_t clear_start = nc_test_journal_count;
             nc_linux_pending_clear(io);
-            NC_ASSERT(io->tun_pending_target == NC_TUN_PENDING_NONE && !io->tun_pending_len);
-            NC_ASSERT(!io->pending && !io->writable && !io->cookie_associated && !io->pending_len && !io->pending_kind);
-            clean_prefix_only(io->tun_pending,sizeof plaintext,sizeof io->tun_pending);
-            clean_prefix_only(io->tx,19,sizeof io->tx);
+            NC_ASSERT(io->tunnel.tun_pending_target == NC_TUN_PENDING_NONE && !io->tunnel.tun_pending_len);
+            NC_ASSERT(!io->tunnel.pending && !io->tunnel.writable && !io->tunnel.cookie_associated && !io->tunnel.pending_len && !io->tunnel.pending_kind);
+            clean_prefix_only(io->tunnel.tun_pending,sizeof plaintext,sizeof io->tunnel.tun_pending);
+            filled_bytes(io->tunnel.tx,19,0x91); clean_prefix_only(io->tunnel.tx+19,0,sizeof io->tunnel.tx-19);
             NC_ASSERT(nc_test_journal_count == clear_start && !nc_test_tun_writes());
             nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
         }
@@ -4229,7 +5685,7 @@ static void udp_rx_extra_authenticated_udp16_admission(void) {
     nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},.router_gateway4={4,{172,31,32,1}},
         .disable_udp_service_diagnostics=true,.udp_rx_extra=8,.tun_writer_mode=NC_TUN_WRITER_UDP_THREAD};
     nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&sb,&p,&io)==NC_OK && io->tun_writer);
-    p.udp_rx_extra=0; NC_ASSERT(io->udp_rx_extra==8 && io->udp_rx_budget==8);
+    p.udp_rx_extra=0; NC_ASSERT(io->tunnel.udp_rx_extra==8 && io->tunnel.udp_rx_budget==8);
     int descriptors[2]; NC_ASSERT(pipe2(descriptors,O_NONBLOCK|O_CLOEXEC)==0);
     FILE *reader=fdopen(descriptors[0],"r"),*writer=fdopen(descriptors[1],"w"); NC_ASSERT(reader && writer);
     NC_ASSERT(dup2(descriptors[1],io->tun)==io->tun);
@@ -4260,8 +5716,8 @@ static void udp_rx_extra_authenticated_udp16_admission(void) {
     fprintf(stderr,"udp_extra semantic_rx=%" PRIu64 " admitted=%" PRIu64 " expected=16 total_input=17\n",after.rx-before.rx,stats.enqueued);
     NC_ASSERT(stats.delivered+stats.cancelled==stats.enqueued && !stats.failed && !stats.full);
     NC_ASSERT(nc_test_calls("poll")==2 && !nc_test_calls("diag_clock_gettime"));
-    NC_ASSERT(!io->udp_rx.lease.owner && !io->tun_pending_len);
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); zero_bytes(io->ip,sizeof io->ip);
+    NC_ASSERT(!io->tunnel.udp_rx.lease.owner && !io->tunnel.tun_pending_len);
+    rx_arena_released(io); zero_bytes(io->ip,sizeof io->ip);
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(io);
     NC_ASSERT(fclose(tun)==0 && fclose(writer)==0 && fclose(reader)==0 && !nc_test_open_fds());
     NC_ASSERT(pthread_sigmask(SIG_SETMASK,&old,NULL)==0);
@@ -4308,16 +5764,16 @@ static void extra_after_ip(void *bytes,size_t len) {
     case EXTRA_QUEUED:
         for (unsigned i=0;i<17;++i) NC_ASSERT(nc_engine_enqueue(extra_engine,(nc_span){reply,24},(nc_time){1001,1700000000,0})==NC_OK);
         break;
-    case EXTRA_GENERATION: ++extra_io->generation; break;
-    case EXTRA_REBIND: NC_ASSERT(nc_udp_rebind(extra_io)==NC_OK); break;
-    case EXTRA_COOKIE: extra_io->cookie_associated=true; break;
-    case EXTRA_WRITABLE: extra_io->writable=true; break;
-    case EXTRA_FATAL: extra_io->udp_rx.terminal=NC_SYS; extra_io->udp_rx.terminal_errno=EIO; break;
+    case EXTRA_GENERATION: ++extra_io->tunnel.generation; break;
+    case EXTRA_REBIND: NC_ASSERT(nc_udp_rebind(extra_io,&extra_io->tunnel)==NC_OK); break;
+    case EXTRA_COOKIE: extra_io->tunnel.cookie_associated=true; break;
+    case EXTRA_WRITABLE: extra_io->tunnel.writable=true; break;
+    case EXTRA_FATAL: extra_io->tunnel.udp_rx.terminal=NC_SYS; extra_io->tunnel.udp_rx.terminal_errno=EIO; break;
     case EXTRA_EMPTY_REFILL:
         /* Explicitly exercise empty real FIFO without a terminal marker.
          * borrow would refill this new kernel input unless retained is checked
          * immediately before every extra. No policy counters are consulted. */
-        extra_io->udp_rx.terminal=NC_OK;
+        extra_io->tunnel.udp_rx.terminal=NC_OK;
         nc_test_rx((nc_span){extra_fresh,extra_fresh_len},nc_test_source,0);
         break;
     case EXTRA_WORKER_ERROR:
@@ -4330,7 +5786,7 @@ static void extra_after_ip(void *bytes,size_t len) {
         for (unsigned i=0;i<1000000 && !nc_tun_writer_error(extra_io->tun_writer);++i) sched_yield();
         NC_ASSERT(nc_tun_writer_error(extra_io->tun_writer)==EBADF);
         break;
-    case EXTRA_SERIAL_ERROR: extra_io->udp_rx.serial=UINT64_MAX; break;
+    case EXTRA_SERIAL_ERROR: extra_io->tunnel.udp_rx.serial=UINT64_MAX; break;
     default: break;
     }
 }
@@ -4348,15 +5804,15 @@ static void extra_poll(unsigned turn) {
         return;
     }
     if (turn!=(extra_current.two_turns ? 3u : 2u)) return;
-    extra_seen.terminal=extra_io->udp_rx.terminal;
-    extra_seen.retained=nc_udp_retained(extra_io);
+    extra_seen.terminal=extra_io->tunnel.udp_rx.terminal;
+    extra_seen.retained=nc_udp_retained(&extra_io->tunnel);
     extra_seen.receives=nc_test_calls("recvmmsg");
     extra_seen.sends=nc_test_calls("sendto");
     extra_seen.clocks=nc_test_calls("clock_gettime");
     extra_seen.unread=nc_test_rx_available();
-    extra_seen.pending=extra_io->tun_pending_len; extra_seen.target=extra_io->tun_pending_target;
+    extra_seen.pending=extra_io->tunnel.tun_pending_len; extra_seen.target=extra_io->tunnel.tun_pending_target;
     if (extra_seen.pending) {
-        NC_ASSERT(extra_seen.pending==24 && extra_io->tun_pending[20]==extra_current.full_at-1);
+        NC_ASSERT(extra_seen.pending==24 && extra_io->tunnel.tun_pending[20]==extra_current.full_at-1);
     }
 }
 /* A real encrypted stream feeds both the existing inline TUN journal and the
@@ -4448,7 +5904,7 @@ static extra_output extra_probe(extra_input input) {
     if (input.partial) nc_test_send_short(true);
     nc_stats before,after; nc_engine_stats(b,&before);
     extra_io=io; extra_engine=b; extra_current=input; extra_seen=(extra_output){0}; extra_ip_wipes=extra_aux_enqueued=0;
-    extra_initial_generation=io->generation;
+    extra_initial_generation=io->tunnel.generation;
     extra_initial_rx=before.rx;
     sigset_t shutdown,old; sigemptyset(&shutdown); sigaddset(&shutdown,SIGTERM); sigaddset(&shutdown,SIGINT);
     NC_ASSERT(pthread_sigmask(SIG_BLOCK,&shutdown,&old)==0);
@@ -4460,11 +5916,11 @@ static extra_output extra_probe(extra_input input) {
     nc_tun_writer_stats stats; NC_ASSERT(nc_tun_writer_statistics(io->tun_writer,&stats)==0);
     extra_seen.rx=after.rx-before.rx; extra_seen.queued=stats.enqueued-(input.full_at ? 65-input.full_at : 0)-extra_aux_enqueued;
     extra_seen.full=stats.full;
-    extra_seen.inline_writes=nc_test_tun_writes(); extra_seen.rejects=io->engine_rx_rejects; extra_seen.drops=io->drops;
-    extra_seen.segments=io->udp_gro_segments;
+    extra_seen.inline_writes=nc_test_tun_writes(); extra_seen.rejects=io->tunnel.engine_rx_rejects; extra_seen.drops=io->drops;
+    extra_seen.segments=io->tunnel.udp_gro_segments;
     NC_ASSERT(stats.enqueued==stats.delivered+stats.cancelled+stats.failed && stats.failed==(input.gate==EXTRA_WORKER_ERROR ? 1u : 0u) && stats.full==(input.full_at ? 1u : 0u));
     NC_ASSERT(nc_test_calls("poll")== (failure ? 1u : input.two_turns ? 3u : 2u) &&
-        nc_test_calls("clock_gettime")== (input.two_turns ? 4u : 3u) && !io->udp_rx.lease.owner && !io->tun_pending_len);
+        nc_test_calls("clock_gettime")== (input.two_turns ? 4u : 3u) && !io->tunnel.udp_rx.lease.owner && !io->tunnel.tun_pending_len);
     if (input.service_off) NC_ASSERT(!nc_test_calls("diag_clock_gettime"));
     /* Join precedes reading the pipe: bytes are a FIFO prefix of admitted UDP
      * and every retained/cancelled span has already been wiped once. */
@@ -4488,13 +5944,13 @@ static extra_output extra_probe(extra_input input) {
     }
     NC_ASSERT(inline_count==extra_seen.inline_writes);
     if (input.gate==EXTRA_REBIND) {
-        NC_ASSERT(io->generation==extra_initial_generation+1 && extra_seen.sends==1);
+        NC_ASSERT(io->tunnel.generation==extra_initial_generation+1 && extra_seen.sends==1);
         for (size_t i=0;i<nc_test_journal_count;++i) if (!strcmp(nc_test_journal[i].name,"sendto")) {
             const nc_test_call *call=&nc_test_journal[i];
             NC_ASSERT(call->len==148 && nc_load_le32(call->data)==NC_INIT);
         }
     }
-    zero_bytes(io->udp_rx.data,sizeof io->udp_rx.data); zero_bytes(io->ip,sizeof io->ip);
+    rx_arena_released(io); zero_bytes(io->ip,sizeof io->ip);
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c); nc_linux_close(io);
     NC_ASSERT((!extra_native_tun || fclose(extra_native_tun)==0) && fclose(writer)==0 && fclose(reader)==0 && !nc_test_open_fds()); extra_native_tun=NULL;
     NC_ASSERT(pthread_sigmask(SIG_SETMASK,&old,NULL)==0); extra_io=NULL; extra_engine=NULL;
@@ -4635,16 +6091,16 @@ static void hybrid_enqueue_sentinel(void) {
 static void hybrid_poll(unsigned turn) {
     if (turn==1 && hybrid_occupied) hybrid_enqueue_sentinel();
     if (turn==2 && hybrid_expect_pending) {
-        NC_ASSERT(hybrid_io->tun_pending_len==hybrid_len &&
-            hybrid_io->tun_pending_target==NC_TUN_PENDING_INLINE &&
-            !memcmp(hybrid_io->tun_pending,hybrid_packet,hybrid_len));
+        NC_ASSERT(hybrid_io->tunnel.tun_pending_len==hybrid_len &&
+            hybrid_io->tunnel.tun_pending_target==NC_TUN_PENDING_INLINE &&
+            !memcmp(hybrid_io->tunnel.tun_pending,hybrid_packet,hybrid_len));
         hybrid_pending_seen=true;
         if (hybrid_pin_queue) {
-            uint64_t generation=hybrid_io->generation;
-            NC_ASSERT(nc_udp_rebind(hybrid_io)==NC_OK && hybrid_io->generation==generation+1);
-            NC_ASSERT(hybrid_io->tun_pending_len==hybrid_len &&
-                hybrid_io->tun_pending_target==NC_TUN_PENDING_INLINE &&
-                !memcmp(hybrid_io->tun_pending,hybrid_packet,hybrid_len));
+            uint64_t generation=hybrid_io->tunnel.generation;
+            NC_ASSERT(nc_udp_rebind(hybrid_io,&hybrid_io->tunnel)==NC_OK && hybrid_io->tunnel.generation==generation+1);
+            NC_ASSERT(hybrid_io->tunnel.tun_pending_len==hybrid_len &&
+                hybrid_io->tunnel.tun_pending_target==NC_TUN_PENDING_INLINE &&
+                !memcmp(hybrid_io->tunnel.tun_pending,hybrid_packet,hybrid_len));
             hybrid_enqueue_sentinel();
         }
     }
@@ -4703,14 +6159,14 @@ static void hybrid_delivery_probe_mode(unsigned mode,size_t len,unsigned protoco
     bool large=selected && (mode==2 || (mode==4 && len>512));
     uint64_t queued=large ? 1u : occupied ? 2u : pin_queue ? 1u : selected && (error==EAGAIN || error==EWOULDBLOCK) ? 1u : 0u;
     unsigned attempts=large || occupied ? 0u : hybrid_expect_pending ? 2u : 1u;
-    NC_ASSERT(after.rx-before.rx==1 && !io->engine_rx_rejects && io->drops==(failure ? 1u : 0u));
+    NC_ASSERT(after.rx-before.rx==1 && !io->tunnel.engine_rx_rejects && io->drops==(failure ? 1u : 0u));
     NC_ASSERT(stats.enqueued==queued && stats.delivered+stats.cancelled==queued && !stats.failed && !stats.full);
     NC_ASSERT(nc_test_tun_writes()==attempts && hybrid_pending_seen==hybrid_expect_pending);
     if (hybrid_offload_tcp) {
         NC_ASSERT(diagnostic(log,"tun_gso_writes")==0 && diagnostic(log,"tun_gso_segments")==0 &&
             diagnostic(log,"tun_vnet_unexpected")==0);
     }
-    NC_ASSERT(!io->tun_pending_len && io->tun_pending_target==NC_TUN_PENDING_NONE);
+    NC_ASSERT(!io->tunnel.tun_pending_len && io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE);
     size_t header=hybrid_offload_tcp ? sizeof(struct virtio_net_hdr) : 0;
     for (size_t i=0;i<nc_test_journal_count;++i) if (!strcmp(nc_test_journal[i].name,"tun-write")) {
         NC_ASSERT(nc_test_journal[i].len==header+hybrid_len &&
@@ -4763,7 +6219,7 @@ static size_t adaptive_stream_bytes,adaptive_stream_total;
 static bool adaptive_stream_poison,adaptive_stream_poisoned,adaptive_stream_drained;
 static void adaptive_stream_poll(unsigned turn) {
     if (turn==2 && !adaptive_stream_poison) {
-        NC_ASSERT(!nc_test_tun_writes() && !adaptive_stream_io->tun_pending_len);
+        NC_ASSERT(!nc_test_tun_writes() && !adaptive_stream_io->tunnel.tun_pending_len);
         for (unsigned i=0;i<adaptive_stream_fill_blocks;++i) {
             uint8_t fill[4096];NC_ASSERT(fread(fill,1,sizeof fill,adaptive_stream_reader)==sizeof fill);
             for (size_t j=0;j<sizeof fill;++j) NC_ASSERT(fill[j]==0xa5);
@@ -4845,8 +6301,8 @@ static void adaptive_stream_probe(bool poison) {
     nc_tun_writer_stats stats;NC_ASSERT(nc_tun_writer_statistics(io->tun_writer,&stats)==0);
     NC_ASSERT(result==(poison ? 1 : 0));
     NC_ASSERT(after.rx-before.rx==2);
-    NC_ASSERT(!io->engine_rx_rejects && !nc_test_tun_writes());
-    NC_ASSERT(!io->tun_pending_len && io->tun_pending_target==NC_TUN_PENDING_NONE && !stats.full);
+    NC_ASSERT(!io->tunnel.engine_rx_rejects && !nc_test_tun_writes());
+    NC_ASSERT(!io->tunnel.tun_pending_len && io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && !stats.full);
     NC_ASSERT(stats.enqueued==stats.delivered+stats.failed+stats.cancelled);
     if (poison) {
         /* The rejected small delivery and joined worker's failed head each
@@ -4919,15 +6375,15 @@ static void mw_packet(uint8_t p[36],unsigned id) {
     p[20]=0xb0;p[21]=0x99;p[22]=0xd6;p[23]=0xd9;p[25]=16;p[28]=(uint8_t)id;
 }
 static void mw_full_poll(unsigned call) {
-    if (!mw_drained && mw_loop_io->tun_pending_len==36) {
-        mw_pending_seen=true;mw_captured_tag=mw_loop_io->mw_pending_tag;
-        uint8_t pending[36];memcpy(pending,mw_loop_io->tun_pending,36);
-        uint64_t generation=mw_loop_io->generation;
-        NC_ASSERT(nc_udp_rebind(mw_loop_io)==NC_OK && mw_loop_io->generation==generation+1);
-        mw_rebind_preserved=mw_loop_io->tun_pending_len==36 &&
-            !memcmp(pending,mw_loop_io->tun_pending,36) &&
-            mw_loop_io->mw_pending_tag.match==mw_captured_tag.match &&
-            mw_loop_io->mw_pending_tag.epoch==mw_captured_tag.epoch;
+    if (!mw_drained && mw_loop_io->tunnel.tun_pending_len==36) {
+        mw_pending_seen=true;mw_captured_tag=mw_loop_io->tunnel.mw_pending_tag;
+        uint8_t pending[36];memcpy(pending,mw_loop_io->tunnel.tun_pending,36);
+        uint64_t generation=mw_loop_io->tunnel.generation;
+        NC_ASSERT(nc_udp_rebind(mw_loop_io,&mw_loop_io->tunnel)==NC_OK && mw_loop_io->tunnel.generation==generation+1);
+        mw_rebind_preserved=mw_loop_io->tunnel.tun_pending_len==36 &&
+            !memcmp(pending,mw_loop_io->tunnel.tun_pending,36) &&
+            mw_loop_io->tunnel.mw_pending_tag.match==mw_captured_tag.match &&
+            mw_loop_io->tunnel.mw_pending_tag.epoch==mw_captured_tag.epoch;
         for (unsigned i=0;i<mw_dummy_blocks;++i) {
             uint8_t bytes[4096];NC_ASSERT(fread(bytes,1,sizeof bytes,mw_loop_reader)==sizeof bytes);
             for (unsigned j=0;j<sizeof bytes;++j)NC_ASSERT(bytes[j]==0xa5);
@@ -4938,8 +6394,8 @@ static void mw_full_poll(unsigned call) {
         clearerr(mw_loop_reader);
         mw_delivered_bytes+=fread(mw_delivered+mw_delivered_bytes,1,sizeof mw_delivered-mw_delivered_bytes,mw_loop_reader);
         NC_ASSERT(mw_delivered_bytes<=sizeof mw_delivered);
-        if (mw_delivered_bytes==sizeof mw_delivered && !mw_loop_io->tun_pending_len) {
-            mw_pending_cleared=mw_loop_io->mw_pending_tag.match==NC_MW_OTHER && !mw_loop_io->mw_pending_tag.epoch;
+        if (mw_delivered_bytes==sizeof mw_delivered && !mw_loop_io->tunnel.tun_pending_len) {
+            mw_pending_cleared=mw_loop_io->tunnel.mw_pending_tag.match==NC_MW_OTHER && !mw_loop_io->tunnel.mw_pending_tag.epoch;
             nc_test_poll_script(call-1,mw_full_poll); /* stop only after actual progress */
         }
     }
@@ -5025,32 +6481,32 @@ static void short_refill_packet(nc_settings *s,unsigned marker,size_t len) {
 }
 static void short_refill_take(nc_linux *io,nc_settings *s,unsigned marker,size_t len) {
     nc_span wire; nc_endpoint from; nc_udp_lease lease;
-    NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==len);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==len);
     NC_ASSERT(from.port==9000+marker && !memcmp(from.ipv4,s->endpoint.ipv4,4));
     for (size_t i=0;i<len;++i) NC_ASSERT(wire.data[i]==(uint8_t)marker);
-    NC_ASSERT(nc_udp_release(io,&lease)==NC_OK);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);
 }
 static void udp_adaptive_refill_stops_after_short_batch(void) {
     for (unsigned split=0;split<2;++split) {
         nc_test_linux_reset(); nc_settings s;
         nc_linux *io=short_refill_opened(&s,split,NC_TUN_WRITER_UDP_ADAPTIVE); nc_test_batch_limit(1);
         short_refill_packet(&s,1,3); short_refill_packet(&s,2,3);
-        nc_udp_refill(io);
-        NC_ASSERT(nc_test_rx_available()==1 && io->udp_rx_messages==1);
-        NC_ASSERT(nc_test_calls("recvmmsg")==1 && io->udp_rx_max_prefill==1);
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_test_rx_available()==1 && io->tunnel.udp_rx_messages==1);
+        NC_ASSERT(nc_test_calls("recvmmsg")==1 && io->tunnel.udp_rx_max_prefill==1);
         short_refill_take(io,&s,1,3);
         short_refill_packet(&s,3,3);
-        nc_udp_refill(io);
-        NC_ASSERT(nc_test_calls("recvmmsg")==2 && nc_test_rx_available()==1 && io->udp_rx_messages==2);
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_test_calls("recvmmsg")==2 && nc_test_rx_available()==1 && io->tunnel.udp_rx_messages==2);
         short_refill_take(io,&s,2,3);
-        nc_udp_refill(io);
+        nc_udp_refill(io,&io->tunnel);
         short_refill_take(io,&s,3,3);
         nc_span wire; nc_endpoint from; nc_udp_lease lease; errno=0;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_AGAIN && errno==EAGAIN && !lease.owner);
-        NC_ASSERT(nc_test_calls("recvmmsg")==3 && !io->udp_rx.used && !io->udp_rx.large_used_mask);
-        short_refill_packet(&s,4,3); nc_udp_refill(io); short_refill_take(io,&s,4,3);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN && errno==EAGAIN && !lease.owner);
+        NC_ASSERT(nc_test_calls("recvmmsg")==3 && !io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask);
+        short_refill_packet(&s,4,3); nc_udp_refill(io,&io->tunnel); short_refill_take(io,&s,4,3);
         NC_ASSERT(nc_test_calls("recvmmsg")==4 && !nc_test_rx_available());
-        NC_ASSERT(io->udp_rx_batches==4 && io->udp_rx_messages==4 && io->udp_rx_prefills==4 && io->udp_rx_max_prefill==1);
+        NC_ASSERT(io->tunnel.udp_rx_batches==4 && io->tunnel.udp_rx_messages==4 && io->tunnel.udp_rx_prefills==4 && io->tunnel.udp_rx_max_prefill==1);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5060,11 +6516,11 @@ static void udp_adaptive_refill_full_batch_repeats_until_short(void) {
         nc_linux *io=short_refill_opened(&s,split,NC_TUN_WRITER_UDP_ADAPTIVE);
         unsigned full=split ? 16 : 32;
         for (unsigned i=1;i<=full+2;++i) short_refill_packet(&s,i,3);
-        nc_udp_refill(io);
-        NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_rx_available() && io->udp_rx_max_prefill==full+2);
-        NC_ASSERT(io->udp_rx_batches==2 && io->udp_rx_messages==full+2 && io->udp_rx_prefills==1);
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_rx_available() && io->tunnel.udp_rx_max_prefill==full+2);
+        NC_ASSERT(io->tunnel.udp_rx_batches==2 && io->tunnel.udp_rx_messages==full+2 && io->tunnel.udp_rx_prefills==1);
         for (unsigned i=1;i<=full+2;++i) short_refill_take(io,&s,i,3);
-        NC_ASSERT(!io->udp_rx.used && !io->udp_rx.large_used_mask);
+        NC_ASSERT(!io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5074,23 +6530,23 @@ static void udp_adaptive_refill_drains_across_wrap_and_large_pool_limit(void) {
     for (unsigned split=0;split<2;++split) {
         nc_test_linux_reset(); nc_settings s;
         nc_linux *io=short_refill_opened(&s,split,NC_TUN_WRITER_UDP_ADAPTIVE);
-        io->udp_rx.next=io->udp_rx.count=UINT_MAX-7;
+        io->tunnel.udp_rx.next=io->tunnel.udp_rx.count=UINT_MAX-7;
         for (unsigned i=1;i<=9;++i) short_refill_packet(&s,i,3);
-        nc_udp_refill(io);
-        NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_rx_available() && io->udp_rx.count==1);
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_rx_available() && io->tunnel.udp_rx.count==1);
         for (unsigned i=1;i<=9;++i) short_refill_take(io,&s,i,3);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
     nc_test_linux_reset(); nc_settings s;
     nc_linux *io=short_refill_opened(&s,1,NC_TUN_WRITER_UDP_ADAPTIVE);
     for (unsigned i=1;i<=15;++i) short_refill_packet(&s,i,2049);
-    nc_udp_refill(io); short_refill_take(io,&s,1,2049);
-    NC_ASSERT(io->udp_rx.used==14*65536);
+    nc_udp_refill(io,&io->tunnel); short_refill_take(io,&s,1,2049);
+    NC_ASSERT(io->tunnel.udp_rx.used==14*65536);
     for (unsigned i=16;i<=18;++i) short_refill_packet(&s,i,3);
-    unsigned calls=nc_test_calls("recvmmsg"); nc_udp_refill(io);
+    unsigned calls=nc_test_calls("recvmmsg"); nc_udp_refill(io,&io->tunnel);
     NC_ASSERT(nc_test_calls("recvmmsg")==calls+2 && !nc_test_rx_available());
     for (unsigned i=2;i<=18;++i) short_refill_take(io,&s,i,i<16 ? 2049 : 3);
-    NC_ASSERT(!io->udp_rx.used && !io->udp_rx.large_used_mask);
+    NC_ASSERT(!io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void udp_adaptive_refill_errors_preserve_full_batch_and_terminal_status(void) {
@@ -5102,22 +6558,22 @@ static void udp_adaptive_refill_errors_preserve_full_batch_and_terminal_status(v
         for (unsigned i=1;i<=full;++i) short_refill_packet(&s,i,3);
         if (k<3) nc_test_syscall_fail("recvmmsg",errors[k],2);
         else nc_test_batch_result_at(0,2); /* A zero syscall result is a broken contract, not EOF. */
-        nc_udp_refill(io);
-        NC_ASSERT(nc_test_calls("recvmmsg")==2 && io->udp_rx_messages==full);
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_test_calls("recvmmsg")==2 && io->tunnel.udp_rx_messages==full);
         if (k>=2) {
-            short_refill_packet(&s,full+1,3); nc_udp_refill(io);
+            short_refill_packet(&s,full+1,3); nc_udp_refill(io,&io->tunnel);
             NC_ASSERT(nc_test_calls("recvmmsg")==2 && nc_test_rx_available()==1);
         }
         for (unsigned i=1;i<=full;++i) short_refill_take(io,&s,i,3);
         nc_span wire; nc_endpoint from; nc_udp_lease lease; errno=0;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==(k<2 ? NC_AGAIN : NC_SYS));
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==(k<2 ? NC_AGAIN : NC_SYS));
         NC_ASSERT(errno==errors[k] && !wire.len && !lease.owner && nc_test_calls("recvmmsg")==2);
         if (k<2) {
-            short_refill_packet(&s,full+1,3); nc_udp_refill(io);
+            short_refill_packet(&s,full+1,3); nc_udp_refill(io,&io->tunnel);
             NC_ASSERT(nc_test_calls("recvmmsg")==3 && !nc_test_rx_available());
             short_refill_take(io,&s,full+1,3);
         }
-        NC_ASSERT(!io->udp_rx.used && !io->udp_rx.large_used_mask);
+        NC_ASSERT(!io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5125,12 +6581,12 @@ static void udp_adaptive_refill_zero_datagram_is_dropped_without_losing_next(voi
     for (unsigned split=0;split<2;++split) {
         nc_test_linux_reset(); nc_settings s;
         nc_linux *io=short_refill_opened(&s,split,NC_TUN_WRITER_UDP_ADAPTIVE); nc_test_batch_limit(1);
-        nc_test_rx((nc_span){0},s.endpoint,0); short_refill_packet(&s,1,3); nc_udp_refill(io);
+        nc_test_rx((nc_span){0},s.endpoint,0); short_refill_packet(&s,1,3); nc_udp_refill(io,&io->tunnel);
         nc_span wire; nc_endpoint from; nc_udp_lease lease;
-        NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_DROP && !wire.len && !lease.owner);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_DROP && !wire.len && !lease.owner);
         NC_ASSERT(nc_test_calls("recvmmsg")==1 && nc_test_rx_available()==1);
-        nc_udp_refill(io); short_refill_take(io,&s,1,3);
-        NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_rx_available() && io->udp_rx_messages==2);
+        nc_udp_refill(io,&io->tunnel); short_refill_take(io,&s,1,3);
+        NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_rx_available() && io->tunnel.udp_rx_messages==2);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5143,19 +6599,19 @@ static void udp_adaptive_refill_short_gro_retains_every_segment_and_next_datagra
         nc_test_linux_reset(); nc_settings s;
         nc_linux *io=short_refill_opened(&s,split,NC_TUN_WRITER_UDP_ADAPTIVE); nc_test_batch_limit(1);
         nc_test_rx((nc_span){aggregate,sizeof aggregate},s.endpoint,0); gro_control(4);
-        short_refill_packet(&s,11,3); nc_udp_refill(io);
-        NC_ASSERT(nc_test_calls("recvmmsg")==1 && nc_test_rx_available()==1 && io->udp_rx_messages==1);
+        short_refill_packet(&s,11,3); nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_test_calls("recvmmsg")==1 && nc_test_rx_available()==1 && io->tunnel.udp_rx_messages==1);
         for (unsigned i=0;i<3;++i) {
             nc_span wire; nc_endpoint from; nc_udp_lease lease;
-            NC_ASSERT(nc_udp_borrow(io,&wire,&from,&lease)==NC_OK && wire.len==lengths[i]);
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==lengths[i]);
             NC_ASSERT(!memcmp(wire.data,aggregate+4*i,wire.len) && from.port==s.endpoint.port);
-            NC_ASSERT(!memcmp(from.ipv4,s.endpoint.ipv4,4) && nc_udp_release(io,&lease)==NC_OK);
+            NC_ASSERT(!memcmp(from.ipv4,s.endpoint.ipv4,4) && nc_udp_release(&io->tunnel,&lease)==NC_OK);
             NC_ASSERT(nc_test_calls("recvmmsg")==1 && nc_test_rx_available()==1);
         }
-        NC_ASSERT(io->udp_gro_segments==3 && !io->udp_rx.used && !io->udp_rx.large_used_mask);
-        nc_udp_refill(io); short_refill_take(io,&s,11,3);
-        NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_rx_available() && io->udp_rx_messages==2);
-        NC_ASSERT(!io->udp_rx.used && !io->udp_rx.large_used_mask);
+        NC_ASSERT(io->tunnel.udp_gro_segments==3 && !io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask);
+        nc_udp_refill(io,&io->tunnel); short_refill_take(io,&s,11,3);
+        NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_rx_available() && io->tunnel.udp_rx_messages==2);
+        NC_ASSERT(!io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5164,13 +6620,13 @@ static void udp_refill_writer_modes_stop_after_short_batch(void) {
         nc_test_linux_reset(); nc_settings s;
         nc_linux *io=short_refill_opened(&s,split,(nc_tun_writer_mode)mode); nc_test_batch_limit(1);
         for (unsigned i=1;i<=3;++i) short_refill_packet(&s,i,3);
-        nc_udp_refill(io);
-        NC_ASSERT(nc_test_calls("recvmmsg")==1 && nc_test_rx_available()==2 && io->udp_rx_max_prefill==1);
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_test_calls("recvmmsg")==1 && nc_test_rx_available()==2 && io->tunnel.udp_rx_max_prefill==1);
         for (unsigned i=1;i<=3;++i) {
-            if (i>1) nc_udp_refill(io);
+            if (i>1) nc_udp_refill(io,&io->tunnel);
             short_refill_take(io,&s,i,3);
         }
-        NC_ASSERT(nc_test_calls("recvmmsg")==3 && !nc_test_rx_available() && io->udp_rx_prefills==3);
+        NC_ASSERT(nc_test_calls("recvmmsg")==3 && !nc_test_rx_available() && io->tunnel.udp_rx_prefills==3);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5180,8 +6636,8 @@ static bool short_poll_icmp;
 static void short_batch_next_poll(unsigned turn) {
     const uint8_t packet[3]={1,2,3};
     if (turn==2) {
-        NC_ASSERT(nc_test_calls("recvmmsg")==1 && short_poll_io->engine_rx_rejects==1);
-        NC_ASSERT(!nc_test_rx_available() && !nc_udp_buffered(short_poll_io));
+        NC_ASSERT(nc_test_calls("recvmmsg")==1 && short_poll_io->tunnel.engine_rx_rejects==1);
+        NC_ASSERT(!nc_test_rx_available() && !nc_udp_buffered(&short_poll_io->tunnel));
         if (short_poll_icmp) {
             /* A connected UDP error remains observable without POLLIN or a
              * queued datagram, after the previous short batch has returned. */
@@ -5190,14 +6646,14 @@ static void short_batch_next_poll(unsigned turn) {
         } else nc_test_rx((nc_span){packet,sizeof packet},short_poll_peer,0);
     }
     if (short_poll_icmp && turn==3) {
-        NC_ASSERT(nc_test_calls("recvmmsg")==2 && short_poll_io->udp_rx_icmp_errors==1);
-        NC_ASSERT(short_poll_io->engine_rx_rejects==1 && !nc_test_rx_available());
+        NC_ASSERT(nc_test_calls("recvmmsg")==2 && short_poll_io->tunnel.udp_rx_icmp_errors==1);
+        NC_ASSERT(short_poll_io->tunnel.engine_rx_rejects==1 && !nc_test_rx_available());
         nc_test_poll_fault(0); nc_test_poll_ready(POLLIN|POLLOUT,POLLIN|POLLOUT);
         nc_test_rx((nc_span){packet,sizeof packet},short_poll_peer,0);
     }
     if (turn==(short_poll_icmp ? 4u : 3u)) {
         NC_ASSERT(nc_test_calls("recvmmsg")== (short_poll_icmp ? 3u : 2u));
-        NC_ASSERT(short_poll_io->engine_rx_rejects==2 && !nc_test_rx_available());
+        NC_ASSERT(short_poll_io->tunnel.engine_rx_rejects==2 && !nc_test_rx_available());
     }
 }
 static void udp_inline_short_batch_next_level_poll_observes_late_packet_and_pollerr(void) {
@@ -5212,9 +6668,9 @@ static void udp_inline_short_batch_next_level_poll_observes_late_packet_and_poll
         short_poll_io=io; short_poll_peer=s.endpoint; short_poll_icmp=connected;
         nc_test_poll_script(connected ? 3 : 2,short_batch_next_poll);
         char log[NC_TEST_LOOP_LOG_CAP(8192)]; NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
-        NC_ASSERT(io->udp_rx_batches==2 && io->udp_rx_messages==2 && io->udp_rx_prefills==2 && io->udp_rx_max_prefill==1);
+        NC_ASSERT(io->tunnel.udp_rx_batches==2 && io->tunnel.udp_rx_messages==2 && io->tunnel.udp_rx_prefills==2 && io->tunnel.udp_rx_max_prefill==1);
         NC_ASSERT(diagnostic(log,"udp_icmp_errors")==connected && !strstr(log,"field=poll_fd"));
-        NC_ASSERT(!nc_udp_buffered(io) && !io->drops && !io->tun_pending_len);
+        NC_ASSERT(!nc_udp_buffered(&io->tunnel) && !io->drops && !io->tunnel.tun_pending_len);
         nc_engine_free(engine); nc_crypto_free(crypto); nc_linux_close(io); short_poll_io=NULL;
         NC_ASSERT(!nc_test_open_fds());
     }
@@ -5322,33 +6778,33 @@ static void packet8_io_attempt(nc_span ip) {
 }
 static void packet8_io_preserve_rebind(void) {
     nc_linux *io=packet8_io.io;uint8_t pending[32],slots[8][526];unsigned count=nc_packet8_count(io->packet8);
-    NC_ASSERT(io->tun_pending_len==32);memcpy(pending,io->tun_pending,32);
+    NC_ASSERT(io->tunnel.tun_pending_len==32);memcpy(pending,io->tunnel.tun_pending,32);
     for(unsigned i=0;i<8;++i){nc_span slot;NC_ASSERT(nc_packet8_test_slot(io->packet8,i,&slot)==NC_OK && slot.len==526);memcpy(slots[i],slot.data,526);}
-    uint64_t generation=io->generation;nc_tun_pending_target target=io->tun_pending_target;
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && io->generation==generation+1 && nc_packet8_count(io->packet8)==count);
-    NC_ASSERT(io->tun_pending_len==32 && io->tun_pending_target==target && !memcmp(pending,io->tun_pending,32));
+    uint64_t generation=io->tunnel.generation;nc_tun_pending_target target=io->tunnel.tun_pending_target;
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.generation==generation+1 && nc_packet8_count(io->packet8)==count);
+    NC_ASSERT(io->tunnel.tun_pending_len==32 && io->tunnel.tun_pending_target==target && !memcmp(pending,io->tunnel.tun_pending,32));
     for(unsigned i=0;i<8;++i){nc_span slot;NC_ASSERT(nc_packet8_test_slot(io->packet8,i,&slot)==NC_OK && !memcmp(slots[i],slot.data,526));}
     packet8_io.rebound=true;
 }
 static void packet8_io_poll(unsigned turn) {
     nc_linux *io=packet8_io.io;nc_stats engine;nc_engine_stats(packet8_io.b,&engine);
     if(packet8_io.mode==P8_AUTH && turn==2) {
-        NC_ASSERT(!packet8_io.arms && !packet8_io_stats().offered && engine.rx==packet8_io.initial_rx && io->engine_rx_rejects==1);
+        NC_ASSERT(!packet8_io.arms && !packet8_io_stats().offered && engine.rx==packet8_io.initial_rx && io->tunnel.engine_rx_rejects==1);
         nc_test_rx((nc_span){packet8_io.first,packet8_io.first_len},nc_test_source,0);
         nc_test_rx((nc_span){packet8_io.first,packet8_io.first_len},nc_test_source,0);
         packet8_io_rx(1,17,false); /* duplicate above must fail real anti-replay */
     }
     if(packet8_io.mode==P8_BUSY && turn==1)packet8_io_sentinel();
     if(packet8_io.mode>=P8_TCP && (turn==2 || turn==3)) {
-        NC_ASSERT(io->tun_pending_len==32 && io->tun_pending_target==NC_TUN_PENDING_AFTER_PACKET8);
-        NC_ASSERT(!memcmp(io->tun_pending,packet8_io.expected[2],32));
+        NC_ASSERT(io->tunnel.tun_pending_len==32 && io->tunnel.tun_pending_target==NC_TUN_PENDING_AFTER_PACKET8);
+        NC_ASSERT(!memcmp(io->tunnel.tun_pending,packet8_io.expected[2],32));
         NC_ASSERT(nc_packet8_count(io->packet8)==1 && nc_packet8_blocked(io->packet8));
         NC_ASSERT(engine.rx==packet8_io.initial_rx+3 && packet8_io_stats().accepted==1 && !packet8_io.attempts);
         NC_ASSERT(packet8_io.sends==turn-1);packet8_io.barrier_seen=true;
         if(packet8_io.mode==P8_REBIND && turn==2)packet8_io_preserve_rebind();
     }
     if(packet8_io.mode==P8_PIN && turn==4) {
-        NC_ASSERT(io->tun_pending_target==NC_TUN_PENDING_INLINE && io->tun_pending_len==32 && packet8_io.attempts==1);
+        NC_ASSERT(io->tunnel.tun_pending_target==NC_TUN_PENDING_INLINE && io->tunnel.tun_pending_len==32 && packet8_io.attempts==1);
         packet8_io.pin_seen=true;packet8_io_preserve_rebind();packet8_io_fill();packet8_io_sentinel();
     }
     if(packet8_io.mode==P8_STOP && turn==2) {
@@ -5405,16 +6861,17 @@ static void packet8_io_begin(enum packet8_io_mode mode,unsigned count) {
     NC_ASSERT(!setvbuf(packet8_io.reader,NULL,_IONBF,0) && !setvbuf(packet8_io.writer,NULL,_IONBF,0));
     NC_ASSERT(dup2(descriptors[1],packet8_io.io->tun)==packet8_io.io->tun);packet8_io.tun=fdopen(packet8_io.io->tun,"w");NC_ASSERT(packet8_io.tun);
     if(mode==P8_BUSY)packet8_io_fill();
-    if(mode==P8_AUTH)bytes[wire.len-1]^=1;nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);
+    if(mode==P8_AUTH)bytes[wire.len-1]^=1;
+    nc_test_rx((nc_span){bytes,wire.len},nc_test_source,0);
     sigset_t blocked;sigemptyset(&blocked);sigaddset(&blocked,SIGTERM);sigaddset(&blocked,SIGINT);NC_ASSERT(!pthread_sigmask(SIG_BLOCK,&blocked,&packet8_io.old_mask));nc_test_writer_ready_poll(packet8_io.io->tun_writer);
 }
 static void packet8_io_run(unsigned turns) {
     nc_test_poll_script(turns,packet8_io_poll);char log[NC_TEST_LOOP_LOG_CAP(16384)];int code=run_log(packet8_io.io,packet8_io.b,log,sizeof log);
     if(code)fprintf(stderr,"packet8 integration mode=%u log:\n%s",packet8_io.mode,log);
     NC_ASSERT(code==0 && packet8_io.arms==1 && !packet8_io.io->drops && !nc_tun_writer_statistics(packet8_io.io->tun_writer,&packet8_io.worker));
-    NC_ASSERT(!packet8_io.io->tun_pending_len && packet8_io.io->tun_pending_target==NC_TUN_PENDING_NONE && !nc_packet8_count(packet8_io.io->packet8));
+    NC_ASSERT(!packet8_io.io->tunnel.tun_pending_len && packet8_io.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && !nc_packet8_count(packet8_io.io->packet8));
     for(unsigned i=0;i<8;++i){nc_span slot;NC_ASSERT(nc_packet8_test_slot(packet8_io.io->packet8,i,&slot)==NC_OK);zero_bytes(slot.data,slot.len);}
-    zero_bytes(packet8_io.io->tun_pending,32);zero_bytes(packet8_io.io->ip,sizeof packet8_io.io->ip);
+    zero_bytes(packet8_io.io->tunnel.tun_pending,32);zero_bytes(packet8_io.io->ip,sizeof packet8_io.io->ip);
 }
 static void packet8_io_end(void) {
     nc_engine_free(packet8_io.a);nc_engine_free(packet8_io.b);nc_crypto_free(packet8_io.crypto);nc_linux_close(packet8_io.io);
@@ -5423,7 +6880,7 @@ static void packet8_io_end(void) {
 }
 static void packet8_io_authentication_arms_before_raw(void) {
     packet8_io_begin(P8_AUTH,2);packet8_io_run(3);nc_stats s;nc_engine_stats(packet8_io.b,&s);
-    NC_ASSERT(s.rx==packet8_io.initial_rx+2 && packet8_io.io->engine_rx_rejects==2 && packet8_io.accepted_count==2 && !nc_test_tun_writes());
+    NC_ASSERT(s.rx==packet8_io.initial_rx+2 && packet8_io.io->tunnel.engine_rx_rejects==2 && packet8_io.accepted_count==2 && !nc_test_tun_writes());
     NC_ASSERT(packet8_io_stats().offered==2 && packet8_io_stats().accepted==2);packet8_io_end();
 }
 static void packet8_io_full_and_callback_tail_flush(void) {
@@ -5469,40 +6926,877 @@ static void packet8_io_rebind_preserves_raw_and_after_barrier(void) {
 static nc_linux *cheap_open(nc_settings *s) {
     nc_netplan p; settings(s,&p); p.udp_connect=true; p.udp_syscall_cheap=true;
     p.disable_udp_service_diagnostics=true;
-    nc_linux *io=NULL; NC_ASSERT(nc_linux_open(s,&p,&io)==NC_OK && io && io->udp_syscall_cheap);
+    nc_linux *io=NULL; NC_ASSERT(nc_linux_open(s,&p,&io)==NC_OK && io && io->tunnel.udp_syscall_cheap);
     return io;
+}
+/* The producer uses real poll/eventfds and production admission/leases. Only
+ * read()'s payload is doubled. Capacity starts closed until pthread_create's
+ * owner journal entry is complete; after the last receive the hook removes
+ * readiness. Thus no actual reader races the owner-only syscall fixture. */
+static int thread_rx_trigger;
+static _Atomic unsigned thread_rx_reads;
+static unsigned thread_rx_drain_at;
+static void thread_rx_receive(void) {
+    if (++thread_rx_reads==thread_rx_drain_at) {
+        uint64_t token;
+        NC_ASSERT(syscall(SYS_read,thread_rx_trigger,&token,sizeof token)==sizeof token);
+    }
+}
+static nc_linux *thread_rx_open_mode(nc_settings *cfg,nc_netplan *plan,bool cheap,nc_udp_rx_layout layout) {
+    nc_test_linux_reset();nc_test_rx_reader_events(true);settings(cfg,plan);
+    plan->udp_connect=plan->disable_udp_service_diagnostics=true;
+    plan->udp_syscall_cheap=cheap;plan->udp_rx_layout=layout;plan->udp_rx_reader=NC_UDP_RX_THREAD;
+    nc_linux *io=NULL;NC_ASSERT(nc_linux_open(cfg,plan,&io)==NC_OK && io);
+    thread_rx_trigger=io->tunnel.udp;thread_rx_reads=0;
+    nc_test_receive_hook(thread_rx_receive);
+    return io;
+}
+static nc_linux *thread_rx_open(nc_settings *cfg,nc_netplan *plan) {
+    return thread_rx_open_mode(cfg,plan,true,NC_UDP_RX_COMPACT);
+}
+static void thread_rx_start(nc_linux *io,unsigned reads) {
+    thread_rx_drain_at=reads;
+    io->tunnel.udp_rx.used=sizeof io->tunnel.udp_rx.data;
+    if (io->tunnel.udp_rx_layout==NC_UDP_RX_SPLIT2K) io->tunnel.udp_rx.large_used_mask=UINT16_MAX;
+    NC_ASSERT(nc_udp_reader_start(io,&io->tunnel)==NC_OK && !nc_rx_worker_joined(io->tunnel.rx_worker));
+    nc_rx_worker_lock(io->tunnel.rx_worker);
+    NC_ASSERT(!nc_rx_worker_capacity_locked(io->tunnel.rx_worker));
+    io->tunnel.udp_rx.used=0;
+    io->tunnel.udp_rx.large_used_mask=0;
+    nc_rx_worker_changed_locked(io->tunnel.rx_worker,false);
+    nc_rx_worker_unlock(io->tunnel.rx_worker);
+    uint64_t token=1;NC_ASSERT(syscall(SYS_write,io->tunnel.udp,&token,sizeof token)==sizeof token);
+}
+static void thread_rx_wait(nc_linux *io,unsigned records) {
+    bool complete=false;
+    for (unsigned i=0;i<2000 && !complete;++i) {
+        nc_rx_worker_lock(io->tunnel.rx_worker);
+        complete=thread_rx_reads==thread_rx_drain_at && !io->tunnel.udp_rx.reader_reserve.windows &&
+            io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==records;
+        nc_rx_worker_unlock(io->tunnel.rx_worker);
+        if (!complete) NC_ASSERT(poll(NULL,0,1)==0);
+    }
+    NC_ASSERT(complete);
+}
+static void thread_rx_block_signals(sigset_t *old) {
+    sigset_t shutdown;sigemptyset(&shutdown);sigaddset(&shutdown,SIGTERM);sigaddset(&shutdown,SIGINT);
+    NC_ASSERT(!pthread_sigmask(SIG_BLOCK,&shutdown,old));
+}
+static void udp_rx_thread_cheap_read_fifo_and_idle_snapshot(void) {
+    nc_settings cfg;nc_netplan plan;nc_linux *io=thread_rx_open(&cfg,&plan);
+    unsigned count=99;size_t calls=nc_test_journal_count;
+    NC_ASSERT(!nc_udp_rx_idle(&io->tunnel) && !nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && nc_test_journal_count==calls); /* Reader has not started: state unknown. */
+    sigset_t old;thread_rx_block_signals(&old);
+    uint8_t packets[3][129];const size_t sizes[]={1,3,129};
+    for (unsigned i=0;i<3;++i) {
+        memset(packets[i],0x51+(int)i,sizeof packets[i]);
+        nc_test_rx((nc_span){packets[i],sizes[i]},cfg.endpoint,0);
+    }
+    thread_rx_start(io,4);thread_rx_wait(io,3);
+    NC_ASSERT(nc_test_calls("udp-read")==4 && !nc_test_calls("recvmmsg") && io->tunnel.udp_rx.drained);
+    calls=nc_test_journal_count;errno=E2BIG;
+    NC_ASSERT(nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && count==3 && errno==E2BIG && nc_test_journal_count==calls);
+    NC_ASSERT(!nc_udp_rx_short_batch(io,&io->tunnel,3,&count));
+    nc_rx_worker_lock(io->tunnel.rx_worker);io->tunnel.udp_rx.reader_reserve.windows=1;nc_rx_worker_unlock(io->tunnel.rx_worker);
+    NC_ASSERT(!nc_udp_rx_short_batch(io,&io->tunnel,8,&count));
+    nc_rx_worker_lock(io->tunnel.rx_worker);io->tunnel.udp_rx.reader_reserve.windows=0;io->tunnel.udp_rx.eagain=false;nc_rx_worker_unlock(io->tunnel.rx_worker);
+    NC_ASSERT(!nc_udp_rx_short_batch(io,&io->tunnel,8,&count));
+    nc_rx_worker_lock(io->tunnel.rx_worker);io->tunnel.udp_rx.eagain=true;nc_rx_worker_unlock(io->tunnel.rx_worker);
+    NC_ASSERT(nc_test_journal_count==calls);
+    unsigned reads=nc_test_calls("udp-read");nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(nc_test_calls("udp-read")==reads); /* Owner never receives. */
+    for (unsigned i=0;i<3;++i) {
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==sizes[i]);
+        NC_ASSERT(!memcmp(wire.data,packets[i],sizes[i]) && from.port==cfg.endpoint.port &&
+            !memcmp(from.ipv4,cfg.endpoint.ipv4,4));
+        NC_ASSERT(nc_udp_rx_idle(&io->tunnel)==(i==2));
+        if (i==2) {
+            nc_test_syscall_fail("poll",EINTR,1);errno=E2BIG;
+            NC_ASSERT(!nc_udp_rx_idle(&io->tunnel) && errno==E2BIG);
+            nc_test_syscall_fail(NULL,0,0);nc_test_poll_fault(POLLERR);
+            NC_ASSERT(!nc_udp_rx_idle(&io->tunnel));nc_test_poll_fault(0);
+            nc_rx_worker_lock(io->tunnel.rx_worker);io->tunnel.udp_rx.drained=false;nc_rx_worker_unlock(io->tunnel.rx_worker);
+            NC_ASSERT(!nc_udp_rx_idle(&io->tunnel));
+            nc_rx_worker_lock(io->tunnel.rx_worker);io->tunnel.udp_rx.drained=true;nc_rx_worker_unlock(io->tunnel.rx_worker);
+        }
+        const uint8_t *public_wire=wire.data;
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && !memcmp(public_wire,packets[i],sizes[i]));
+        calls=nc_test_journal_count;
+        NC_ASSERT(nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && count==2-i && nc_test_journal_count==calls);
+    }
+    NC_ASSERT(nc_udp_rx_idle(&io->tunnel) && nc_udp_reader_stop(&io->tunnel)==NC_OK);
+    nc_test_receive_hook(NULL);nc_linux_close(io);
+    NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+}
+static void udp_rx_thread_cheap_icmp_and_fatal_rebind_with_sender(void) {
+    const int errors[]={ECONNREFUSED,EHOSTUNREACH,ENETUNREACH,EIO};
+    for (unsigned i=0;i<sizeof errors/sizeof errors[0];++i) {
+        nc_settings cfg;nc_netplan plan;nc_linux *io=thread_rx_open(&cfg,&plan);
+        sigset_t old;thread_rx_block_signals(&old);
+        /* Create/start a real idle sender with GSO on the same borrowed fd.
+         * No queued TX reaches its network syscall while the RX fixture runs. */
+        NC_ASSERT(!nc_udp_sender_create(true,&io->udp_sender));
+        NC_ASSERT(!nc_udp_sender_set_cheap(io->udp_sender,true));
+        io->udp_sender_mode=NC_UDP_SENDER_THREAD;
+        NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->tunnel.udp,true,io->tunnel.udp_endpoint));
+        nc_test_syscall_fail("read",errors[i],1);thread_rx_start(io,1);thread_rx_wait(io,0);
+        NC_ASSERT(!nc_udp_rx_idle(&io->tunnel) && io->tunnel.udp_rx_icmp_errors==(i<3) && !io->tunnel.udp_icmp_errors);
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==(i<3 ? NC_AGAIN : NC_SYS));
+        if (i==3) NC_ASSERT(nc_udp_reader_error(&io->tunnel)==EIO);
+        nc_test_syscall_fail(NULL,0,0);int previous=io->tunnel.udp;uint64_t generation=io->tunnel.generation;
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=previous && io->tunnel.generation==generation+1);
+        NC_ASSERT(!nc_rx_worker_joined(io->tunnel.rx_worker) && !nc_udp_sender_joined(io->udp_sender) &&
+            !nc_udp_reader_error(&io->tunnel) && !nc_udp_sender_error(io->udp_sender));
+        NC_ASSERT(fcntl(previous,F_GETFD)<0 && errno==EBADF && !nc_udp_rx_idle(&io->tunnel));
+        nc_linux_close(io);nc_test_receive_hook(NULL);
+        NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+    }
+}
+static void udp_rx_thread_rebind_revokes_lease_before_fd_recycling(void) {
+    nc_settings cfg;nc_netplan plan;nc_linux *io=thread_rx_open(&cfg,&plan);
+    sigset_t old;thread_rx_block_signals(&old);
+    NC_ASSERT(!nc_udp_sender_create(true,&io->udp_sender));
+    io->udp_sender_mode=NC_UDP_SENDER_THREAD;
+    NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->tunnel.udp,true,io->tunnel.udp_endpoint));
+    uint8_t packet[3]={0x51,0x52,0x53};nc_test_rx((nc_span){packet,sizeof packet},cfg.endpoint,0);
+    thread_rx_start(io,2);thread_rx_wait(io,1);
+    nc_span wire;nc_endpoint from;nc_udp_lease stale;
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&stale)==NC_OK && !memcmp(wire.data,packet,sizeof packet));
+    memset(io->tunnel.tun_pending,0xa5,28);io->tunnel.tun_pending_len=28;
+    int previous=io->tunnel.udp;uint64_t generation=io->tunnel.generation;
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=previous && io->tunnel.generation==generation+1);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&stale)==NC_INVALID && !io->tunnel.udp_rx.lease.owner && !io->tunnel.udp_rx.used);
+    NC_ASSERT(!memcmp(wire.data,packet,sizeof packet)); /* Public ciphertext retained. */
+    NC_ASSERT(!io->tunnel.tun_pending_len);zero_bytes(io->tunnel.tun_pending,28);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp==previous && io->tunnel.generation==generation+2);
+    NC_ASSERT(!nc_rx_worker_joined(io->tunnel.rx_worker) && !nc_udp_sender_joined(io->udp_sender));
+    nc_linux_close(io);nc_test_receive_hook(NULL);
+    NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+}
+/* The callback pauses inside the read double, after journalling but before
+ * writing its reserved window. Main may then exercise the real owner API.
+ * A timeout also makes holding the arena mutex across read fail deterministically
+ * instead of deadlocking the test process. The legacy syscall fixture is only
+ * accessed by one side at a time throughout each rendezvous. */
+static struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    nc_linux *io;
+    unsigned block_at,first_windows,error_at;
+    int error;
+    bool blocked,resume,wait_stop;
+} rx_reserve_probe={.mutex=PTHREAD_MUTEX_INITIALIZER,.cond=PTHREAD_COND_INITIALIZER};
+static struct timespec rx_reserve_deadline(void) {
+    struct timespec deadline;NC_ASSERT(!clock_gettime(CLOCK_REALTIME,&deadline));
+    deadline.tv_sec+=5;return deadline;
+}
+static void rx_reserve_receive(void) {
+    thread_rx_receive();
+    unsigned call=atomic_load(&thread_rx_reads);
+    if (call==1) {
+        rx_reserve_probe.first_windows=rx_reserve_probe.io->tunnel.udp_rx.reader_reserve.windows;
+        if (!rx_reserve_probe.block_at) rx_reserve_probe.block_at=
+            rx_reserve_probe.io->tunnel.udp_syscall_cheap ? rx_reserve_probe.first_windows+1 : 2;
+    }
+    if (call==rx_reserve_probe.block_at) {
+        NC_ASSERT(!pthread_mutex_lock(&rx_reserve_probe.mutex));
+        rx_reserve_probe.blocked=true;NC_ASSERT(!pthread_cond_signal(&rx_reserve_probe.cond));
+        struct timespec deadline=rx_reserve_deadline();
+        if (rx_reserve_probe.wait_stop) {
+            NC_ASSERT(!pthread_mutex_unlock(&rx_reserve_probe.mutex));
+            while (!nc_rx_worker_stopping(rx_reserve_probe.io->tunnel.rx_worker)) {
+                struct timespec now;NC_ASSERT(!clock_gettime(CLOCK_REALTIME,&now));
+                NC_ASSERT(now.tv_sec<deadline.tv_sec || (now.tv_sec==deadline.tv_sec && now.tv_nsec<deadline.tv_nsec));
+                NC_ASSERT(poll(NULL,0,1)==0);
+            }
+        } else {
+            while (!rx_reserve_probe.resume)
+                NC_ASSERT(!pthread_cond_timedwait(&rx_reserve_probe.cond,&rx_reserve_probe.mutex,&deadline));
+            NC_ASSERT(!pthread_mutex_unlock(&rx_reserve_probe.mutex));
+        }
+    }
+    if (call==rx_reserve_probe.error_at) nc_test_syscall_fail("read",rx_reserve_probe.error,1);
+}
+static void rx_reserve_prepare(nc_linux *io,unsigned block_at,bool wait_stop,unsigned error_at,int error) {
+    rx_reserve_probe.io=io;rx_reserve_probe.block_at=block_at;rx_reserve_probe.first_windows=0;
+    rx_reserve_probe.error_at=error_at;rx_reserve_probe.error=error;
+    rx_reserve_probe.blocked=rx_reserve_probe.resume=false;rx_reserve_probe.wait_stop=wait_stop;
+    nc_test_receive_hook(rx_reserve_receive);
+}
+static void rx_reserve_wait(void) {
+    NC_ASSERT(!pthread_mutex_lock(&rx_reserve_probe.mutex));
+    struct timespec deadline=rx_reserve_deadline();
+    while (!rx_reserve_probe.blocked)
+        NC_ASSERT(!pthread_cond_timedwait(&rx_reserve_probe.cond,&rx_reserve_probe.mutex,&deadline));
+    NC_ASSERT(!pthread_mutex_unlock(&rx_reserve_probe.mutex));
+}
+static void rx_reserve_resume(void) {
+    NC_ASSERT(!pthread_mutex_lock(&rx_reserve_probe.mutex));
+    rx_reserve_probe.resume=true;NC_ASSERT(!pthread_cond_signal(&rx_reserve_probe.cond));
+    NC_ASSERT(!pthread_mutex_unlock(&rx_reserve_probe.mutex));
+}
+static void rx_reserve_finish(nc_linux *io,const sigset_t *old) {
+    NC_ASSERT(nc_udp_reader_stop(&io->tunnel)==NC_OK);nc_test_receive_hook(NULL);nc_test_syscall_fail(NULL,0,0);
+    nc_linux_close(io);rx_reserve_probe.io=NULL;
+    NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,old,NULL));
+}
+static void udp_rx_thread_owner_drains_fifo_while_read_reserve_is_hidden(void) {
+    for (unsigned mode=0;mode<3;++mode) {
+    nc_settings cfg;nc_netplan plan;nc_linux *io=thread_rx_open_mode(&cfg,&plan,mode==0,
+        mode==2 ? NC_UDP_RX_SPLIT2K : NC_UDP_RX_COMPACT);
+    unsigned total=(mode==2 ? NC_LINUX_RX_LARGE : NC_LINUX_RX_BATCH)+3;
+    sigset_t old;thread_rx_block_signals(&old);
+    uint8_t packets[NC_LINUX_RX_BATCH+3][3];
+    for (unsigned i=0;i<total;++i) {
+        memset(packets[i],0x31+(int)i,sizeof packets[i]);
+        nc_test_rx((nc_span){packets[i],sizeof packets[i]},cfg.endpoint,0);
+    }
+    rx_reserve_prepare(io,0,false,0,0);
+    thread_rx_start(io,mode==0 ? total+1 : 2);rx_reserve_wait();
+    /* Acquiring here proves the mutex is free inside the paused read double.
+     * Only the completed prefix is visible; even its final release must keep
+     * the new reserve's bytes owned and its FIFO position intact. */
+    nc_rx_worker_lock(io->tunnel.rx_worker);
+    unsigned prefix=io->tunnel.udp_rx.count-io->tunnel.udp_rx.next;
+    NC_ASSERT(prefix==rx_reserve_probe.first_windows && prefix && io->tunnel.udp_rx.reader_reserve.windows);
+    NC_ASSERT(!nc_rx_worker_capacity_locked(io->tunnel.rx_worker));
+    unsigned reserved_first=io->tunnel.udp_rx.reader_reserve.first;
+    NC_ASSERT(io->tunnel.udp_rx.count%NC_LINUX_RX_RECORDS==reserved_first);
+    nc_rx_worker_unlock(io->tunnel.rx_worker);
+    for (unsigned i=0;i<prefix;++i) {
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==sizeof packets[i]);
+        NC_ASSERT(!memcmp(wire.data,packets[i],sizeof packets[i]) && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+    }
+    nc_span wire;nc_endpoint from;nc_udp_lease lease;
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN && !lease.owner && !wire.data);
+    NC_ASSERT(!nc_udp_retained(&io->tunnel) && !nc_udp_buffered(&io->tunnel));
+    nc_rx_worker_lock(io->tunnel.rx_worker);
+    NC_ASSERT(io->tunnel.udp_rx.reader_reserve.windows &&
+        (mode==2 ? io->tunnel.udp_rx.large_used_mask!=0 : io->tunnel.udp_rx.used!=0) && io->tunnel.udp_rx.next==io->tunnel.udp_rx.count);
+    NC_ASSERT(io->tunnel.udp_rx_reader_published==prefix);
+    nc_rx_worker_unlock(io->tunnel.rx_worker);
+    rx_reserve_resume();thread_rx_wait(io,total-prefix);
+    for (unsigned i=prefix;i<total;++i) {
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==sizeof packets[i]);
+        NC_ASSERT(!memcmp(wire.data,packets[i],sizeof packets[i]) && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+    }
+    nc_rx_worker_lock(io->tunnel.rx_worker);
+    NC_ASSERT(!io->tunnel.udp_rx.reader_reserve.windows && !io->tunnel.udp_rx.used && !io->tunnel.udp_rx.head && !io->tunnel.udp_rx.tail);
+    NC_ASSERT(io->tunnel.udp_rx_reader_batches>=2 && io->tunnel.udp_rx_reader_reserved>=total && io->tunnel.udp_rx_reader_published==total);
+    nc_rx_worker_unlock(io->tunnel.rx_worker);
+    rx_reserve_finish(io,&old);
+    }
+}
+static void udp_rx_thread_stop_and_rebind_cancel_open_reserve(void) {
+    for (unsigned mode=0;mode<3;++mode) for (unsigned rebind=0;rebind<2;++rebind) {
+        nc_settings cfg;nc_netplan plan;nc_linux *io=thread_rx_open_mode(&cfg,&plan,mode==0,
+            mode==2 ? NC_UDP_RX_SPLIT2K : NC_UDP_RX_COMPACT);
+        sigset_t old;thread_rx_block_signals(&old);
+        uint8_t packet[3]={0x71,0x72,0x73};nc_test_rx((nc_span){packet,sizeof packet},cfg.endpoint,0);
+        rx_reserve_prepare(io,1,true,0,0);thread_rx_start(io,mode==0 ? 2 : 1);rx_reserve_wait();
+        int previous=io->tunnel.udp;uint64_t generation=io->tunnel.generation;
+        nc_rx_worker_lock(io->tunnel.rx_worker);
+        unsigned first=io->tunnel.udp_rx.reader_reserve.first,windows=io->tunnel.udp_rx.reader_reserve.windows;
+        NC_ASSERT(windows && (mode==2 ? io->tunnel.udp_rx.large_used_mask!=0 : io->tunnel.udp_rx.used!=0) && !io->tunnel.udp_rx.count && io->tunnel.udp_rx.reader_reserve.generation==generation);
+        nc_rx_worker_unlock(io->tunnel.rx_worker);
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN && !lease.owner);
+        NC_ASSERT((rebind ? nc_udp_rebind(io,&io->tunnel) : nc_udp_reader_stop(&io->tunnel))==NC_OK);
+        nc_rx_worker_lock(io->tunnel.rx_worker);
+        NC_ASSERT(!io->tunnel.udp_rx.reader_reserve.windows && !io->tunnel.udp_rx.used && !io->tunnel.udp_rx.large_used_mask && !io->tunnel.udp_rx.lease.owner &&
+            io->tunnel.udp_rx.next==io->tunnel.udp_rx.count && !io->tunnel.udp_rx_reader_published);
+        NC_ASSERT(io->tunnel.generation==generation+rebind && (rebind ? io->tunnel.udp!=previous : io->tunnel.udp==previous));
+        for (unsigned j=0;j<windows;++j) {
+            unsigned i=first+j;const struct mmsghdr *m=&io->tunnel.udp_rx.messages[i];
+            NC_ASSERT(!m->msg_len && !m->msg_hdr.msg_flags && !m->msg_hdr.msg_namelen && !m->msg_hdr.msg_controllen &&
+                !io->tunnel.udp_rx.offset[i] && !io->tunnel.udp_rx.start[i] && !io->tunnel.udp_rx.reserved[i]);
+        }
+        nc_rx_worker_unlock(io->tunnel.rx_worker);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN && !lease.owner);
+        rx_reserve_finish(io,&old);
+    }
+}
+static void udp_rx_thread_mid_reserve_error_publishes_fifo_before_error(void) {
+    const int errors[]={EIO,EINTR,ECONNREFUSED};
+    for (unsigned e=0;e<sizeof errors/sizeof errors[0];++e) {
+        nc_settings cfg;nc_netplan plan;nc_linux *io=thread_rx_open(&cfg,&plan);
+        sigset_t old;thread_rx_block_signals(&old);
+        uint8_t packets[2][3]={{0x41,0x42,0x43},{0x51,0x52,0x53}};
+        for (unsigned i=0;i<2;++i) nc_test_rx((nc_span){packets[i],sizeof packets[i]},cfg.endpoint,0);
+        rx_reserve_prepare(io,3,false,3,errors[e]);thread_rx_start(io,3);rx_reserve_wait();
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        NC_ASSERT(!nc_udp_reader_error(&io->tunnel) && nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN && !lease.owner);
+        nc_rx_worker_lock(io->tunnel.rx_worker);
+        NC_ASSERT(io->tunnel.udp_rx.reader_reserve.windows && !io->tunnel.udp_rx_reader_published && !io->tunnel.udp_rx.count);
+        nc_rx_worker_unlock(io->tunnel.rx_worker);
+        rx_reserve_resume();thread_rx_wait(io,2);
+        NC_ASSERT(nc_udp_reader_error(&io->tunnel)==(e==0 ? EIO : 0));
+        for (unsigned i=0;i<2;++i) {
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==sizeof packets[i]);
+            NC_ASSERT(!memcmp(wire.data,packets[i],sizeof packets[i]) && nc_udp_release(&io->tunnel,&lease)==NC_OK);
+        }
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==(e==0 ? NC_SYS : NC_AGAIN));
+        NC_ASSERT(io->tunnel.udp_rx_reader_published==2 && io->tunnel.udp_rx_calls==3 && !io->tunnel.udp_rx.used);
+        if (e==0) NC_ASSERT(errno==EIO);
+        if (e==2) NC_ASSERT(io->tunnel.udp_rx_icmp_errors==1 && !io->tunnel.udp_icmp_errors);
+        rx_reserve_finish(io,&old);
+    }
+}
+#if !defined(NC_PIPELINE_PROFILE) && !defined(NC_MATCHED_WINDOW_DIAG) && !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+static void udp_rx_thread_run_starts_and_joins_writers_and_sender(void) {
+    for (unsigned writers=1;writers<=2;++writers) {
+        nc_test_linux_reset();nc_test_rx_reader_events(true);nc_settings cfg;nc_netplan plan;settings(&cfg,&plan);
+        plan.udp_connect=plan.udp_syscall_cheap=plan.disable_udp_service_diagnostics=true;
+        plan.udp_rx_reader=NC_UDP_RX_THREAD;plan.udp_sender_mode=NC_UDP_SENDER_THREAD;plan.udp_gso=true;
+        plan.tun_writer_mode=NC_TUN_WRITER_THREAD;plan.tun_writers=writers;plan.tun_writer_resume=8;
+        plan.tun_writer_overflow=NC_TUN_OVERFLOW_INLINE;plan.tun_writer_idle_inline=1500;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&cfg,&plan,&io)==NC_OK && io);
+        /* Synthetic adapter descriptors occupy 10..255 independently of the
+         * process fd table. Keep both real pipe ends outside that range, so
+         * dup2 below cannot replace one end and create two FILE owners of it. */
+        int original[2],pipes[2];NC_ASSERT(!pipe2(original,O_NONBLOCK|O_CLOEXEC));
+        for (unsigned i=0;i<2;++i) {
+            pipes[i]=fcntl(original[i],F_DUPFD_CLOEXEC,256);NC_ASSERT(pipes[i]>=256);
+            NC_ASSERT(!syscall(SYS_close,original[i]));
+        }
+        FILE *read_end=fdopen(pipes[0],"r"),*write_end=fdopen(pipes[1],"w");NC_ASSERT(read_end && write_end);
+        NC_ASSERT(dup2(pipes[1],io->tun)==io->tun);FILE *tun=fdopen(io->tun,"w");NC_ASSERT(tun);
+        /* Startup integration must not let the legacy owner syscall journal
+         * race a producer receive. The real reader sleeps on control only. */
+        io->tunnel.udp_rx.used=sizeof io->tunnel.udp_rx.data;
+        nc_crypto *crypto=NULL;nc_engine *engine=NULL;
+        NC_ASSERT(nc_crypto_new(&crypto)==NC_OK && nc_engine_new(crypto,&cfg,(nc_time){1000,1700000000,0},&engine)==NC_OK);
+        sigset_t old;thread_rx_block_signals(&old);nc_test_poll_script(0,NULL);
+        char log[NC_TEST_LOOP_LOG_CAP(32768)];NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
+        NC_ASSERT(io->tunnel.rx_worker && nc_rx_worker_joined(io->tunnel.rx_worker) && nc_tun_writer_joined(io->tun_writer) &&
+            nc_tun_writer_joined(io->tun_writer2) && nc_udp_sender_joined(io->udp_sender));
+        NC_ASSERT(nc_test_calls("pthread_create")==writers+2 && !nc_test_calls("udp-read") && !nc_test_calls("recvmmsg"));
+        NC_ASSERT(strstr(log," udp_rx_reader_batches=0") && strstr(log," udp_rx_reader_reserved=0") &&
+            strstr(log," udp_rx_reader_published=0") && strstr(log," udp_rx_reader_lock_waits="));
+        for (const char *line=log;*line;) {
+            const char *end=strchr(line,'\n');NC_ASSERT(end);
+            if (!strncmp(line,"io_diag ",8)) NC_ASSERT(end-line<960);
+            line=end+1;
+        }
+        NC_ASSERT(!strstr(log,"field=UDP_reader_start") && !strstr(log,"field=TUN_writer_start") && !strstr(log,"field=UDP_sender_start"));
+        nc_engine_free(engine);nc_crypto_free(crypto);nc_linux_close(io);
+        NC_ASSERT(!fclose(tun) && !fclose(write_end) && !fclose(read_end));
+        NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+    }
+}
+#endif
+static nc_linux *rx_ring_open(nc_settings *s,unsigned frames) {
+    nc_netplan p;settings(s,&p);p.udp_connect=p.udp_syscall_cheap=true;
+    p.disable_udp_service_diagnostics=true;p.udp_rx_ring_frames=frames;
+    nc_linux *io=NULL;NC_ASSERT(nc_linux_open(s,&p,&io)==NC_OK && io);return io;
+}
+static void rx_ring_put16(uint8_t *p,unsigned value) {p[0]=(uint8_t)(value>>8);p[1]=(uint8_t)value;}
+static void rx_ring_ip_checksum(uint8_t *ip) {
+    ip[10]=ip[11]=0;unsigned sum=0;
+    for(unsigned i=0;i<20;i+=2)sum+=((unsigned)ip[i]<<8)|ip[i+1];
+    while(sum>>16)sum=(sum&65535)+(sum>>16);
+    rx_ring_put16(ip+10,(~sum)&65535);
+}
+static nc_span rx_ring_ethernet(nc_linux *io,uint8_t bytes[2048],nc_span payload) {
+    size_t length=ETH_HLEN+20+8+payload.len;NC_ASSERT(length<=2048);memset(bytes,0,length);
+    rx_ring_put16(bytes+12,ETH_P_IP);uint8_t *ip=bytes+ETH_HLEN;ip[0]=0x45;ip[8]=64;ip[9]=17;
+    rx_ring_put16(ip+2,(unsigned)(20+8+payload.len));memcpy(ip+12,io->tunnel.udp_endpoint.ipv4,4);
+    memcpy(ip+16,io->tunnel.udp_rx_ring.local,4);rx_ring_ip_checksum(ip);
+    uint8_t *udp=ip+20;rx_ring_put16(udp,io->tunnel.udp_endpoint.port);rx_ring_put16(udp+2,io->tunnel.bound_port);
+    rx_ring_put16(udp+4,(unsigned)(8+payload.len));if(payload.len)memcpy(udp+8,payload.data,payload.len);
+    return (nc_span){bytes,length};
+}
+static void rx_ring_udp_checksum(uint8_t *ethernet,size_t length) {
+    uint8_t *ip=ethernet+ETH_HLEN,*udp=ip+20;size_t bytes=length-ETH_HLEN-20;
+    udp[6]=udp[7]=0;unsigned sum=17+(unsigned)bytes;
+    for(unsigned i=12;i<20;i+=2)sum+=((unsigned)ip[i]<<8)|ip[i+1];
+    for(size_t i=0;i<bytes;i+=2)sum+=((unsigned)udp[i]<<8)|(i+1<bytes ? udp[i+1] : 0);
+    while(sum>>16)sum=(sum&65535)+(sum>>16);
+    unsigned checksum=(~sum)&65535;rx_ring_put16(udp+6,checksum ? checksum : 65535);
+}
+/* Full staging leaves socket state unknown even when only the final lease
+ * remains. Neither the probe nor its GRO/ring variants may perform I/O. */
+static void udp_rx_idle_requires_drained_socket_after_full_batch(void) {
+    for(unsigned cheap=0;cheap<2;++cheap) {
+        nc_test_linux_reset();nc_settings settings;nc_linux *io=cheap ? cheap_open(&settings) : opened(&settings);
+        uint8_t bytes[3]={1,2,3};NC_ASSERT(!nc_udp_rx_idle(&io->tunnel));
+        for(unsigned i=0;i<NC_LINUX_RX_RECORDS;++i)nc_test_rx((nc_span){bytes,sizeof bytes},settings.endpoint,0);
+        nc_udp_refill(io,&io->tunnel);NC_ASSERT(io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==NC_LINUX_RX_RECORDS && !nc_test_rx_available());
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        for(unsigned i=0;i<NC_LINUX_RX_RECORDS-1;++i) {
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && !nc_udp_rx_idle(&io->tunnel));
+            NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);
+        }
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK);
+        size_t calls=nc_test_journal_count;NC_ASSERT(!nc_udp_rx_idle(&io->tunnel) && nc_test_journal_count==calls);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && !nc_udp_rx_idle(&io->tunnel));
+        nc_udp_refill(io,&io->tunnel);calls=nc_test_journal_count;NC_ASSERT(nc_udp_rx_idle(&io->tunnel) && nc_test_journal_count==calls);
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && !nc_udp_rx_idle(&io->tunnel));
+        nc_test_rx((nc_span){bytes,sizeof bytes},settings.endpoint,0);nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && nc_udp_rx_idle(&io->tunnel));
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_udp_rx_idle(&io->tunnel));
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void udp_rx_idle_cheap_short_errors_and_gro_remainder(void) {
+    const int errors[]={EAGAIN,EINTR,ECONNREFUSED,EIO};
+    for(unsigned i=0;i<sizeof errors/sizeof errors[0];++i) {
+        nc_test_linux_reset();nc_settings settings;nc_linux *io=cheap_open(&settings);uint8_t bytes[3]={1,2,3};
+        nc_test_rx((nc_span){bytes,sizeof bytes},settings.endpoint,0);nc_test_syscall_fail("read",errors[i],2);nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(nc_test_calls("udp-read")==2 && io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==1);
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK);
+        size_t calls=nc_test_journal_count;NC_ASSERT(nc_udp_rx_idle(&io->tunnel)==(i==0) && nc_test_journal_count==calls);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_udp_rx_idle(&io->tunnel)==(i==0));
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+    nc_test_linux_reset();nc_settings settings;nc_linux *io=opened(&settings);uint8_t aggregate[6]={1,2,3,4,5,6};
+    nc_test_rx((nc_span){aggregate,sizeof aggregate},settings.endpoint,0);gro_control(3);nc_udp_refill(io,&io->tunnel);
+    nc_span wire;nc_endpoint from;nc_udp_lease lease;
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==3 && !nc_udp_rx_idle(&io->tunnel));
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && !nc_udp_rx_idle(&io->tunnel));
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==3 && nc_udp_rx_idle(&io->tunnel));
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_udp_rx_idle(&io->tunnel));
+    nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+}
+static void udp_rx_short_batch_counts_gro_segments_without_io(void) {
+    const unsigned segments[]={3,7,8};
+    for(unsigned test=0;test<3;++test) {
+        nc_test_linux_reset();nc_settings settings;nc_linux *io=opened(&settings);
+        uint8_t aggregate[24];for(unsigned i=0;i<sizeof aggregate;++i)aggregate[i]=(uint8_t)(i+1);
+        unsigned count=99,total=segments[test];
+        nc_test_rx((nc_span){aggregate,total*3},settings.endpoint,0);gro_control(3);nc_udp_refill(io,&io->tunnel);
+        size_t calls=nc_test_journal_count;
+        NC_ASSERT(!nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && nc_test_journal_count==calls);
+        nc_udp_refill(io,&io->tunnel);calls=nc_test_journal_count;
+        NC_ASSERT(nc_udp_rx_short_batch(io,&io->tunnel,8,&count)==(total<8) && nc_test_journal_count==calls);
+        if(total<8)NC_ASSERT(count==total);
+        for(unsigned i=0;i<total;++i) {
+            nc_span wire;nc_endpoint from;nc_udp_lease lease;
+            NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==3 && !memcmp(wire.data,aggregate+i*3,3));
+            calls=nc_test_journal_count;
+            NC_ASSERT(!nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && nc_test_journal_count==calls);
+            NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);calls=nc_test_journal_count;
+            NC_ASSERT(nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && count==total-i-1 && nc_test_journal_count==calls);
+        }
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void udp_rx_idle_ring_excludes_only_current_lease(void) {
+    nc_test_linux_reset();nc_settings settings;nc_linux *io=rx_ring_open(&settings,256);
+    uint8_t bytes[2048],payload[3]={1,2,3};nc_span frame=rx_ring_ethernet(io,bytes,(nc_span){payload,sizeof payload});
+    unsigned count=99;size_t before=nc_test_journal_count;
+    io->tunnel.udp_rx_ring.ready=false;NC_ASSERT(!nc_udp_rx_short_batch(io,&io->tunnel,8,&count));io->tunnel.udp_rx_ring.ready=true;
+    NC_ASSERT(nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && !count && nc_test_journal_count==before);
+    NC_ASSERT(nc_udp_rx_idle(&io->tunnel));nc_test_rx_ring_frame(0,frame,TP_STATUS_USER);
+    nc_test_rx_ring_frame(1,frame,TP_STATUS_USER);NC_ASSERT(!nc_udp_rx_idle(&io->tunnel));
+    before=nc_test_journal_count;
+    NC_ASSERT(nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && count==2 && !nc_udp_rx_short_batch(io,&io->tunnel,2,&count) && nc_test_journal_count==before);
+    nc_span wire;nc_endpoint from;nc_udp_lease lease;NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK);
+    size_t calls=nc_test_journal_count;NC_ASSERT(!nc_udp_rx_idle(&io->tunnel) && nc_test_journal_count==calls);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && !nc_udp_rx_idle(&io->tunnel));
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && nc_udp_rx_idle(&io->tunnel));
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_udp_rx_idle(&io->tunnel));
+    nc_udp_rx_ring_fail(&io->tunnel,"test",EIO);before=nc_test_journal_count;
+    NC_ASSERT(!nc_udp_rx_idle(&io->tunnel) && !nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && nc_test_journal_count==before);
+    nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !nc_test_rx_ring_mappings());
+}
+#if !defined(NC_PIPELINE_PROFILE) && !defined(NC_MATCHED_WINDOW_DIAG) && !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+static void tun_idle_inline_ring_backlog_preserves_tcp_order(void) {
+    const unsigned counts[]={1,3,7,8};
+    for(unsigned writers=1;writers<=2;++writers)for(unsigned batch=0;batch<4;++batch) {
+        unsigned count=counts[batch];bool inlined=count<8;
+        idle_rx_fixture f;idle_rx_open_mode(&f,writers,1500,true);NC_ASSERT(f.io->tunnel.udp_rx_ring.ready);
+        uint8_t packets[8][28],encrypted[1600],ethernet[2048];
+        for(unsigned i=0;i<count;++i) {
+            reserve_rx_packet(packets[i],6,71+i);NC_ASSERT(nc_engine_enqueue(f.sender,(nc_span){packets[i],28},f.now)==NC_OK);
+            nc_buf wire={encrypted,sizeof encrypted,0};nc_kind kind;
+            NC_ASSERT(nc_engine_next(f.sender,f.now,&wire,&kind)==NC_OK && kind==NC_TRANSPORT);nc_engine_sent(f.sender,NC_OK,f.now);
+            nc_span frame=rx_ring_ethernet(f.io,ethernet,(nc_span){encrypted,wire.len});nc_test_rx_ring_frame(i,frame,TP_STATUS_USER);
+        }
+        unsigned reads=nc_test_calls("udp-read"),polls=nc_test_calls("poll");
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==(inlined ? count : 0) &&
+            f.io->tun_idle_inline_packets==(inlined ? count : 0) && f.io->tun_idle_inline_backlog==!inlined &&
+            f.io->tun_idle_inline_batch_max==(inlined ? count : 0) &&
+            nc_test_calls("udp-read")==reads && nc_test_calls("poll")==polls && !f.io->tunnel.tun_pending_len);
+        for(unsigned i=0;i<count;++i)NC_ASSERT(nc_test_rx_ring_status(i)==TP_STATUS_KERNEL);
+        if(inlined) {
+            zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);
+            unsigned seen=0;for(size_t j=0;j<nc_test_journal_count;++j)if(!strcmp(nc_test_journal[j].name,"tun-write")) {
+                NC_ASSERT(seen<count && nc_test_journal[j].len==28 && !memcmp(nc_test_journal[j].data,packets[seen],28));++seen;
+            }
+            NC_ASSERT(seen==count);
+        } else {uint8_t actual[8][28];filled_bytes(f.io->ip,sizeof f.io->ip,0xa5);
+            idle_rx_drain(&f,0,(uint8_t *)actual,sizeof actual);NC_ASSERT(!memcmp(actual,packets,sizeof actual));}
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==(inlined ? 0u : count) && stats[0].delivered==stats[0].enqueued && !stats[1].enqueued && !nc_test_rx_ring_mappings());
+    }
+}
+static idle_rx_fixture *idle_ring_arrival_fixture;
+static uint8_t idle_ring_arrival_frames[8][2048];
+static size_t idle_ring_arrival_lengths[8];
+static bool idle_ring_arrived;
+static void idle_ring_arrive_after_first_inline(void *data,size_t len) {
+    if(idle_ring_arrived || data!=idle_ring_arrival_fixture->io->ip || len!=28 || nc_test_tun_writes()!=1)return;
+    idle_ring_arrived=true;
+    for(unsigned i=3;i<8;++i)
+        nc_test_rx_ring_frame(i,(nc_span){idle_ring_arrival_frames[i],idle_ring_arrival_lengths[i]},TP_STATUS_USER);
+}
+/* New frames belong to the next service. They cannot lengthen an already
+ * admitted short batch after its first packet has used owner delivery. */
+static void tun_idle_inline_ring_arrivals_wait_for_next_service(void) {
+    for(unsigned writers=1;writers<=2;++writers) {
+        idle_rx_fixture f;idle_rx_open_mode(&f,writers,1500,true);
+        uint8_t packets[8][28],encrypted[1600];
+        for(unsigned i=0;i<8;++i) {
+            reserve_rx_packet(packets[i],6,121+i);NC_ASSERT(nc_engine_enqueue(f.sender,(nc_span){packets[i],28},f.now)==NC_OK);
+            nc_buf wire={encrypted,sizeof encrypted,0};nc_kind kind;
+            NC_ASSERT(nc_engine_next(f.sender,f.now,&wire,&kind)==NC_OK && kind==NC_TRANSPORT);nc_engine_sent(f.sender,NC_OK,f.now);
+            nc_span frame=rx_ring_ethernet(f.io,idle_ring_arrival_frames[i],(nc_span){encrypted,wire.len});
+            idle_ring_arrival_lengths[i]=frame.len;if(i<3)nc_test_rx_ring_frame(i,frame,TP_STATUS_USER);
+        }
+        idle_ring_arrival_fixture=&f;idle_ring_arrived=false;nc_test_wipe_hook(idle_ring_arrive_after_first_inline);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK);nc_test_wipe_hook(NULL);
+        NC_ASSERT(idle_ring_arrived && nc_test_tun_writes()==1 && f.io->tun_idle_inline_packets==1 &&
+            f.io->tun_idle_inline_batch_max==3 && f.io->tun_idle_inline_backlog==1 && f.io->tun_idle_inline_deferred==1);
+        for(unsigned i=0;i<8;++i)NC_ASSERT(nc_test_rx_ring_status(i)==(i<3 ? TP_STATUS_KERNEL : TP_STATUS_USER));
+        zero_bytes(f.io->ip,28);filled_bytes(f.io->ip+28,sizeof f.io->ip-28,0xa5);
+        uint8_t queued[2][28];idle_rx_drain(&f,0,(uint8_t *)queued,sizeof queued);NC_ASSERT(!memcmp(queued,packets+1,sizeof queued));
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==6 &&
+            f.io->tun_idle_inline_packets==6 && f.io->tun_idle_inline_batch_max==5 && !f.io->tunnel.tun_pending_len);
+        unsigned seen=0;for(size_t j=0;j<nc_test_journal_count;++j)if(!strcmp(nc_test_journal[j].name,"tun-write")) {
+            unsigned packet=seen ? seen+2 : 0;
+            NC_ASSERT(seen<6 && nc_test_journal[j].len==28 && !memcmp(nc_test_journal[j].data,packets[packet],28));++seen;
+        }
+        NC_ASSERT(seen==6);for(unsigned i=0;i<8;++i)NC_ASSERT(nc_test_rx_ring_status(i)==TP_STATUS_KERNEL);
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==2 && stats[0].delivered==2 && !stats[1].enqueued && !nc_test_rx_ring_mappings());
+    }
+    idle_ring_arrival_fixture=NULL;
+}
+/* A frame arriving while an EINTR-retained owner packet waits must turn its
+ * retry into FIFO admission, preserving the TCP order and plaintext wipe. */
+static void tun_idle_inline_ring_arrival_before_retry_enters_fifo(void) {
+    for(unsigned writers=1;writers<=2;++writers) {
+        idle_rx_fixture f;idle_rx_open_mode(&f,writers,1500,true);
+        uint8_t packets[2][28],encrypted[1600],ethernet[2048];
+        for(unsigned i=0;i<2;++i) {
+            reserve_rx_packet(packets[i],6,81+i);NC_ASSERT(nc_engine_enqueue(f.sender,(nc_span){packets[i],28},f.now)==NC_OK);
+            nc_buf wire={encrypted,sizeof encrypted,0};nc_kind kind;
+            NC_ASSERT(nc_engine_next(f.sender,f.now,&wire,&kind)==NC_OK && kind==NC_TRANSPORT);nc_engine_sent(f.sender,NC_OK,f.now);
+            nc_span frame=rx_ring_ethernet(f.io,ethernet,(nc_span){encrypted,wire.len});nc_test_rx_ring_frame(i,frame,TP_STATUS_USER);
+            if(!i) {
+                nc_test_syscall_fail("write",EINTR,1);NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK);
+                NC_ASSERT(nc_test_tun_writes()==1 && f.io->tunnel.tun_pending_len==28 &&
+                    f.io->tunnel.tun_pending_target==NC_TUN_PENDING_INLINE && !f.io->tun_idle_inline_backlog);
+                nc_test_syscall_fail(NULL,0,0);
+            }
+        }
+        NC_ASSERT(nc_test_linux_retry_tun(f.io)==NC_OK && !f.io->tunnel.tun_pending_len &&
+            f.io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE && nc_test_tun_writes()==1 &&
+            f.io->tun_idle_inline_backlog==1 && f.io->tun_idle_inline_deferred==1 && !f.io->tun_idle_inline_packets);
+        zero_bytes(f.io->tunnel.tun_pending,28);zero_bytes(f.io->ip,28);
+        NC_ASSERT(nc_test_linux_receive_udp(f.io,f.receiver,f.now)==NC_OK && nc_test_tun_writes()==1 &&
+            f.io->tun_idle_inline_backlog==1 && !f.io->tunnel.tun_pending_len);
+        uint8_t actual[2][28];idle_rx_drain(&f,0,(uint8_t *)actual,sizeof actual);NC_ASSERT(!memcmp(actual,packets,sizeof actual));
+        nc_tun_writer_stats stats[2];idle_rx_close(&f,stats);
+        NC_ASSERT(stats[0].enqueued==2 && stats[0].delivered==2 && !stats[1].enqueued && !nc_test_rx_ring_mappings());
+    }
+}
+
+#endif
+static void udp_rx_ring_netplan_bounds_and_no_flag_resources(void) {
+    nc_test_linux_reset();nc_settings s;nc_linux *io=cheap_open(&s);
+    NC_ASSERT(!io->tunnel.udp_rx_ring.requested && nc_udp_rx_ring_poll_fd(&io->tunnel)==io->tunnel.udp &&
+        nc_udp_rx_ring_monitor_fd(&io->tunnel)==-1 && !nc_test_rx_ring_mappings() && !nc_test_rx_ring_udp_drop());
+    for(size_t i=0;i<nc_test_journal_count;++i)NC_ASSERT(strcmp(nc_test_journal[i].name,"socket") || nc_test_journal[i].arg!=AF_PACKET);
+    nc_crypto *crypto=NULL;nc_engine *engine=NULL;NC_ASSERT(nc_crypto_new(&crypto)==NC_OK &&
+        nc_engine_new(crypto,&s,(nc_time){1000,1700000000,0},&engine)==NC_OK);
+    nc_test_poll_script(0,NULL);char log[NC_TEST_LOOP_LOG_CAP(16384)];NC_ASSERT(!run_log(io,engine,log,sizeof log) && !strstr(log,"udp_rx_ring_"));
+    nc_engine_free(engine);nc_crypto_free(crypto);
+    nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    const unsigned invalid[]={1,128,255,257,4097,8192,UINT_MAX};
+    for(unsigned i=0;i<sizeof invalid/sizeof invalid[0];++i) {
+        nc_netplan p;settings(&s,&p);p.udp_connect=p.udp_syscall_cheap=true;p.udp_rx_ring_frames=invalid[i];
+        NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+    }
+    for(unsigned frames=256;frames<=4096;frames*=2) {
+        nc_netplan p;settings(&s,&p);p.udp_connect=p.udp_syscall_cheap=true;p.udp_rx_ring_frames=frames;
+        NC_ASSERT(nc_netplan_validate(&s,&p)==NC_OK);p.udp_connect=false;NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+        p.udp_connect=true;p.udp_syscall_cheap=false;NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+        p.udp_syscall_cheap=true;p.udp_rx_reader=NC_UDP_RX_THREAD;NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+        p.udp_rx_reader=NC_UDP_RX_INLINE;p.tun_writer_mode=NC_TUN_WRITER_UDP_PACKET8;NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+    }
+}
+static void udp_rx_ring_filter_is_narrow_and_precedes_bind(void) {
+    nc_test_linux_reset();nc_test_rx_ring_stale(true);nc_settings s;nc_linux *io=rx_ring_open(&s,256);
+    NC_ASSERT(io->tunnel.udp_rx_ring.ready && nc_test_rx_ring_mappings()==1 && nc_test_rx_ring_udp_drop() &&
+        nc_udp_rx_ring_poll_fd(&io->tunnel)==io->tunnel.udp_rx_ring.fd && nc_udp_rx_ring_monitor_fd(&io->tunnel)==io->tunnel.udp_rx_ring.monitor &&
+        nc_test_rx_ring_status(0)==TP_STATUS_KERNEL && !nc_udp_buffered(&io->tunnel));
+    size_t filter=SIZE_MAX,bound=SIZE_MAX,udp_filter=SIZE_MAX;
+    for(size_t i=0;i<nc_test_journal_count;++i) {
+        const char *name=nc_test_journal[i].name;
+        if(!strcmp(name,"ring-filter"))filter=i;
+        if(!strcmp(name,"ring-bind"))bound=i;
+        if(!strcmp(name,"udp-filter"))udp_filter=i;
+    }
+    NC_ASSERT(filter<bound && bound<udp_filter);
+    const uint8_t payload[]={1,2,3};uint8_t bytes[2048],changed[2048];
+    nc_span frame=rx_ring_ethernet(io,bytes,(nc_span){payload,sizeof payload});
+    NC_ASSERT(nc_test_rx_ring_filter(frame)>0);
+    const unsigned offsets[]={12,14,20,21,23,26,30,34,36};
+    for(unsigned i=0;i<sizeof offsets/sizeof offsets[0];++i) {
+        memcpy(changed,bytes,frame.len);changed[offsets[i]]^=offsets[i]==20 ? 0x20 : offsets[i]==14 ? 3 : 1;
+        NC_ASSERT(!nc_test_rx_ring_filter((nc_span){changed,frame.len}));
+    }
+    for(size_t length=0;length<38;++length)NC_ASSERT(!nc_test_rx_ring_filter((nc_span){bytes,length}));
+    nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !nc_test_rx_ring_mappings() && !nc_test_rx_ring_udp_drop());
+}
+static void udp_rx_ring_borrows_shared_memory_and_releases_once(void) {
+    nc_test_linux_reset();nc_settings s;nc_linux *io=rx_ring_open(&s,256);NC_ASSERT(io->tunnel.udp_rx_ring.ready);
+    const uint8_t payload[]={9,8,7,6};uint8_t bytes[2048];nc_span frame=rx_ring_ethernet(io,bytes,(nc_span){payload,sizeof payload});
+    struct tpacket2_hdr *h=nc_test_rx_ring_frame(0,frame,TP_STATUS_USER|TP_STATUS_LOSING);
+    size_t calls=nc_test_journal_count;nc_udp_refill(io,&io->tunnel);NC_ASSERT(nc_udp_buffered(&io->tunnel) && nc_udp_retained(&io->tunnel));
+    nc_span wire={0};nc_endpoint from={0};nc_udp_lease lease={0};
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==sizeof payload &&
+        wire.data==(uint8_t *)h+h->tp_mac+42 && !memcmp(wire.data,payload,sizeof payload));
+    NC_ASSERT(lease.ring && !memcmp(&from,&s.endpoint,sizeof from) && nc_test_rx_ring_status(0)&TP_STATUS_USER);
+    nc_udp_lease duplicate={0};nc_span other={0};NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&other,&from,&duplicate)==NC_INVALID);
+    nc_udp_refill(io,&io->tunnel);NC_ASSERT(nc_test_journal_count==calls && io->tunnel.udp_rx_ring.losing==1);
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_test_rx_ring_status(0)==TP_STATUS_KERNEL &&
+        !memcmp((uint8_t *)h+h->tp_mac+42,payload,sizeof payload) && nc_udp_release(&io->tunnel,&lease)==NC_INVALID);
+    NC_ASSERT(!nc_udp_buffered(&io->tunnel) && nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN && nc_test_journal_count==calls);
+    nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !nc_test_rx_ring_mappings());
+}
+static void udp_rx_ring_rejects_bad_lengths_and_restores_read(void) {
+    for(unsigned bad=0;bad<8;++bad) {
+        nc_test_linux_reset();nc_settings s;nc_linux *io=rx_ring_open(&s,256);NC_ASSERT(io->tunnel.udp_rx_ring.ready);
+        uint8_t bytes[2048],payload=3;nc_span frame=rx_ring_ethernet(io,bytes,(nc_span){&payload,1});
+        struct tpacket2_hdr *h=nc_test_rx_ring_frame(0,frame,TP_STATUS_USER);uint8_t *ip=(uint8_t *)h+h->tp_mac+14;
+        switch(bad) {
+        case 0:--h->tp_snaplen;break;
+        case 1:h->tp_mac=2040;break;
+        case 2:++h->tp_net;break;
+        case 3:rx_ring_put16(ip+2,27);rx_ring_ip_checksum(ip);break;
+        case 4:rx_ring_put16(ip+2,100);rx_ring_ip_checksum(ip);break;
+        case 5:rx_ring_put16(ip+24,8);break;
+        case 6:ip[10]^=1;break;
+        case 7:ip[6]=0x20;rx_ring_ip_checksum(ip);break;
+        }
+        nc_span wire={0};nc_endpoint from;nc_udp_lease lease={0};
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN && !io->tunnel.udp_rx_ring.ready &&
+            !strcmp(io->tunnel.udp_rx_ring.stage,"frame") && io->tunnel.udp_rx_ring.rejects==1 && !nc_test_rx_ring_udp_drop() &&
+            !nc_test_rx_ring_mappings() && nc_udp_rx_ring_poll_fd(&io->tunnel)==io->tunnel.udp);
+        nc_test_rx((nc_span){&payload,1},s.endpoint,0);
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==1 && *wire.data==payload && !lease.ring);
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK);nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void udp_rx_ring_nonzero_udp_checksums_are_checked(void) {
+    for(unsigned corrupt=0;corrupt<2;++corrupt) {
+        nc_test_linux_reset();nc_settings s;nc_linux *io=rx_ring_open(&s,256);NC_ASSERT(io->tunnel.udp_rx_ring.ready);
+        const uint8_t payload[]={0x31,0x72,0x43};uint8_t bytes[2048];
+        nc_span frame=rx_ring_ethernet(io,bytes,(nc_span){payload,sizeof payload});rx_ring_udp_checksum(bytes,frame.len);
+        NC_ASSERT(bytes[40] || bytes[41]);if(corrupt)bytes[frame.len-1]^=1;
+        nc_test_rx_ring_frame(0,frame,TP_STATUS_USER);nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==(corrupt ? NC_AGAIN : NC_OK));
+        if(corrupt)NC_ASSERT(!io->tunnel.udp_rx_ring.ready && io->tunnel.udp_rx_ring.rejects==1 && !nc_test_rx_ring_udp_drop());
+        else {
+            NC_ASSERT(io->tunnel.udp_rx_ring.ready && wire.len==sizeof payload && !memcmp(wire.data,payload,sizeof payload));
+            NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_test_rx_ring_status(0)==TP_STATUS_KERNEL);
+        }
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !nc_test_rx_ring_mappings());
+    }
+}
+static void udp_rx_ring_discards_prequeued_udp_and_setup_frames(void) {
+    nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);const uint8_t payload[]={4,5,6};
+    nc_test_rx((nc_span){payload,sizeof payload},s.endpoint,0);nc_test_rx_ring_stale(true);
+    nc_linux *io=rx_ring_open(&s,256);NC_ASSERT(io->tunnel.udp_rx_ring.ready && !nc_test_rx_available() &&
+        nc_test_calls("udp-read")==2 && nc_test_rx_ring_status(0)==TP_STATUS_KERNEL && !nc_udp_buffered(&io->tunnel));
+    nc_test_rx((nc_span){payload,sizeof payload},s.endpoint,0);NC_ASSERT(!nc_test_rx_available());
+    nc_span wire;nc_endpoint from;nc_udp_lease lease;NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN);
+    uint8_t bytes[2048];nc_span frame=rx_ring_ethernet(io,bytes,(nc_span){payload,sizeof payload});unsigned index=io->tunnel.udp_rx_ring.next;
+    nc_test_rx_ring_frame(index,frame,TP_STATUS_USER);
+    NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==sizeof payload && !memcmp(wire.data,payload,sizeof payload));
+    NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_test_rx_ring_status(index)==TP_STATUS_KERNEL &&
+        nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_AGAIN && nc_test_calls("udp-read")==2);
+    nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !nc_test_rx_ring_mappings());
+}
+static void udp_rx_ring_monitor_and_rebind_disable_ring(void) {
+    const unsigned types[]={RTM_NEWLINK,RTM_NEWADDR,RTM_NEWROUTE};
+    for(unsigned i=0;i<sizeof types/sizeof types[0];++i) {
+        nc_test_linux_reset();nc_settings s;nc_linux *io=rx_ring_open(&s,256);NC_ASSERT(io->tunnel.udp_rx_ring.ready);
+        nc_test_rx_ring_monitor(types[i]);nc_udp_rx_ring_check(io,&io->tunnel,POLLIN);
+        NC_ASSERT(!io->tunnel.udp_rx_ring.ready && !strcmp(io->tunnel.udp_rx_ring.stage,"monitor") &&
+            !nc_test_rx_ring_udp_drop() && !nc_test_rx_ring_mappings());
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+    nc_test_linux_reset();nc_settings s;nc_linux *io=rx_ring_open(&s,256);int old=io->tunnel.udp;
+    NC_ASSERT(io->tunnel.udp_rx_ring.ready && nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=old &&
+        !io->tunnel.udp_rx_ring.ready && !strcmp(io->tunnel.udp_rx_ring.stage,"rebind") && !nc_test_rx_ring_udp_drop());
+    nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !nc_test_rx_ring_mappings());
+}
+static void udp_rx_ring_setup_failures_report_once_and_leave_udp(void) {
+    struct {const char *name,*stage;unsigned occurrence;} faults[]={
+        {"getsockname","local",0},{"socket","socket",0},{"ring-filter","filter",1},
+        {"ring-version","version",1},{"ring-setup","ring",1},{"mmap","mmap",1},
+        {"socket","monitor_socket",0},{"ring-monitor-bind","monitor_bind",1},
+        {"ring-bind","bind",1},{"udp-filter","udp_filter",1},{"read","udp_drain",0},
+        {"sysconf","geometry",1},{"recvmsg","monitor",0}
+    };
+    nc_test_linux_reset();nc_settings s;nc_linux *baseline=rx_ring_open(&s,256);NC_ASSERT(baseline->tunnel.udp_rx_ring.ready);
+    unsigned sockets=0,names=0,reads=0,receives=0;bool packet=false;
+    for(size_t i=0;i<nc_test_journal_count;++i) {
+        const nc_test_call *r=&nc_test_journal[i];
+        if(!strcmp(r->name,"getsockname")) {++names;if(!packet)faults[0].occurrence=names;}
+        if(!strcmp(r->name,"socket")) {
+            ++sockets;if(r->arg==AF_PACKET) {packet=true;faults[1].occurrence=sockets;}
+            if(r->fd==baseline->tunnel.udp_rx_ring.monitor)faults[6].occurrence=sockets;
+        }
+        /* The read fault hook is reached only for UDP; sysctl reads merely
+         * enter the journal and do not advance its matching-call ordinal. */
+        if(!strcmp(r->name,"udp-read"))faults[10].occurrence=++reads;
+        if(!strcmp(r->name,"recvmsg")) {++receives;if(r->fd==baseline->tunnel.udp_rx_ring.monitor)faults[12].occurrence=receives;}
+    }
+    nc_linux_close(baseline);NC_ASSERT(!nc_test_open_fds());
+    for(unsigned i=0;i<sizeof faults/sizeof faults[0];++i) {
+        NC_ASSERT(faults[i].occurrence);nc_test_linux_reset();nc_test_syscall_fail(faults[i].name,EIO,faults[i].occurrence);
+        FILE *capture=tmpfile(),*saved=fdopen(dup(STDERR_FILENO),"w");NC_ASSERT(capture && saved);
+        NC_ASSERT(!fflush(stderr) && dup2(fileno(capture),STDERR_FILENO)>=0);
+        nc_linux *io=rx_ring_open(&s,256);nc_udp_rx_ring_fail(&io->tunnel,"duplicate",EINVAL);
+        NC_ASSERT(!fflush(stderr) && dup2(fileno(saved),STDERR_FILENO)>=0 && !fclose(saved));
+        rewind(capture);char log[960];size_t length=fread(log,1,sizeof log-1,capture);log[length]=0;
+        NC_ASSERT(feof(capture) && !fclose(capture));char expected[160];
+        int n=snprintf(expected,sizeof expected,"io_diag udp_rx_ring_ready=0 udp_rx_ring_stage=%s udp_rx_ring_errno=%d\n",faults[i].stage,EIO);
+        NC_ASSERT(n>0 && !strcmp(log,expected) && !io->tunnel.udp_rx_ring.ready && io->tunnel.udp_rx_ring.reported &&
+            !strcmp(io->tunnel.udp_rx_ring.stage,faults[i].stage) && !nc_test_rx_ring_mappings() && !nc_test_rx_ring_udp_drop());
+        nc_test_syscall_fail(NULL,0,0);uint8_t byte=7,copy[2];nc_buf out={copy,sizeof copy,0};nc_endpoint from;
+        nc_test_rx((nc_span){&byte,1},s.endpoint,0);NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && copy[0]==byte);
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void udp_rx_ring_restore_filter_failure_is_explicit(void) {
+    for(unsigned fatal=0;fatal<2;++fatal) {
+        nc_test_linux_reset();nc_settings s;nc_linux *io=rx_ring_open(&s,256);NC_ASSERT(io->tunnel.udp_rx_ring.ready);
+        nc_test_syscall_fail(fatal ? "setsockopt" : "udp-detach",EACCES,0);
+        nc_udp_rx_ring_fail(&io->tunnel,"monitor",ESTALE);
+        NC_ASSERT(!io->tunnel.udp_rx_ring.ready && io->tunnel.udp_rx_ring.fatal==(fatal!=0) &&
+            !strcmp(io->tunnel.udp_rx_ring.stage,fatal ? "udp_restore" : "monitor"));
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        if(fatal)NC_ASSERT(nc_test_rx_ring_udp_drop() && nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_SYS);
+        else NC_ASSERT(!nc_test_rx_ring_udp_drop() && nc_test_calls("udp-detach")==1 && nc_test_calls("udp-filter")==2);
+        nc_test_syscall_fail(NULL,0,0);nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !nc_test_rx_ring_mappings());
+    }
+}
+static void udp_rx_ring_loop_decrypts_once_and_polls_ring(void) {
+    nc_test_linux_reset();nc_crypto *c=NULL;nc_engine *a=NULL,*b=NULL;nc_settings sa,sb;
+    nc_time now={1000,1700000000,0};NC_ASSERT(nc_crypto_new(&c)==NC_OK);nc_test_pair(c,&sa,&sb,&a,&b,now);nc_test_exchange(a,b,now);
+    nc_netplan p={.route_count=1,.tun_routes={{4,{10,10,31,3},32}},.router_gateway4={4,{172,31,32,1}},
+        .disable_udp_service_diagnostics=true,.udp_connect=true,.udp_syscall_cheap=true,.udp_rx_ring_frames=256};
+    nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&sb,&p,&io)==NC_OK && io->tunnel.udp_rx_ring.ready);
+    uint8_t plain[24],encrypted[1600],ethernet[2048];nc_test_ip4(plain,true);plain[20]=0x67;
+    NC_ASSERT(nc_engine_enqueue(a,(nc_span){plain,sizeof plain},now)==NC_OK);nc_buf output={encrypted,sizeof encrypted,0};nc_kind kind;
+    NC_ASSERT(nc_engine_next(a,now,&output,&kind)==NC_OK && kind==NC_TRANSPORT);nc_engine_sent(a,NC_OK,now);
+    nc_span frame=rx_ring_ethernet(io,ethernet,(nc_span){encrypted,output.len});
+    nc_test_rx_ring_frame(0,frame,TP_STATUS_USER|TP_STATUS_LOSING);nc_test_rx((nc_span){encrypted,output.len},sb.endpoint,0);
+    NC_ASSERT(!nc_test_rx_available());unsigned reads=nc_test_calls("udp-read");nc_test_rx_ring_drops(7);nc_test_poll_script(2,NULL);
+    char log[NC_TEST_LOOP_LOG_CAP(16384)];NC_ASSERT(!run_log(io,b,log,sizeof log));
+    NC_ASSERT(nc_test_tun_writes()==1 && io->tunnel.udp_rx_messages==1 && nc_test_calls("udp-read")==reads &&
+        nc_test_rx_ring_status(0)==TP_STATUS_KERNEL && !memcmp((uint8_t *)io->tunnel.udp_rx_ring.memory+TPACKET_ALIGN(TPACKET2_HDRLEN)+42,encrypted,output.len));
+    NC_ASSERT(diagnostic(log,"udp_rx_ring_ready")==1 && diagnostic(log,"udp_rx_ring_frames")==256 &&
+        diagnostic(log,"udp_rx_ring_polls")>=1 && diagnostic(log,"udp_rx_ring_drops")==7 && diagnostic(log,"udp_rx_ring_losing")==1);
+    bool ring_poll=false;for(size_t i=0;i<nc_test_journal_count;++i) {
+        const nc_test_call *r=&nc_test_journal[i];
+        if(!strcmp(r->name,"poll") && r->fd==io->tunnel.udp_rx_ring.fd && (r->flags&POLLIN))ring_poll=true;
+        if(!strcmp(r->name,"tun-write"))NC_ASSERT(r->len==sizeof plain && !memcmp(r->data,plain,sizeof plain));
+    }
+    NC_ASSERT(ring_poll);for(const char *line=log;*line;) {const char *end=strchr(line,'\n');NC_ASSERT(end);if(!strncmp(line,"io_diag ",8))NC_ASSERT(end-line<960);line=end+1;}
+    nc_engine_free(a);nc_engine_free(b);nc_crypto_free(c);nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !nc_test_rx_ring_mappings());
 }
 static void cheap_read_datagrams_keep_bytes_endpoint_and_empty_control(void) {
     for (unsigned count=1;count<=3;count+=2) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=cheap_open(&s);
         uint8_t bytes[3]={11,22,33},out_bytes[8]; nc_buf out={out_bytes,sizeof out_bytes,0}; nc_endpoint from={0};
         for (unsigned i=0;i<count;++i) nc_test_rx((nc_span){bytes+i,1},s.endpoint,0);
-        nc_udp_refill(io);
-        NC_ASSERT(io->udp_rx.count-io->udp_rx.next==count && io->udp_rx_batches==1 &&
-            io->udp_rx_messages==count && io->udp_rx_max_batch==count && io->udp_rx_prefills==1);
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==count && io->tunnel.udp_rx_batches==1 &&
+            io->tunnel.udp_rx_messages==count && io->tunnel.udp_rx_max_batch==count && io->tunnel.udp_rx_prefills==1);
         NC_ASSERT(nc_test_calls("udp-read")==count+1 && !nc_test_calls("recvmmsg") && !nc_test_rx_available());
         for (unsigned i=0;i<count;++i) {
-            NC_ASSERT(io->udp_rx.messages[i].msg_len==1 && !io->udp_rx.messages[i].msg_hdr.msg_flags &&
-                !io->udp_rx.messages[i].msg_hdr.msg_controllen && !io->udp_rx.offset[i] &&
-                io->udp_rx.reserved[i]==64 && io->udp_rx.start[i]==i*64 &&
-                io->udp_rx.vectors[i].iov_base==io->udp_rx.data+i*64);
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && out_bytes[0]==bytes[i]);
+            NC_ASSERT(io->tunnel.udp_rx.messages[i].msg_len==1 && !io->tunnel.udp_rx.messages[i].msg_hdr.msg_flags &&
+                !io->tunnel.udp_rx.messages[i].msg_hdr.msg_controllen && !io->tunnel.udp_rx.offset[i] &&
+                io->tunnel.udp_rx.reserved[i]==64 && io->tunnel.udp_rx.start[i]==i*64 &&
+                io->tunnel.udp_rx.vectors[i].iov_base==io->tunnel.udp_rx.data+i*64);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && out_bytes[0]==bytes[i]);
             NC_ASSERT(from.port==s.endpoint.port && !memcmp(from.ipv4,s.endpoint.ipv4,4));
         }
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && nc_test_calls("udp-read")==count+1);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && nc_test_calls("udp-read")==count+1);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
+}
+/* The syscall journal captures actual read destinations. Merely repacking
+ * after fixed 64 KiB windows fails both address and live-byte checks. */
+static void cheap_reads_land_at_published_aligned_positions(void) {
+    nc_test_linux_reset(); nc_settings s; nc_linux *io=cheap_open(&s);
+    const size_t lengths[]={0,1,63,64,65,256,1200,65507,13,1200};
+    uint8_t source[65507]; memset(source,0x73,sizeof source);
+    for (size_t i=0;i<sizeof lengths/sizeof lengths[0];++i)
+        nc_test_rx((nc_span){source,lengths[i]},s.endpoint,0);
+    nc_udp_refill(io,&io->tunnel); size_t packed=0,read=0;
+    for (size_t j=0;j<nc_test_journal_count;++j) {
+        const nc_test_call *call=&nc_test_journal[j];
+        if (strcmp(call->name,"udp-read")) continue;
+        NC_ASSERT(call->len==NC_LINUX_AGGREGATE_MAX && call->buffer==io->tunnel.udp_rx.data+packed);
+        if (read==sizeof lengths/sizeof lengths[0]) continue; /* trailing EAGAIN */
+        NC_ASSERT(io->tunnel.udp_rx.vectors[read].iov_base==call->buffer && io->tunnel.udp_rx.start[read]==packed);
+        size_t reserved=(lengths[read]+63)&~(size_t)63;
+        NC_ASSERT(io->tunnel.udp_rx.reserved[read]==reserved && !(packed%64));
+        NC_ASSERT(!memcmp(io->tunnel.udp_rx.data+packed,source,lengths[read]));
+        packed+=reserved; ++read;
+    }
+    NC_ASSERT(read==sizeof lengths/sizeof lengths[0] && io->tunnel.udp_rx.used==packed &&
+        !io->tunnel.udp_rx.head && io->tunnel.udp_rx.tail==packed);
+    nc_linux_pending_clear(io); rx_arena_released(io); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
+}
+static void cheap_packed_reads_preserve_short_suffix_wrap_and_live_neighbours(void) {
+    nc_test_linux_reset(); nc_settings s; nc_linux *io=cheap_open(&s);
+    static uint8_t full[NC_LINUX_WIRE_MAX],received[NC_LINUX_WIRE_MAX];
+    memset(full,0x51,sizeof full); const uint8_t small[13]={0x32};
+    for (unsigned i=0;i<31;++i) nc_test_rx((nc_span){full,sizeof full},s.endpoint,0);
+    nc_test_rx((nc_span){small,sizeof small},s.endpoint,0); nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_rx.used==31*65536+64 && io->tunnel.udp_rx.tail==31*65536+64);
+    uint8_t *suffix=io->tunnel.udp_rx.data+io->tunnel.udp_rx.tail; memset(suffix,0xa5,65536-64);
+    unsigned calls=nc_test_calls("udp-read");
+    nc_test_rx((nc_span){small,sizeof small},s.endpoint,0);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("udp-read")==calls && nc_test_rx_available()==1);
+    nc_buf out={received,sizeof received,0}; nc_endpoint from;
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==sizeof full && !memcmp(received,full,sizeof full));
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(nc_test_calls("udp-read")==calls+1 && io->tunnel.udp_rx.start[32]==0 && io->tunnel.udp_rx.reserved[32]==65536);
+    NC_ASSERT(io->tunnel.udp_rx.used==31*65536+64 && io->tunnel.udp_rx.tail==64 && io->tunnel.udp_rx.head==65536);
+    const nc_test_call *last=NULL;
+    for (size_t j=0;j<nc_test_journal_count;++j)
+        if (!strcmp(nc_test_journal[j].name,"udp-read")) last=&nc_test_journal[j];
+    NC_ASSERT(last && last->buffer==io->tunnel.udp_rx.data);
+    for (unsigned i=1;i<31;++i)
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==sizeof full && !memcmp(received,full,sizeof full));
+    for (unsigned i=0;i<2;++i)
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==sizeof small && !memcmp(received,small,sizeof small));
+    for (size_t i=0;i<65536-64;++i) NC_ASSERT(suffix[i]==0xa5);
+    rx_arena_released(io); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void cheap_read_full_then_short_batch_stops_at_first_eagain(void) {
     for (unsigned count=32;count<=35;count+=3) {
         nc_test_linux_reset(); nc_settings s; nc_linux *io=cheap_open(&s);
         uint8_t bytes[35],received[2]; nc_buf out={received,sizeof received,0}; nc_endpoint from;
         for (unsigned i=0;i<count;++i) { bytes[i]=(uint8_t)(i+1); nc_test_rx((nc_span){bytes+i,1},s.endpoint,0); }
-        nc_udp_refill(io);
-        NC_ASSERT(io->udp_rx_messages==count && io->udp_rx_max_batch==32 && io->udp_rx_batches==(count==32 ? 1u : 2u));
-        NC_ASSERT(io->udp_rx_prefills==1 && io->udp_rx_max_prefill==count && nc_test_calls("udp-read")==count+1);
-        for (unsigned i=0;i<count;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && received[0]==bytes[i]);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && nc_test_calls("udp-read")==count+1);
+        nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(io->tunnel.udp_rx_messages==count && io->tunnel.udp_rx_max_batch==32 && io->tunnel.udp_rx_batches==(count==32 ? 1u : 2u));
+        NC_ASSERT(io->tunnel.udp_rx_prefills==1 && io->tunnel.udp_rx_max_prefill==count && nc_test_calls("udp-read")==count+1);
+        for (unsigned i=0;i<count;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==bytes[i]);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && nc_test_calls("udp-read")==count+1);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5512,17 +7806,17 @@ static void cheap_read_error_is_deferred_until_successful_records_are_consumed(v
         nc_test_linux_reset(); nc_settings s; nc_linux *io=cheap_open(&s);
         uint8_t bytes[3]={1,2,3},received[4]; nc_buf out={received,sizeof received,0}; nc_endpoint from;
         for (unsigned i=0;i<3;++i) nc_test_rx((nc_span){bytes+i,1},s.endpoint,0);
-        nc_test_syscall_fail("read",errors[e],successes+1); nc_udp_refill(io);
-        NC_ASSERT(io->udp_rx.count-io->udp_rx.next==successes && nc_test_rx_available()==3-successes &&
-            nc_test_calls("udp-read")==successes+1 && io->udp_rx_messages==successes);
+        nc_test_syscall_fail("read",errors[e],successes+1); nc_udp_refill(io,&io->tunnel);
+        NC_ASSERT(io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==successes && nc_test_rx_available()==3-successes &&
+            nc_test_calls("udp-read")==successes+1 && io->tunnel.udp_rx_messages==successes);
         bool icmp=errors[e]==ECONNREFUSED || errors[e]==EHOSTUNREACH || errors[e]==ENETUNREACH;
-        NC_ASSERT(io->udp_rx_icmp_errors==(unsigned)icmp && !io->udp_icmp_errors);
-        if (errors[e]==EIO) { nc_udp_refill(io); NC_ASSERT(nc_test_calls("udp-read")==successes+1); }
-        for (unsigned i=0;i<successes;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && received[0]==bytes[i]);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==(errors[e]==EIO ? NC_SYS : NC_AGAIN) && errno==errors[e] && !out.len);
+        NC_ASSERT(io->tunnel.udp_rx_icmp_errors==(unsigned)icmp && !io->tunnel.udp_icmp_errors);
+        if (errors[e]==EIO) { nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("udp-read")==successes+1); }
+        for (unsigned i=0;i<successes;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==bytes[i]);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==(errors[e]==EIO ? NC_SYS : NC_AGAIN) && errno==errors[e] && !out.len);
         NC_ASSERT(nc_test_calls("udp-read")==successes+1);
         nc_test_syscall_fail(NULL,0,0);
-        for (unsigned i=successes;i<3;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && received[0]==bytes[i]);
+        for (unsigned i=successes;i<3;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==bytes[i]);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5531,28 +7825,80 @@ static void cheap_read_zero_datagrams_are_dropped_without_ending_the_batch(void)
     uint8_t byte=7,received[4]; nc_buf out={received,sizeof received,0}; nc_endpoint from;
     nc_test_rx((nc_span){NULL,0},s.endpoint,0); nc_test_rx((nc_span){&byte,1},s.endpoint,0);
     nc_test_rx((nc_span){NULL,0},s.endpoint,0); nc_test_rx((nc_span){&byte,1},s.endpoint,0);
-    nc_udp_refill(io);
-    NC_ASSERT(io->udp_rx_messages==4 && io->udp_rx_max_batch==4 && nc_test_calls("udp-read")==5);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && received[0]==byte);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_DROP && !out.len);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && received[0]==byte);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && nc_test_calls("udp-read")==5);
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_rx_messages==4 && io->tunnel.udp_rx_max_batch==4 && nc_test_calls("udp-read")==5);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==byte);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==byte);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && nc_test_calls("udp-read")==5);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void cheap_read_full_record_ring_leaves_the_next_datagram_in_kernel(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=cheap_open(&s);
     uint8_t bytes[513],received[4]; nc_buf out={received,sizeof received,0}; nc_endpoint from;
     for (unsigned i=0;i<513;++i) { bytes[i]=(uint8_t)i; nc_test_rx((nc_span){bytes+i,1},s.endpoint,0); }
-    nc_udp_refill(io);
-    NC_ASSERT(io->udp_rx.count-io->udp_rx.next==512 && io->udp_rx_messages==512 && nc_test_rx_available()==1 &&
-        nc_test_calls("udp-read")==512 && io->udp_rx.used==512*64 && io->udp_rx.used<=sizeof io->udp_rx.data);
-    nc_udp_refill(io); NC_ASSERT(nc_test_calls("udp-read")==512);
-    for (unsigned i=0;i<512;++i) NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && received[0]==bytes[i]);
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==512 && io->tunnel.udp_rx_messages==512 && nc_test_rx_available()==1 &&
+        nc_test_calls("udp-read")==512 && io->tunnel.udp_rx.used==512*64 && io->tunnel.udp_rx.used<=sizeof io->tunnel.udp_rx.data);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("udp-read")==512);
+    for (unsigned i=0;i<512;++i) NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && received[0]==bytes[i]);
     /* Free capacity is explicitly refilled before consuming a trailing soft status. */
-    nc_udp_refill(io);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && received[0]==bytes[512] && !nc_test_rx_available());
-    NC_ASSERT(io->udp_rx.used<=sizeof io->udp_rx.data);
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && received[0]==bytes[512] && !nc_test_rx_available());
+    NC_ASSERT(io->tunnel.udp_rx.used<=sizeof io->tunnel.udp_rx.data);
+    nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
+}
+static void mmsg_syscall_batches_compact_without_gro_name_or_control(void) {
+    nc_test_linux_reset(); nc_settings s; nc_netplan p; settings(&s,&p);
+    p.udp_connect=true; p.udp_syscall_cheap=true; p.udp_syscall_mmsg=true;
+    nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io);
+    NC_ASSERT(io->tunnel.udp_syscall_cheap && io->tunnel.udp_syscall_mmsg &&
+        io->tunnel.udp_rx_mmsg_stride==NC_LINUX_RX_SMALL && !io->tunnel.gro.configured);
+    /* 35 datagrams: first recvmmsg takes 32, second takes 3 (short batch), zero udp-read calls. */
+    uint8_t payload[35][64],received[256]; nc_buf out={received,sizeof received,0}; nc_endpoint from;
+    for (unsigned i=0;i<35;++i) {
+        memset(payload[i],(int)(0x20+i),sizeof payload[i]);
+        nc_test_rx((nc_span){payload[i],sizeof payload[i]},s.endpoint,0);
+    }
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(nc_test_calls("recvmmsg")==2 && !nc_test_calls("udp-read"));
+    NC_ASSERT(io->tunnel.udp_rx_messages==35 && io->tunnel.udp_rx_max_batch==32 &&
+        io->tunnel.udp_rx_batches==2 && io->tunnel.udp_rx.drained);
+    for (unsigned i=0;i<35;++i) {
+        NC_ASSERT(io->tunnel.udp_rx.messages[i].msg_hdr.msg_name==NULL &&
+            io->tunnel.udp_rx.messages[i].msg_hdr.msg_control==NULL &&
+            io->tunnel.udp_rx.vectors[i].iov_len==NC_LINUX_RX_SMALL);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK &&
+            out.len==sizeof payload[i] && !memcmp(received,payload[i],out.len) &&
+            from.port==s.endpoint.port && !memcmp(from.ipv4,s.endpoint.ipv4,4));
+    }
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && !io->tunnel.udp_rx.used);
+    /* Oversized (>stride) datagram sets MSG_TRUNC and is dropped without affecting neighbour. */
+    uint8_t oversized[NC_LINUX_RX_SMALL+16]; memset(oversized,0x5a,sizeof oversized);
+    uint8_t good[12]="hello-mmsg!";
+    nc_test_rx((nc_span){oversized,sizeof oversized},s.endpoint,0);
+    nc_test_rx((nc_span){NULL,0},s.endpoint,0);
+    nc_test_rx((nc_span){good,sizeof good},s.endpoint,0);
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && io->tunnel.udp_gro_truncated==1);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==sizeof good &&
+        !memcmp(received,good,sizeof good));
+    /* Full 512-record ring leaves 513th packet in kernel and wraps cleanly. */
+    nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
+    nc_test_linux_reset(); io=NULL;
+    NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io);
+    uint8_t ring_b[513];
+    for (unsigned i=0;i<513;++i) { ring_b[i]=(uint8_t)i; nc_test_rx((nc_span){ring_b+i,1},s.endpoint,0); }
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_rx.count-io->tunnel.udp_rx.next==512 && nc_test_rx_available()==1 &&
+        io->tunnel.udp_rx.used==512u*NC_LINUX_RX_SMALL);
+    for (unsigned i=0;i<512;++i) {
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==ring_b[i]);
+    }
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==ring_b[512]);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void cheap_read_full_byte_arena_reuses_only_released_windows(void) {
@@ -5560,14 +7906,14 @@ static void cheap_read_full_byte_arena_reuses_only_released_windows(void) {
     static uint8_t bytes[NC_LINUX_WIRE_MAX],received[NC_LINUX_WIRE_MAX];
     nc_buf out={received,sizeof received,0}; nc_endpoint from;
     for (unsigned i=0;i<33;++i) { memset(bytes,(int)i+1,sizeof bytes); nc_test_rx((nc_span){bytes,sizeof bytes},s.endpoint,0); }
-    nc_udp_refill(io);
-    NC_ASSERT(io->udp_rx_messages==32 && io->udp_rx.used==sizeof io->udp_rx.data &&
+    nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(io->tunnel.udp_rx_messages==32 && io->tunnel.udp_rx.used==sizeof io->tunnel.udp_rx.data &&
         nc_test_calls("udp-read")==32 && nc_test_rx_available()==1);
-    nc_udp_refill(io); NC_ASSERT(nc_test_calls("udp-read")==32);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==sizeof received && received[0]==1 && received[sizeof received-1]==1);
-    nc_udp_refill(io); NC_ASSERT(nc_test_calls("udp-read")==33 && !nc_test_rx_available() && io->udp_rx.used==sizeof io->udp_rx.data);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("udp-read")==32);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==sizeof received && received[0]==1 && received[sizeof received-1]==1);
+    nc_udp_refill(io,&io->tunnel); NC_ASSERT(nc_test_calls("udp-read")==33 && !nc_test_rx_available() && io->tunnel.udp_rx.used==sizeof io->tunnel.udp_rx.data);
     for (unsigned i=1;i<33;++i) {
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==sizeof received);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==sizeof received);
         for (size_t j=0;j<out.len;++j) NC_ASSERT(received[j]==i+1);
     }
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
@@ -5575,10 +7921,10 @@ static void cheap_read_full_byte_arena_reuses_only_released_windows(void) {
 static void cheap_socket_has_no_gro_and_keeps_nonblocking_read_write_after_rebind(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=cheap_open(&s);
     uint8_t byte=9,received[4]; nc_buf out={received,sizeof received,0}; nc_endpoint from;
-    int old=io->udp;
-    nc_test_rx((nc_span){&byte,1},s.endpoint,0); nc_udp_refill(io);
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && io->udp!=old && io->udp_rx.next==io->udp_rx.count && !io->udp_rx.used);
-    NC_ASSERT(!io->gro.configured && !io->gro.readback_ok && !io->gro.readback);
+    int old=io->tunnel.udp;
+    nc_test_rx((nc_span){&byte,1},s.endpoint,0); nc_udp_refill(io,&io->tunnel);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=old && io->tunnel.udp_rx.next==io->tunnel.udp_rx.count && !io->tunnel.udp_rx.used);
+    NC_ASSERT(!io->tunnel.gro.configured && !io->tunnel.gro.readback_ok && !io->tunnel.gro.readback);
     unsigned sockets=0;
     for (size_t i=0;i<nc_test_journal_count;++i) {
         const nc_test_call *r=&nc_test_journal[i];
@@ -5590,38 +7936,38 @@ static void cheap_socket_has_no_gro_and_keeps_nonblocking_read_write_after_rebin
     }
     NC_ASSERT(sockets>=2 && nc_test_calls("connect")==2);
     nc_test_rx((nc_span){&byte,1},s.endpoint,0);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && received[0]==byte && !memcmp(&from,&s.endpoint,sizeof from));
-    NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){&byte,1})==NC_OK && nc_test_calls("udp-write")==1 && !nc_test_calls("send"));
-    NC_ASSERT(nc_test_journal[nc_test_journal_count-1].fd==io->udp);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && received[0]==byte && !memcmp(&from,&s.endpoint,sizeof from));
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){&byte,1})==NC_OK && nc_test_calls("udp-write")==1 && !nc_test_calls("send"));
+    NC_ASSERT(nc_test_journal[nc_test_journal_count-1].fd==io->tunnel.udp);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void cheap_write_matches_peer_and_preserves_send_error_contract(void) {
     nc_test_linux_reset(); nc_settings s; nc_linux *io=cheap_open(&s);
     uint8_t bytes[3]={1,2,3}; nc_span wire={bytes,sizeof bytes};
-    NC_ASSERT(nc_udp_send(io,s.endpoint,wire)==NC_OK && nc_test_calls("udp-write")==1 && !nc_test_calls("send"));
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,wire)==NC_OK && nc_test_calls("udp-write")==1 && !nc_test_calls("send"));
     const nc_test_call *r=&nc_test_journal[nc_test_journal_count-1];
     NC_ASSERT(r->len==wire.len && !memcmp(r->data,bytes,wire.len) && !memcmp(&r->endpoint,&s.endpoint,sizeof s.endpoint));
-    nc_endpoint to=s.endpoint; ++to.port; NC_ASSERT(nc_udp_send(io,to,wire)==NC_OK && nc_test_calls("sendto")==1);
-    to=s.endpoint; to.ipv4[3]^=1; NC_ASSERT(nc_udp_send(io,to,wire)==NC_OK && nc_test_calls("sendto")==2);
-    nc_test_send_short(false); NC_ASSERT(nc_udp_send(io,s.endpoint,wire)==NC_SYS);
+    nc_endpoint to=s.endpoint; ++to.port; NC_ASSERT(nc_udp_send(io,&io->tunnel,to,wire)==NC_OK && nc_test_calls("sendto")==1);
+    to=s.endpoint; to.ipv4[3]^=1; NC_ASSERT(nc_udp_send(io,&io->tunnel,to,wire)==NC_OK && nc_test_calls("sendto")==2);
+    nc_test_send_short(false); NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,wire)==NC_SYS);
     const int errors[]={EAGAIN,EINTR,ECONNREFUSED,EHOSTUNREACH,ENETUNREACH,EIO};
     for (unsigned i=0;i<sizeof errors/sizeof errors[0];++i) {
         nc_test_syscall_fail("write",errors[i],1);
         nc_status expected=errors[i]==EAGAIN || errors[i]==EINTR ? NC_AGAIN : errors[i]==EIO ? NC_SYS : NC_OK;
-        NC_ASSERT(nc_udp_send(io,s.endpoint,wire)==expected);
+        NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,wire)==expected);
     }
-    NC_ASSERT(io->udp_icmp_errors==3 && !io->udp_rx_icmp_errors && !nc_test_calls("send"));
-    nc_test_syscall_fail(NULL,0,0); io->udp_icmp_errors=UINT64_MAX;
-    nc_test_syscall_fail("write",ECONNREFUSED,1); NC_ASSERT(nc_udp_send(io,s.endpoint,wire)==NC_OK && io->udp_icmp_errors==UINT64_MAX);
+    NC_ASSERT(io->tunnel.udp_icmp_errors==3 && !io->tunnel.udp_rx_icmp_errors && !nc_test_calls("send"));
+    nc_test_syscall_fail(NULL,0,0); io->tunnel.udp_icmp_errors=UINT64_MAX;
+    nc_test_syscall_fail("write",ECONNREFUSED,1); NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,wire)==NC_OK && io->tunnel.udp_icmp_errors==UINT64_MAX);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void default_connected_udp_keeps_send_recvmmsg_and_gro(void) {
     nc_test_linux_reset(); nc_settings s; nc_netplan p; settings(&s,&p); p.udp_connect=true;
-    nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && !io->udp_syscall_cheap && io->gro.configured);
+    nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && !io->tunnel.udp_syscall_cheap && io->tunnel.gro.configured);
     uint8_t byte=1,received[2]; nc_buf out={received,sizeof received,0}; nc_endpoint from;
-    NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){&byte,1})==NC_OK);
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){&byte,1})==NC_OK);
     nc_test_rx((nc_span){&byte,1},s.endpoint,0);
-    NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && received[0]==byte);
+    NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==byte);
     NC_ASSERT(nc_test_calls("send")==1 && nc_test_calls("recvmmsg")==1 &&
         !nc_test_calls("udp-read") && !nc_test_calls("udp-write"));
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
@@ -5637,16 +7983,16 @@ static void udp_connect_default_keeps_syscall_sequence(void) {
     NC_ASSERT(start!=SIZE_MAX && start+sizeof expected/sizeof expected[0]<=nc_test_journal_count);
     for (unsigned i=0;i<sizeof expected/sizeof expected[0];++i) NC_ASSERT(!strcmp(nc_test_journal[start+i].name,expected[i]));
     NC_ASSERT(!nc_test_calls("connect") && !nc_test_calls("send") && !nc_test_affinity_snapshot(NULL,0));
-    uint8_t byte=7; NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){&byte,1})==NC_OK);
+    uint8_t byte=7; NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){&byte,1})==NC_OK);
     NC_ASSERT(!strcmp(nc_test_journal[nc_test_journal_count-1].name,"sendto"));
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && !nc_test_calls("connect"));
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && !nc_test_calls("connect"));
     for (size_t i=0;i<nc_test_journal_count;++i) NC_ASSERT(strcmp(nc_test_journal[i].name,"getsockopt") || nc_test_journal[i].arg!=SO_INCOMING_CPU);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void udp_connect_uses_configured_peer_and_reconnects_replacements(void) {
     nc_test_linux_reset(); nc_settings s; nc_netplan p; settings(&s,&p); p.udp_connect=true;
     nc_endpoint endpoint=s.endpoint; nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
-    NC_ASSERT(io->udp_connect && nc_test_calls("connect")==1);
+    NC_ASSERT(io->tunnel.udp_connect && nc_test_calls("connect")==1);
     size_t connection=SIZE_MAX;
     for (size_t i=0;i<nc_test_journal_count;++i) if (!strcmp(nc_test_journal[i].name,"connect")) {
         connection=i; NC_ASSERT(!memcmp(&nc_test_journal[i].endpoint,&endpoint,sizeof endpoint));
@@ -5656,17 +8002,17 @@ static void udp_connect_uses_configured_peer_and_reconnects_replacements(void) {
     /* The live socket owns its configuration snapshot. */
     s.endpoint=(nc_endpoint){{192,0,2,77},40001}; p.udp_connect=false;
     uint8_t bytes[3]={1,2,3}; nc_span data={bytes,sizeof bytes};
-    NC_ASSERT(nc_udp_send(io,endpoint,data)==NC_OK && nc_test_calls("send")==1);
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,endpoint,data)==NC_OK && nc_test_calls("send")==1);
     const nc_test_call *call=&nc_test_journal[nc_test_journal_count-1];
     NC_ASSERT(call->flags==MSG_DONTWAIT && call->len==data.len && !memcmp(call->data,bytes,data.len));
     nc_endpoint alternate=endpoint; alternate.port++;
-    NC_ASSERT(nc_udp_send(io,alternate,data)==NC_OK && nc_test_calls("sendto")==1);
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,alternate,data)==NC_OK && nc_test_calls("sendto")==1);
     alternate=endpoint; alternate.ipv4[3]^=1;
-    NC_ASSERT(nc_udp_send(io,alternate,data)==NC_OK && nc_test_calls("sendto")==2);
-    int old=io->udp; uint64_t generation=io->generation;
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && io->udp!=old && io->generation==generation+1 && nc_test_calls("connect")==2);
-    NC_ASSERT(nc_udp_send(io,endpoint,data)==NC_OK && nc_test_calls("send")==2);
-    call=&nc_test_journal[nc_test_journal_count-1]; NC_ASSERT(call->fd==io->udp && !memcmp(&call->endpoint,&endpoint,sizeof endpoint));
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,alternate,data)==NC_OK && nc_test_calls("sendto")==2);
+    int old=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=old && io->tunnel.generation==generation+1 && nc_test_calls("connect")==2);
+    NC_ASSERT(nc_udp_send(io,&io->tunnel,endpoint,data)==NC_OK && nc_test_calls("send")==2);
+    call=&nc_test_journal[nc_test_journal_count-1]; NC_ASSERT(call->fd==io->tunnel.udp && !memcmp(&call->endpoint,&endpoint,sizeof endpoint));
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
 static void udp_connect_failure_preserves_previous_socket_and_unwinds_initial(void) {
@@ -5674,10 +8020,10 @@ static void udp_connect_failure_preserves_previous_socket_and_unwinds_initial(vo
     nc_linux *io=NULL; nc_test_syscall_fail("connect",EHOSTUNREACH,1);
     NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_SYS && !io && !nc_test_open_fds() && !nc_test_calls("open-tun"));
     nc_test_linux_reset(); NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
-    int old=io->udp; uint64_t generation=io->generation;
+    int old=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
     size_t open_count=nc_test_open_fds(); nc_test_syscall_fail("connect",ENETUNREACH,1);
-    NC_ASSERT(nc_udp_rebind(io)==NC_SYS && io->udp==old && io->generation==generation && nc_test_open_fds()==open_count);
-    uint8_t byte=1; NC_ASSERT(nc_udp_send(io,s.endpoint,(nc_span){&byte,1})==NC_OK);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.udp==old && io->tunnel.generation==generation && nc_test_open_fds()==open_count);
+    uint8_t byte=1; NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,(nc_span){&byte,1})==NC_OK);
     NC_ASSERT(nc_test_journal[nc_test_journal_count-1].fd==old);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
@@ -5688,19 +8034,19 @@ static void udp_connect_icmp_errors_are_transient_only_when_enabled(void) {
         nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
         uint8_t byte=1,received[8]; nc_span data={&byte,1}; nc_buf out={received,sizeof received,0}; nc_endpoint from={0};
         nc_test_syscall_fail(connected ? "send" : "sendto",errors[i],1);
-        NC_ASSERT(nc_udp_send(io,s.endpoint,data)==(connected ? NC_OK : NC_SYS));
-        NC_ASSERT(io->udp_icmp_errors==connected && !io->udp_rx_icmp_errors);
+        NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,data)==(connected ? NC_OK : NC_SYS));
+        NC_ASSERT(io->tunnel.udp_icmp_errors==connected && !io->tunnel.udp_rx_icmp_errors);
         nc_test_syscall_fail("recvmmsg",errors[i],1);
-        NC_ASSERT(nc_udp_receive(io,&out,&from)==(connected ? NC_AGAIN : NC_SYS));
-        NC_ASSERT(io->udp_rx_icmp_errors==connected && !out.len);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==(connected ? NC_AGAIN : NC_SYS));
+        NC_ASSERT(io->tunnel.udp_rx_icmp_errors==connected && !out.len);
         if (connected) {
             nc_test_rx(data,s.endpoint,0);
-            NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_OK && out.len==1 && received[0]==byte);
-            io->udp_icmp_errors=io->udp_rx_icmp_errors=UINT64_MAX;
-            nc_test_syscall_fail("send",errors[i],1); NC_ASSERT(nc_udp_send(io,s.endpoint,data)==NC_OK && io->udp_icmp_errors==UINT64_MAX);
-            nc_test_syscall_fail("recvmmsg",errors[i],1); NC_ASSERT(nc_udp_receive(io,&out,&from)==NC_AGAIN && io->udp_rx_icmp_errors==UINT64_MAX);
+            NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==1 && received[0]==byte);
+            io->tunnel.udp_icmp_errors=io->tunnel.udp_rx_icmp_errors=UINT64_MAX;
+            nc_test_syscall_fail("send",errors[i],1); NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,data)==NC_OK && io->tunnel.udp_icmp_errors==UINT64_MAX);
+            nc_test_syscall_fail("recvmmsg",errors[i],1); NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN && io->tunnel.udp_rx_icmp_errors==UINT64_MAX);
         }
-        nc_test_syscall_fail(connected ? "send" : "sendto",EIO,1); NC_ASSERT(nc_udp_send(io,s.endpoint,data)==NC_SYS);
+        nc_test_syscall_fail(connected ? "send" : "sendto",EIO,1); NC_ASSERT(nc_udp_send(io,&io->tunnel,s.endpoint,data)==NC_SYS);
         nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
@@ -5721,11 +8067,439 @@ static void udp_connect_icmp_receive_and_send_do_not_terminate_loop(void) {
         nc_test_poll_script(3,NULL); char log[NC_TEST_LOOP_LOG_CAP(8192)];
         NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
         NC_ASSERT(diagnostic(log,"udp_icmp_errors")==1 && !strstr(log,"drop field=poll_fd"));
-        NC_ASSERT(!io->pending && !io->udp_rx.count && !io->udp_rx.next);
+        NC_ASSERT(!io->tunnel.pending && !io->tunnel.udp_rx.count && !io->tunnel.udp_rx.next);
         NC_ASSERT(nc_test_calls(receive ? "recvmmsg" : "send")>=(receive ? 2u : 1u) && nc_test_calls("connect")==1);
         nc_engine_free(engine); nc_crypto_free(crypto); nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
     }
 }
+
+enum silence_case { SILENCE_RETURN, SILENCE_NEW_PORT, SILENCE_ICMP, SILENCE_BACKOFF, SILENCE_BLOCKED, SILENCE_FIXED };
+static struct {
+    nc_linux *io;
+    nc_engine *server;
+    nc_endpoint endpoint;
+    enum silence_case mode;
+    int icmp_error, old_fd;
+    size_t seen;
+    uint64_t generation, rebind[8];
+    uint16_t old_port, first_new_port;
+    unsigned rebinds, delivered, initial_binds;
+    const nc_test_call *retained;
+    bool fixed_init_seen;
+} silence;
+
+static void silence_queue_ip(uint8_t marker) {
+    uint8_t ip[24]; nc_test_ip4(ip,true); ip[20]=marker;
+    nc_test_tun_rx((nc_span){ip,sizeof ip});
+}
+
+static void silence_server_poll(unsigned turn) {
+    const unsigned outage_start=8, outage_end=69;
+    uint64_t ms=turn<outage_start ? 1000+10*turn : 1100+1000*(turn-outage_start);
+    nc_time now={ms,1700000000+ms/1000,(uint32_t)(ms%1000)*1000000};
+    nc_test_clock_timespec((struct timespec){(time_t)(ms/1000),now.unix_nsec},
+        (struct timespec){(time_t)now.unix_sec,now.unix_nsec});
+    const nc_linux_tunnel *t=&silence.io->tunnel;
+    if (silence.mode==SILENCE_FIXED) {
+        NC_ASSERT(t->udp==silence.old_fd && t->bound_port==silence.old_port);
+        NC_ASSERT(t->generation==silence.generation);
+    }
+    bool new_socket=t->generation!=silence.generation;
+    if (new_socket) {
+        NC_ASSERT(t->generation==silence.generation+1 && silence.rebinds<8);
+        silence.generation=t->generation;
+        if (!silence.rebinds) silence.first_new_port=t->bound_port;
+        silence.rebind[silence.rebinds++]=ms;
+    }
+    if (turn==1) silence_queue_ip(1);
+    if (turn==outage_start) {
+        NC_ASSERT(silence.delivered==1 && nc_test_tun_writes()==1 && !silence.rebinds);
+        silence_queue_ip(2);
+        if (silence.mode==SILENCE_BLOCKED) {
+            nc_test_syscall_fail("send",EAGAIN,0);
+            nc_test_poll_ready(POLLIN,POLLIN|POLLOUT);
+        }
+        if (silence.mode==SILENCE_ICMP) nc_test_syscall_fail("send",silence.icmp_error,1);
+    }
+    if (silence.mode==SILENCE_BLOCKED && new_socket) {
+        nc_test_syscall_fail(NULL,0,0);
+        nc_test_poll_ready(POLLIN|POLLOUT,POLLIN|POLLOUT);
+    }
+    if (silence.mode==SILENCE_ICMP && turn==outage_start+1) {
+        nc_test_syscall_fail("recvmmsg",silence.icmp_error,1);
+        nc_test_poll_fault(POLLERR);
+    }
+    if (silence.mode==SILENCE_ICMP && turn==outage_start+2) nc_test_poll_fault(0);
+    if (silence.mode!=SILENCE_BACKOFF && turn==outage_end) silence_queue_ip(3);
+    if (silence.mode==SILENCE_BACKOFF && turn>outage_start && turn%7==0) {
+        const uint8_t junk[]={0xff,0,1};
+        nc_test_rx((nc_span){junk,sizeof junk},silence.endpoint,0);
+    }
+
+    /* The server consumes actual WireGuard datagrams from the syscall journal.
+     * During the outage even successful local sends never reach its engine. */
+    const size_t limit=nc_test_journal_count;
+    for (;silence.seen<limit;++silence.seen) {
+        const nc_test_call *call=&nc_test_journal[silence.seen];
+        if (strcmp(call->name,"send")) continue;
+        if (silence.mode==SILENCE_FIXED) {
+            NC_ASSERT(call->fd==silence.old_fd && call->oif==silence.old_port);
+            if (turn>outage_start && turn<outage_end && call->arg>=0 &&
+                call->len==148 && nc_load_le32(call->data)==NC_INIT) silence.fixed_init_seen=true;
+        }
+        if (call->arg==-EAGAIN && call->oif==silence.old_port) silence.retained=call;
+        if (call->arg>=0 && silence.retained && call->len==silence.retained->len) {
+            NC_ASSERT(call->len<=sizeof call->data && memcmp(call->data,silence.retained->data,call->len));
+        }
+        if (call->arg<0 || (turn>=outage_start &&
+            (turn<outage_end || silence.mode==SILENCE_BACKOFF))) continue;
+        if (turn>=outage_end && (silence.mode==SILENCE_NEW_PORT || silence.mode==SILENCE_BLOCKED) &&
+            call->oif==silence.old_port) continue;
+        NC_ASSERT(call->len<=sizeof call->data && call->oif);
+        nc_endpoint from=nc_test_source; from.port=(uint16_t)call->oif;
+        uint8_t plain[128],wire[1600]; nc_buf ip={plain,sizeof plain,0};
+        nc_rx_result result;
+        nc_engine_tick(silence.server,now);
+        nc_status received=nc_engine_receive(silence.server,(nc_span){call->data,call->len},from,now,&ip,&result);
+        if (received==NC_DROP) continue;
+        NC_ASSERT(received==NC_OK && result.accept_endpoint);
+        if (ip.len) {
+            uint8_t expected[24]; nc_test_ip4(expected,true); expected[20]=turn<outage_start ? 1 : 3;
+            NC_ASSERT(ip.len==sizeof expected && !memcmp(plain,expected,sizeof expected));
+            ++silence.delivered;
+            nc_test_ip4(expected,false); expected[20]=plain[20];
+            NC_ASSERT(nc_engine_enqueue(silence.server,(nc_span){expected,sizeof expected},now)==NC_OK);
+        }
+        for (;;) {
+            nc_kind kind; nc_buf out={wire,sizeof wire,0};
+            nc_status status=nc_engine_next(silence.server,now,&out,&kind);
+            if (status==NC_EMPTY || status==NC_AGAIN) break;
+            NC_ASSERT(status==NC_OK);
+            nc_test_rx((nc_span){wire,out.len},silence.endpoint,0);
+            nc_engine_sent(silence.server,NC_OK,now);
+        }
+    }
+}
+
+static void exercise_server_silence(enum silence_case mode,int icmp_error) {
+    nc_test_linux_reset();
+    nc_settings client,server; nc_netplan plan;
+    egress_settings(&client,&plan);
+    nc_crypto *crypto=NULL; nc_engine *engine=NULL,*peer=NULL;
+    nc_time start={1000,1700000001,0};
+    NC_ASSERT(nc_crypto_new(&crypto)==NC_OK);
+    nc_test_pair(crypto,&client,&server,&engine,&peer,start);
+    nc_engine_free(engine); engine=NULL;
+    client.allowed[0]=(nc_cidr){.family=4};
+    client.listen_port=mode==SILENCE_FIXED ? 51821 : 0;
+    plan.udp_connect=true;
+    nc_linux *io=NULL;
+    NC_ASSERT(nc_engine_new(crypto,&client,start,&engine)==NC_OK && nc_linux_open(&client,&plan,&io)==NC_OK);
+    const nc_linux_tunnel *t=&io->tunnel;
+    silence.io=io; silence.server=peer; silence.endpoint=client.endpoint;
+    silence.mode=mode; silence.icmp_error=icmp_error; silence.seen=nc_test_journal_count;
+    silence.generation=t->generation; silence.old_port=t->bound_port; silence.old_fd=t->udp;
+    silence.first_new_port=0;
+    silence.rebinds=silence.delivered=0; silence.retained=NULL; silence.fixed_init_seen=false;
+    if (mode==SILENCE_FIXED) silence.initial_binds=nc_test_calls("bind");
+    nc_test_clock(start);
+    nc_test_poll_script(mode==SILENCE_BACKOFF ? 124 : 82,silence_server_poll);
+    char log[NC_TEST_LOOP_LOG_CAP(16384)],expected[192];
+    int status=run_log(io,engine,log,sizeof log);
+    if (status) fputs(log,stderr);
+    NC_ASSERT(!status);
+    if (mode==SILENCE_FIXED) {
+        NC_ASSERT(snprintf(expected,sizeof expected,
+            "io_diag udp_silence_restart=1 udp_restart_port=%u udp_restart_next_s=30\n",
+            (unsigned)silence.old_port)>0 && strstr(log,expected));
+        NC_ASSERT(diagnostic(log,"udp_silence_restarts")>0);
+    } else {
+        NC_ASSERT(silence.first_new_port && silence.first_new_port!=silence.old_port);
+        NC_ASSERT(snprintf(expected,sizeof expected,
+            "io_diag udp_silence_rebind=1 udp_rebind_previous_port=%u udp_rebind_port=%u"
+            " udp_rebind_errno=0 udp_rebind_next_s=30\n",
+            (unsigned)silence.old_port,(unsigned)silence.first_new_port)>0 && strstr(log,expected));
+        NC_ASSERT(snprintf(expected,sizeof expected,"io_diag udp_silence_rebinds=%u\n",
+            silence.rebinds)>0 && strstr(log,expected));
+    }
+    if (mode==SILENCE_BACKOFF) {
+        NC_ASSERT(silence.rebinds==3);
+        NC_ASSERT(silence.rebind[0]>=16000 && silence.rebind[0]<=19000);
+        uint64_t second=silence.rebind[1]-silence.rebind[0], third=silence.rebind[2]-silence.rebind[1];
+        NC_ASSERT(second>=30000 && second<=32000 && third>=60000 && third<=62000);
+    } else if (mode==SILENCE_FIXED) {
+        NC_ASSERT(silence.delivered==2 && nc_test_tun_writes()==2);
+        NC_ASSERT(!silence.rebinds && t->udp==silence.old_fd && t->bound_port==silence.old_port);
+        NC_ASSERT(nc_test_calls("bind")==silence.initial_binds && silence.fixed_init_seen);
+    } else {
+        NC_ASSERT(silence.rebinds && silence.delivered==2 && nc_test_tun_writes()==2);
+        NC_ASSERT(t->bound_port!=silence.old_port);
+        if (mode==SILENCE_ICMP) NC_ASSERT(diagnostic(log,"udp_icmp_errors")==2);
+        if (mode==SILENCE_BLOCKED) NC_ASSERT(silence.retained && !t->pending);
+    }
+    nc_linux_close(io); nc_engine_free(engine); nc_engine_free(peer); nc_crypto_free(crypto);
+    NC_ASSERT(!nc_test_open_fds());
+}
+static void silent_server_returns(void) { exercise_server_silence(SILENCE_RETURN,0); }
+static void silent_server_requires_new_tuple(void) { exercise_server_silence(SILENCE_NEW_PORT,0); }
+static void silent_server_connected_icmp(void) {
+    const int errors[]={ECONNREFUSED,EHOSTUNREACH,ENETUNREACH};
+    for (unsigned i=0;i<sizeof errors/sizeof errors[0];++i) exercise_server_silence(SILENCE_ICMP,errors[i]);
+}
+static void silent_server_backoff(void) { exercise_server_silence(SILENCE_BACKOFF,0); }
+static void silent_server_blocked_output(void) { exercise_server_silence(SILENCE_BLOCKED,0); }
+static void silent_server_fixed_port(void) { exercise_server_silence(SILENCE_FIXED,0); }
+
+static struct {
+    nc_linux *io;
+    nc_engine *server;
+    nc_endpoint active_ep;
+    unsigned dns_phase;
+    size_t seen;
+    unsigned delivered;
+    uint16_t seen_ports[8];
+    unsigned seen_port_count;
+    bool soft_busy_verified;
+    bool volume_bumped;
+    unsigned mode;
+} ab_test;
+
+static nc_status ab_dns_mock(const char *host,uint8_t out[4]) {
+    if (strcmp(host,"vpn.example.invalid")) return NC_SYS;
+    if (ab_test.dns_phase==0) { out[0]=203; out[1]=0; out[2]=113; out[3]=10; return NC_OK; }
+    if (ab_test.dns_phase==1) return NC_SYS;
+    out[0]=203; out[1]=0; out[2]=113; out[3]=20;
+    return NC_OK;
+}
+static void ab_relay_server(nc_time now,bool accept_ip,uint16_t blocked_port,bool require_active_ip,uint8_t expect_marker) {
+    const size_t limit=nc_test_journal_count;
+    for (;ab_test.seen<limit;++ab_test.seen) {
+        const nc_test_call *call=&nc_test_journal[ab_test.seen];
+        if (strcmp(call->name,"send") || call->arg<0) continue;
+        if (!accept_ip) continue;
+        if (require_active_ip && memcmp(call->endpoint.ipv4,ab_test.active_ep.ipv4,4)!=0) continue;
+        if (blocked_port && call->endpoint.port==blocked_port) continue;
+        if (ab_test.seen_port_count<8 &&
+            (!ab_test.seen_port_count || ab_test.seen_ports[ab_test.seen_port_count-1]!=call->endpoint.port))
+            ab_test.seen_ports[ab_test.seen_port_count++]=call->endpoint.port;
+        nc_endpoint from=nc_test_source; from.port=(uint16_t)call->oif;
+        uint8_t plain[128],wire[1600]; nc_buf ip={plain,sizeof plain,0};
+        nc_rx_result result;
+        nc_engine_tick(ab_test.server,now);
+        nc_status received=nc_engine_receive(ab_test.server,(nc_span){call->data,call->len},from,now,&ip,&result);
+        if (received!=NC_OK) continue;
+        if (ip.len) {
+            if (expect_marker) NC_ASSERT(ip.len==24 && plain[20]==expect_marker);
+            ++ab_test.delivered;
+            uint8_t reply[24]; nc_test_ip4(reply,false); reply[20]=plain[20];
+            NC_ASSERT(nc_engine_enqueue(ab_test.server,(nc_span){reply,sizeof reply},now)==NC_OK);
+        }
+        for (;;) {
+            nc_kind kind; nc_buf out={wire,sizeof wire,0};
+            nc_status st=nc_engine_next(ab_test.server,now,&out,&kind);
+            if (st==NC_EMPTY || st==NC_AGAIN) break;
+            NC_ASSERT(st==NC_OK);
+            nc_test_rx((nc_span){wire,out.len},call->endpoint,0);
+            nc_engine_sent(ab_test.server,NC_OK,now);
+        }
+    }
+}
+static void dns_rebind_poll(unsigned turn) {
+    uint64_t ms=turn<8 ? 1000+10*turn : 2000+1000*(turn-8);
+    nc_time now={ms,1700000000+ms/1000,(uint32_t)(ms%1000)*1000000};
+    nc_test_clock_timespec((struct timespec){(time_t)(ms/1000),now.unix_nsec},
+        (struct timespec){(time_t)now.unix_sec,now.unix_nsec});
+    if (turn==1) silence_queue_ip(1);
+    if (turn==8) {
+        NC_ASSERT(ab_test.delivered==1 && nc_test_tun_writes()==1);
+        ab_test.active_ep=(nc_endpoint){{203,0,113,20},51820};
+        ab_test.dns_phase=1; /* Transient DNS failure on first silence rebind (~17s). */
+        silence_queue_ip(2);
+    }
+    if (turn==35) ab_test.dns_phase=2; /* DNS returns new IP before second silence rebind (~47s). */
+    if (turn==58) silence_queue_ip(3);
+    ab_relay_server(now,true,0,true,0);
+}
+static void dns_rebind_on_silence_updates_connected_endpoint_and_recovers(void) {
+    nc_test_linux_reset();
+    nc_settings client,server; nc_netplan plan;
+    egress_settings(&client,&plan);
+    nc_crypto *crypto=NULL; nc_engine *engine=NULL,*peer=NULL;
+    nc_time start={1000,1700000001,0};
+    NC_ASSERT(nc_crypto_new(&crypto)==NC_OK);
+    nc_test_pair(crypto,&client,&server,&engine,&peer,start);
+    nc_engine_free(engine); engine=NULL;
+    client.allowed[0]=(nc_cidr){.family=4};
+    client.endpoint=(nc_endpoint){{203,0,113,10},51820};
+    client.endpoint_ports=(nc_range){51820,51820};
+    strcpy(client.endpoint_host,"vpn.example.invalid");
+    plan.udp_connect=true;
+    nc_linux *io=NULL;
+    NC_ASSERT(nc_engine_new(crypto,&client,start,&engine)==NC_OK && nc_linux_open(&client,&plan,&io)==NC_OK);
+    memset(&ab_test,0,sizeof ab_test);
+    ab_test.io=io; ab_test.server=peer; ab_test.active_ep=client.endpoint; ab_test.seen=nc_test_journal_count;
+    nc_test_set_dns_resolver(ab_dns_mock);
+    nc_test_clock(start);
+    nc_test_poll_script(66,dns_rebind_poll);
+    char log[NC_TEST_LOOP_LOG_CAP(16384)];
+    NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
+    nc_test_set_dns_resolver(NULL);
+    NC_ASSERT(strstr(log,"io_diag dns_rebind=1 endpoint_ip=203.0.113.20\n"));
+    NC_ASSERT(diagnostic(log,"dns_rebinds")==1 && diagnostic(log,"dns_failures")==1);
+    NC_ASSERT(!memcmp(io->tunnel.udp_endpoint.ipv4,"\xcb\x00\x71\x14",4));
+    NC_ASSERT(ab_test.delivered>=2 && nc_test_tun_writes()>=2);
+    nc_linux_close(io); nc_engine_free(engine); nc_engine_free(peer); nc_crypto_free(crypto);
+    NC_ASSERT(!nc_test_open_fds());
+}
+static void port_rotate_poll(unsigned turn) {
+    uint64_t ms=turn<8 ? 1000+10*turn : 2000+1000*(turn-8);
+    nc_time now={ms,1700000000+ms/1000,(uint32_t)(ms%1000)*1000000};
+    nc_test_clock_timespec((struct timespec){(time_t)(ms/1000),now.unix_nsec},
+        (struct timespec){(time_t)now.unix_sec,now.unix_nsec});
+    if (ab_test.mode==0) {
+        /* Silence hop: initial port 51820 blocked; rotates at ~17s and delivers. */
+        if (turn==1) silence_queue_ip(1);
+        if (turn==26) silence_queue_ip(2);
+        ab_relay_server(now,true,51820,false,0);
+    } else if (ab_test.mode==1) {
+        /* Interval 30s + soft: busy turns 35..41 (ms 29s..35s) defer rotation until quiet turns 42..45. */
+        if (turn==1) silence_queue_ip(1);
+        if (turn>=35 && turn<=41) silence_queue_ip((uint8_t)(10+turn));
+        if (turn==40 && ab_test.io->tunnel.port_rotate.pending &&
+            ab_test.io->tunnel.udp_endpoint.port==51820)
+            ab_test.soft_busy_verified=true;
+        if (turn==46) silence_queue_ip(99);
+        ab_relay_server(now,true,0,false,0);
+    } else {
+        /* Volume 1 MiB rotation. */
+        if (turn==1) silence_queue_ip(1);
+        if (turn==10 && !ab_test.volume_bumped) {
+            ab_test.volume_bumped=true;
+            /* Advance engine tx_bytes by 1 MiB to cross threshold deterministically. */
+            ab_test.io->tunnel.engine->stats.tx_bytes += (UINT64_C(1)<<20);
+        }
+        if (turn==15) silence_queue_ip(2);
+        ab_relay_server(now,true,0,false,0);
+    }
+}
+static void port_rotation_silence_interval_volume_and_soft_defer(void) {
+    for (unsigned mode=0;mode<3;++mode) {
+        nc_test_linux_reset();
+        nc_settings client,server; nc_netplan plan;
+        egress_settings(&client,&plan);
+        nc_crypto *crypto=NULL; nc_engine *engine=NULL,*peer=NULL;
+        nc_time start={1000,1700000001,0};
+        NC_ASSERT(nc_crypto_new(&crypto)==NC_OK);
+        nc_test_pair(crypto,&client,&server,&engine,&peer,start);
+        nc_engine_free(engine); engine=NULL;
+        client.allowed[0]=(nc_cidr){.family=4};
+        client.endpoint=(nc_endpoint){{203,0,113,10},51820};
+        client.endpoint_ports=(nc_range){51820,51825};
+        plan.udp_connect=true;
+        if (mode==1) { plan.port_rotate_interval_s=30; plan.port_rotate_soft=true; }
+        if (mode==2) { plan.port_rotate_mb=1; }
+        nc_linux *io=NULL;
+        NC_ASSERT(nc_engine_new(crypto,&client,start,&engine)==NC_OK && nc_linux_open(&client,&plan,&io)==NC_OK);
+        memset(&ab_test,0,sizeof ab_test);
+        ab_test.io=io; ab_test.server=peer; ab_test.mode=mode; ab_test.seen=nc_test_journal_count;
+        nc_test_clock(start);
+        nc_test_poll_script(mode==1 ? 52 : mode==0 ? 32 : 20,port_rotate_poll);
+        char log[NC_TEST_LOOP_LOG_CAP(16384)];
+        NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
+        NC_ASSERT(io->tunnel.udp_endpoint.port>=51821 && io->tunnel.udp_endpoint.port<=51825);
+        NC_ASSERT(diagnostic(log,"port_rotations")==1);
+        if (mode==0) {
+            NC_ASSERT(strstr(log,"io_diag port_rotate=1 reason=silence prev_port=51820 new_port="));
+            NC_ASSERT(ab_test.delivered>=1 && nc_test_tun_writes()>=1);
+        } else if (mode==1) {
+            NC_ASSERT(ab_test.soft_busy_verified);
+            NC_ASSERT(strstr(log,"io_diag port_rotate=1 reason=interval_soft prev_port=51820 new_port="));
+            NC_ASSERT(ab_test.seen_port_count>=2 && ab_test.seen_ports[0]==51820 && ab_test.seen_ports[1]!=51820);
+        } else {
+            NC_ASSERT(strstr(log,"io_diag port_rotate=1 reason=volume prev_port=51820 new_port="));
+            NC_ASSERT(ab_test.seen_port_count>=2 && ab_test.seen_ports[0]==51820 && ab_test.seen_ports[1]!=51820);
+            NC_ASSERT(ab_test.delivered>=2 && nc_test_tun_writes()>=2);
+        }
+        nc_linux_close(io); nc_engine_free(engine); nc_engine_free(peer); nc_crypto_free(crypto);
+        NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void fallback_poll(unsigned turn) {
+    uint64_t ms=1000+1000*turn;
+    nc_time now={ms,1700000000+ms/1000,(uint32_t)(ms%1000)*1000000};
+    nc_test_clock_timespec((struct timespec){(time_t)(ms/1000),now.unix_nsec},
+        (struct timespec){(time_t)now.unix_sec,now.unix_nsec});
+    if (turn==1) silence_queue_ip(1);
+    if (ab_test.mode==0) {
+        if (turn==20) silence_queue_ip(2);
+        ab_relay_server(now,true,0,true,0);
+    } else {
+        /* Wrap mode: server 0 silent until turn 11 (right when 0->1->0 wraps back to 0). */
+        if (turn==16) silence_queue_ip(2);
+        ab_relay_server(now,turn>=11,0,true,0);
+    }
+}
+static void fallback_chain_switches_on_silence_wraps_and_stays_on_working_profile(void) {
+    for (unsigned mode=0;mode<2;++mode) {
+        nc_test_linux_reset();
+        nc_settings p0,p1,p2,srv; nc_netplan plan;
+        egress_settings(&p0,&plan);
+        nc_crypto *crypto=NULL; nc_engine *engine=NULL,*peer=NULL;
+        nc_time start={1000,1700000001,0};
+        NC_ASSERT(nc_crypto_new(&crypto)==NC_OK);
+        nc_test_pair(crypto,&p0,&srv,&engine,&peer,start);
+        nc_engine_free(engine); nc_engine_free(peer); engine=peer=NULL;
+        p0.allowed[0]=(nc_cidr){.family=4};
+        p0.endpoint=(nc_endpoint){{203,0,113,10},51820}; p0.endpoint_ports=(nc_range){51820,51820};
+        memset(p0.hp_key,0x11,sizeof p0.hp_key); p0.header_protection=true;
+        for (size_t i=0;i<4;++i) { p0.s[i]=14; p0.h[i]=(nc_range){100+i*10,100+i*10}; }
+
+        p1=p0; p1.endpoint=(nc_endpoint){{203,0,113,11},443}; p1.endpoint_ports=(nc_range){443,443};
+        memset(p1.hp_key,0x22,sizeof p1.hp_key);
+        for (size_t i=0;i<4;++i) { p1.s[i]=20; p1.h[i]=(nc_range){200+i*10,200+i*10}; }
+
+        p2=p0; p2.endpoint=(nc_endpoint){{203,0,113,12},8443}; p2.endpoint_ports=(nc_range){8443,8443};
+        memset(p2.hp_key,0x33,sizeof p2.hp_key);
+        for (size_t i=0;i<4;++i) { p2.s[i]=28; p2.h[i]=(nc_range){300+i*10,300+i*10}; }
+
+        const nc_settings *srv_profile=mode==0 ? &p2 : &p0;
+        memcpy(srv.hp_key,srv_profile->hp_key,sizeof srv.hp_key); srv.header_protection=true;
+        for (size_t i=0;i<4;++i) { srv.s[i]=srv_profile->s[i]; srv.h[i]=srv_profile->h[i]; }
+        NC_ASSERT(nc_engine_new(crypto,&srv,start,&peer)==NC_OK);
+
+        plan.udp_connect=true;
+        plan.fallback_profiles[0]=&p0;
+        plan.fallback_profiles[1]=&p1;
+        if (mode==0) { plan.fallback_profiles[2]=&p2; plan.fallback_count=3; }
+        else plan.fallback_count=2;
+        plan.fallback_after_s=5;
+
+        nc_linux *io=NULL;
+        NC_ASSERT(nc_engine_new(crypto,&p0,start,&engine)==NC_OK && nc_linux_open(&p0,&plan,&io)==NC_OK);
+        memset(&ab_test,0,sizeof ab_test);
+        ab_test.io=io; ab_test.server=peer; ab_test.active_ep=srv_profile->endpoint;
+        ab_test.mode=mode; ab_test.seen=nc_test_journal_count;
+        nc_test_clock(start);
+        nc_test_poll_script(mode==0 ? 28 : 22,fallback_poll);
+        char log[NC_TEST_LOOP_LOG_CAP(16384)];
+        NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
+        NC_ASSERT(diagnostic(log,"fallback_switches")==2);
+        if (mode==0) {
+            NC_ASSERT(strstr(log,"io_diag fallback_switch=1 profile_index=1 profile_count=3 endpoint_port=443\n"));
+            NC_ASSERT(strstr(log,"io_diag fallback_switch=1 profile_index=2 profile_count=3 endpoint_port=8443\n"));
+            NC_ASSERT(io->tunnel.fallback.index==2 && io->tunnel.udp_endpoint.port==8443);
+            NC_ASSERT(ab_test.delivered>=2 && nc_test_tun_writes()>=2);
+        } else {
+            NC_ASSERT(strstr(log,"io_diag fallback_switch=1 profile_index=1 profile_count=2 endpoint_port=443\n"));
+            NC_ASSERT(strstr(log,"io_diag fallback_switch=1 profile_index=0 profile_count=2 endpoint_port=51820\n"));
+            NC_ASSERT(io->tunnel.fallback.index==0 && io->tunnel.udp_endpoint.port==51820);
+            NC_ASSERT(ab_test.delivered>=1 && nc_test_tun_writes()>=1);
+        }
+        nc_linux_close(io); nc_engine_free(engine); nc_engine_free(peer); nc_crypto_free(crypto);
+        NC_ASSERT(!nc_test_open_fds());
+    }
+}
+
 static nc_linux *unreachable_io;
 static unsigned unreachable_previous_sends;
 static void udp_connect_unreachable_poll(unsigned number) {
@@ -5733,7 +8507,7 @@ static void udp_connect_unreachable_poll(unsigned number) {
     NC_ASSERT(sends>=unreachable_previous_sends && sends-unreachable_previous_sends<=8);
     unreachable_previous_sends=sends;
     /* Inspect before loop-exit cancellation can hide a retained datagram. */
-    NC_ASSERT(!unreachable_io->pending && !unreachable_io->writable && !unreachable_io->pending_len);
+    NC_ASSERT(!unreachable_io->tunnel.pending && !unreachable_io->tunnel.writable && !unreachable_io->tunnel.pending_len);
     if (number>=4) NC_ASSERT(sends==17);
 }
 static void udp_connect_persistent_enetunreach_consumes_each_datagram_once(void) {
@@ -5748,7 +8522,7 @@ static void udp_connect_persistent_enetunreach_consumes_each_datagram_once(void)
     nc_test_syscall_fail("send",ENETUNREACH,0); nc_test_poll_script(4,udp_connect_unreachable_poll);
     char log[NC_TEST_LOOP_LOG_CAP(8192)]; NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
     NC_ASSERT(nc_test_calls("send")==17 && nc_test_calls("connect")==1 && !nc_test_calls("sendto"));
-    NC_ASSERT(diagnostic(log,"udp_icmp_errors")==17 && !io->pending && !io->writable && !io->pending_len);
+    NC_ASSERT(diagnostic(log,"udp_icmp_errors")==17 && !io->tunnel.pending && !io->tunnel.writable && !io->tunnel.pending_len);
     NC_ASSERT(!strstr(log,"field=UDP_TX") && !strstr(log,"field=UDP_rebind"));
     nc_stats stats; nc_engine_stats(engine,&stats); NC_ASSERT(stats.tx==17 && !stats.queued);
     const nc_test_call *previous=NULL;
@@ -5792,12 +8566,12 @@ static void cpu_affinity_auto_rebind_resets_incoming_observations(void) {
     nc_test_linux_reset(); nc_settings s; nc_netplan p; settings(&s,&p); p.udp_connect=p.cpu_affinity_auto=true;
     nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
     io->cpu_auto_checked=io->cpu_auto_collision=true; io->cpu_auto_check_ms=777;
-    io->cpu_auto_rx_seen=2; io->udp_rx_messages=17; io->affinity_incoming_cpu=1;
-    int old=io->udp; uint64_t generation=io->generation;
+    io->cpu_auto_rx_seen=2; io->tunnel.udp_rx_messages=17; io->affinity_incoming_cpu=1;
+    int old=io->tunnel.udp; uint64_t generation=io->tunnel.generation;
     nc_test_syscall_fail("connect",ENETUNREACH,1);
-    NC_ASSERT(nc_udp_rebind(io)==NC_SYS && io->udp==old && io->generation==generation &&
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.udp==old && io->tunnel.generation==generation &&
         io->cpu_auto_checked && io->cpu_auto_collision && io->cpu_auto_rx_seen==2 && io->affinity_incoming_cpu==1);
-    NC_ASSERT(nc_udp_rebind(io)==NC_OK && io->udp!=old && io->generation==generation+1);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=old && io->tunnel.generation==generation+1);
     NC_ASSERT(!io->cpu_auto_checked && !io->cpu_auto_collision && io->cpu_auto_rx_seen==17 && io->affinity_incoming_cpu==-1);
     NC_ASSERT(nc_test_calls("connect")==3 && !io->cpu_auto_disabled);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
@@ -5834,6 +8608,69 @@ static void cpu_affinity_auto_live_writer_starts_and_pin_failure_falls_back(void
         nc_engine_free(engine); nc_crypto_free(crypto); nc_linux_close(io);
         NC_ASSERT(!fclose(tun) && !fclose(write_end) && !fclose(read_end));
         NC_ASSERT(!nc_test_open_fds() && rx_resource_fd_count()==before); affinity_tasks_returned(tasks);
+    }
+}
+static void cpu_affinity_modes_report_and_maximum_final_row_fits(void) {
+    const char *modes[]={"none","explicit","auto","auto-owner","auto-owner-excl"};
+    for (unsigned mode=0;mode<sizeof modes/sizeof modes[0];++mode) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;settings(&s,&p);
+        nc_test_affinity_config(15,0,UINT_MAX,0,0);
+        p.cpu_affinity=mode==1;p.cpu_owner=1;
+        p.cpu_affinity_auto=mode>=2;p.udp_connect=mode>=2;
+        p.cpu_affinity_owner_only=mode>=3;p.cpu_affinity_others_excl=mode==4;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+        /* Select the optional formatter branch without starting a sender or
+         * processing a packet. Its two uint64 counters must fit as well. */
+        io->udp_sender_inline=1;
+        io->tun_writer_head_reloads=io->tun_writer_depth_reloads=UINT64_MAX;
+        io->tun_writer_probe_full=io->tun_writer2_probe_full=UINT64_MAX;
+        nc_crypto *crypto=NULL;nc_engine *engine=NULL;
+        NC_ASSERT(nc_crypto_new(&crypto)==NC_OK &&
+            nc_engine_new(crypto,&s,(nc_time){1000,1700000000,0},&engine)==NC_OK);
+        nc_test_poll_script(0,NULL);char log[NC_TEST_LOOP_LOG_CAP(8192)];
+        NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
+        /* The summary is split into rows that RouterOS keeps whole (about
+         * 1000 bytes per container log line); the mode ends the third row. */
+        const char *rows[4]={strstr(log,"io_diag io_drops="),strstr(log,"io_diag affinity_writer2_cpu="),
+            strstr(log,"io_diag udp_gso_enabled="),strstr(log,"io_diag tun_writer_head_reloads=")};
+        NC_ASSERT(rows[3] && diagnostic(rows[3],"tun_writer_head_reloads")==UINT64_MAX &&
+            diagnostic(rows[3],"tun_writer_depth_reloads")==UINT64_MAX &&
+            diagnostic(rows[3],"tun_writer_probe_full")==UINT64_MAX &&
+            diagnostic(rows[3],"tun_writer2_probe_full")==UINT64_MAX);
+        const char *row=rows[2],*end=row ? strchr(row,'\n') : NULL;
+        NC_ASSERT(rows[0] && rows[1] && row && end && !strstr(end,"affinity_mode="));
+        char expected[64];int length=snprintf(expected,sizeof expected," affinity_mode=%s",modes[mode]);
+        NC_ASSERT(length>0 && (size_t)length<sizeof expected);
+        const char *field=strstr(row,expected);NC_ASSERT(field && field<end);
+        NC_ASSERT(field[length]==' ' || field[length]=='\n');
+        NC_ASSERT((strstr(row," affinity_others_excluded=1")!=NULL)==(mode==4));
+        const char *inline_field=strstr(row," udp_sender_inline_packets=");
+        NC_ASSERT(inline_field && inline_field<end && strstr(row," udp_sender_inline_deferred="));
+        /* Bound each emitted row, including its newline, at every numeric
+         * field's maximum width. Twenty digits cover uint64, unsigned and hex
+         * masks; 21 also allows a sign for observed signed fields. The mode
+         * always uses the longest supported selector. New fields participate
+         * automatically instead of copying the production format. */
+        for (unsigned r=0;r<4;++r) {
+            const char *line=rows[r],*line_end=strchr(line,'\n');NC_ASSERT(line_end);
+            size_t maximum=strlen("io_diag")+1;
+            for (const char *cursor=line+strlen("io_diag");cursor<line_end;) {
+                NC_ASSERT(*cursor==' ');const char *key=++cursor,*equal=strchr(key,'=');
+                NC_ASSERT(equal && equal<line_end);
+                const char *value=equal+1,*stop=memchr(value,' ',(size_t)(line_end-value));
+                if (!stop) stop=line_end;
+                size_t width=*value=='-' ? 21u : 20u;
+                if ((size_t)(equal-key)==strlen("affinity_mode") && !memcmp(key,"affinity_mode",strlen("affinity_mode")))
+                    width=strlen("auto-owner-excl");
+                else {
+                    const char *digit=value+(*value=='-');NC_ASSERT(digit<stop);
+                    for (;digit<stop;++digit) NC_ASSERT(isxdigit((unsigned char)*digit));
+                }
+                maximum+=1+(size_t)(equal-key)+1+width;cursor=stop;
+            }
+            NC_ASSERT(maximum<=960 && (size_t)(line_end-line)+1<=maximum);
+        }
+        nc_engine_free(engine);nc_crypto_free(crypto);nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
     }
 }
 static void tun_offload_netplan_rejects_other_writers_before_io(void) {
@@ -6006,6 +8843,151 @@ static void tun_offload_inline_singleton_has_zero_header_and_atomic_status(void)
     NC_ASSERT(io->tun_write_again==1 && !io->tun_gso_writes && !io->tun_gso_segments);
     nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
 }
+static uint16_t ref_csum16(const uint8_t *p,size_t len,uint32_t seed) {
+    uint32_t sum=seed;
+    for (size_t i=0;i+1<len;i+=2) sum+=((uint32_t)p[i]<<8)|p[i+1];
+    if (len&1u) sum+=(uint32_t)p[len-1]<<8;
+    while (sum>>16) sum=(sum&0xffffu)+(sum>>16);
+    return (uint16_t)~sum;
+}
+static void tun_rx_gso_segments_tso4_and_completes_partial_csum(void) {
+    nc_test_linux_reset();
+    nc_settings s; nc_netplan p; settings(&s,&p);
+    s.mtu=1420; p.tun_writer_mode=NC_TUN_WRITER_THREAD; p.tun_rx_gso=true;
+    nc_linux *io=NULL;
+    NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io && io->tun_rx_gso && !nc_tun_rx_pending(io));
+    bool saw_hdrsz=false,saw_offload=false;
+    for (size_t i=0;i<nc_test_journal_count;++i) {
+        const nc_test_call *r=&nc_test_journal[i];
+        if (!strcmp(r->name,"ioctl") && r->flags==TUNSETVNETHDRSZ) {
+            NC_ASSERT(r->arg==sizeof(struct virtio_net_hdr)); saw_hdrsz=true;
+        }
+        if (!strcmp(r->name,"ioctl") && r->flags==TUNSETOFFLOAD) {
+            NC_ASSERT(r->arg==(unsigned long)(TUN_F_CSUM|TUN_F_TSO4)); saw_offload=true;
+        }
+    }
+    NC_ASSERT(saw_hdrsz && saw_offload);
+
+    /* 1. Multi-segment TCPv4 TSO4 superframe (3503B payload, MSS=1380 -> 1380+1380+743 odd tail)
+     * with CWR|PSH|FIN|ACK, ip_id=0xfffe (wraps), seq=0xfffffc00 (wraps). */
+    const size_t hdr=sizeof(struct virtio_net_hdr),ihl=20,thl=20,mss=1380,payload=3503;
+    uint8_t raw[sizeof(struct virtio_net_hdr)+40+3503];
+    memset(raw,0,sizeof raw);
+    struct virtio_net_hdr vnet={
+        .flags=VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        .gso_type=VIRTIO_NET_HDR_GSO_TCPV4,
+        .hdr_len=40,.gso_size=(uint16_t)mss,.csum_start=20,.csum_offset=16
+    };
+    memcpy(raw,&vnet,hdr);
+    uint8_t *ip=raw+hdr;
+    ip[0]=0x45; ip[2]=(uint8_t)((40+payload)>>8); ip[3]=(uint8_t)(40+payload);
+    ip[4]=0xff; ip[5]=0xfe; /* ip_id wraps on 3rd segment */
+    ip[6]=0x40; ip[8]=64; ip[9]=6;
+    ip[12]=10; ip[13]=0; ip[14]=0; ip[15]=2;
+    ip[16]=10; ip[17]=0; ip[18]=0; ip[19]=1;
+    uint8_t *tcp=ip+ihl;
+    tcp[0]=0x12; tcp[1]=0x34; tcp[2]=0x01; tcp[3]=0xbb;
+    tcp[4]=0xff; tcp[5]=0xff; tcp[6]=0xfc; tcp[7]=0x00; /* seq wraps across UINT32_MAX */
+    tcp[12]=0x50; tcp[13]=0x99; /* CWR(0x80)|ACK(0x10)|PSH(0x08)|FIN(0x01) */
+    tcp[14]=0x40;
+    for (size_t i=0;i<payload;++i) ip[ihl+thl+i]=(uint8_t)((i*37u+13u)&0xffu);
+    nc_test_tun_rx((nc_span){raw,sizeof raw});
+
+    const size_t want_data[3]={1380,1380,743};
+    const uint16_t want_id[3]={0xfffe,0xffff,0x0000};
+    const uint32_t want_seq[3]={0xfffffc00u,0x00000164u,0x000006c8u};
+    const uint8_t want_flags[3]={0x90,0x10,0x19};
+    size_t off=0;
+    for (unsigned seg=0;seg<3;++seg) {
+        uint8_t out[1500]; memset(out,0xa5,sizeof out);
+        nc_buf b={out,sizeof out,0};
+        NC_ASSERT(nc_tun_read(io,&b)==NC_OK);
+        NC_ASSERT(b.len==40+want_data[seg]);
+        NC_ASSERT(nc_tun_rx_pending(io)==(seg<2));
+        NC_ASSERT((size_t)(((uint16_t)out[2]<<8)|out[3])==b.len);
+        NC_ASSERT((((uint16_t)out[4]<<8)|out[5])==want_id[seg]);
+        NC_ASSERT(ref_csum16(out,20,0)==0);
+        uint32_t got_seq=((uint32_t)out[24]<<24)|((uint32_t)out[25]<<16)|((uint32_t)out[26]<<8)|out[27];
+        NC_ASSERT(got_seq==want_seq[seg] && out[33]==want_flags[seg]);
+        uint32_t pseudo=((uint32_t)out[12]<<8)|out[13];
+        pseudo+=((uint32_t)out[14]<<8)|out[15];
+        pseudo+=((uint32_t)out[16]<<8)|out[17];
+        pseudo+=((uint32_t)out[18]<<8)|out[19];
+        pseudo+=6u+(uint32_t)(20+want_data[seg]);
+        NC_ASSERT(ref_csum16(out+20,20+want_data[seg],pseudo)==0);
+        NC_ASSERT(!memcmp(out+40,ip+40+off,want_data[seg]));
+        off+=want_data[seg];
+    }
+    NC_ASSERT(io->tun_rx_gso_frames==1 && io->tun_rx_gso_segments==3 && io->tun_rx_gso_max_segments==3);
+    for (size_t i=0;i<sizeof raw;++i) NC_ASSERT(io->tun_rx_gso_buf[i]==0);
+
+    /* 2. CHECKSUM_PARTIAL plain UDP packet including 0x0000 -> 0xffff conversion. */
+    uint8_t uframe[sizeof(struct virtio_net_hdr)+31];
+    memset(uframe,0,sizeof uframe);
+    struct virtio_net_hdr uv={.flags=VIRTIO_NET_HDR_F_NEEDS_CSUM,.gso_type=VIRTIO_NET_HDR_GSO_NONE,
+        .csum_start=20,.csum_offset=6};
+    memcpy(uframe,&uv,hdr);
+    uint8_t *uip=uframe+hdr;
+    uip[0]=0x45; uip[3]=31; uip[8]=64; uip[9]=17;
+    uip[12]=10; uip[15]=2; uip[16]=10; uip[19]=1;
+    uint8_t *udp=uip+20;
+    udp[0]=0x10; udp[1]=0x00; udp[2]=0x20; udp[3]=0x00; udp[5]=11;
+    udp[8]=0xab; udp[9]=0xcd; udp[10]=0xef;
+    uint32_t upseudo=(((uint32_t)uip[12]<<8)|uip[13])+(((uint32_t)uip[14]<<8)|uip[15])+
+        (((uint32_t)uip[16]<<8)|uip[17])+(((uint32_t)uip[18]<<8)|uip[19])+17u+11u;
+    uint16_t pre_udp=(uint16_t)~ref_csum16(NULL,0,upseudo);
+    udp[6]=(uint8_t)(pre_udp>>8); udp[7]=(uint8_t)pre_udp;
+    nc_test_tun_rx((nc_span){uframe,sizeof uframe});
+    uint8_t uout[1500]; nc_buf ub={uout,sizeof uout,0};
+    NC_ASSERT(nc_tun_read(io,&ub)==NC_OK && ub.len==31 && io->tun_rx_csum_partial==1);
+    NC_ASSERT(ref_csum16(uout+20,11,upseudo)==0);
+    /* 2b. UDP partial checksum folding to 0x0000 must become 0xffff per RFC 768. */
+    uint8_t zframe[sizeof(struct virtio_net_hdr)+30];
+    memset(zframe,0,sizeof zframe); memcpy(zframe,&uv,hdr);
+    uint8_t *zip=zframe+hdr;
+    zip[0]=0x45; zip[3]=30; zip[8]=64; zip[9]=17;
+    zip[12]=10; zip[15]=2; zip[16]=10; zip[19]=1;
+    uint8_t *zudp=zip+20; zudp[5]=10;
+    uint32_t zpseudo=(((uint32_t)zip[12]<<8)|zip[13])+(((uint32_t)zip[14]<<8)|zip[15])+
+        (((uint32_t)zip[16]<<8)|zip[17])+(((uint32_t)zip[18]<<8)|zip[19])+17u+10u;
+    uint16_t pre_z=(uint16_t)~ref_csum16(NULL,0,zpseudo);
+    zudp[6]=(uint8_t)(pre_z>>8); zudp[7]=(uint8_t)pre_z;
+    /* Pick 2 payload bytes equal to ~sum(header+pseudo) so total 1's-complement sum == 0xffff -> ~0xffff == 0x0000. */
+    uint16_t pad=ref_csum16(zudp,8,0);
+    zudp[8]=(uint8_t)(pad>>8); zudp[9]=(uint8_t)pad;
+    nc_test_tun_rx((nc_span){zframe,sizeof zframe});
+    NC_ASSERT(nc_tun_read(io,&ub)==NC_OK && ub.len==30 && io->tun_rx_csum_partial==2);
+    NC_ASSERT(uout[26]==0xff && uout[27]==0xff);
+
+    /* 3. Unsupported GSO type is rejected and counted in tun_vnet_unexpected. */
+    uint8_t bad[sizeof(struct virtio_net_hdr)+40]={0};
+    struct virtio_net_hdr bv={.gso_type=VIRTIO_NET_HDR_GSO_TCPV6,.gso_size=1200};
+    memcpy(bad,&bv,hdr);
+    nc_test_tun_rx((nc_span){bad,sizeof bad});
+    NC_ASSERT(nc_tun_read(io,&ub)==NC_DROP && !ub.len && io->tun_vnet_unexpected==1);
+
+    /* 4. Plain TUN fallback write prepends a zero virtio_net_hdr. */
+    uint8_t wsrc[64]; for (size_t i=0;i<sizeof wsrc;++i) wsrc[i]=(uint8_t)(i+1);
+    NC_ASSERT(nc_tun_write(io,(nc_span){wsrc,sizeof wsrc})==NC_OK);
+    const nc_test_call *wcall=&nc_test_journal[nc_test_journal_count-1];
+    NC_ASSERT(!strcmp(wcall->name,"tun-write") && wcall->len==hdr+sizeof wsrc);
+    for (size_t i=0;i<hdr;++i) NC_ASSERT(wcall->data[i]==0);
+    NC_ASSERT(!memcmp(wcall->data+hdr,wsrc,sizeof wsrc));
+
+    nc_linux_close(io); NC_ASSERT(!nc_test_open_fds());
+}
+static void tun_tx_ring_close_skipped_when_disabled_on_zero_init_io(void) {
+    nc_test_linux_reset();
+    nc_linux *io=calloc(1,sizeof *io); NC_ASSERT(io);
+    io->tun=io->signal=io->nl=io->egress.nl=io->tunnel.udp=-1;
+    io->tunnel.udp_rx_ring.fd=io->tunnel.udp_rx_ring.monitor=-1;
+    io->tunnel_count=1;
+    /* Leave tun_tx_ring[*].fd == 0 as in calloc'd test fixtures (e.g. group_loopback). */
+    NC_ASSERT(!io->tun_writer_tx_ring && io->tun_tx_ring[0].fd==0 &&
+              io->tun_tx_ring[1].fd==0 && io->tun_tx_ring_owner.fd==0);
+    NC_ASSERT(nc_linux_close(io)==NC_OK);
+    NC_ASSERT(nc_test_calls("close")==0 && !nc_test_open_fds());
+}
 static void tun_offload_tcp4_loop_selects_worker_and_adaptive_512_boundary(void) {
     hybrid_offload_tcp=true; hybrid_ipv6=false;
     hybrid_delivery_probe_mode(NC_TUN_WRITER_UDP_THREAD,513,6,0,false,false,false);
@@ -6038,8 +9020,9 @@ static void tun_offload_adaptive_tcp4_tcp6_busy_writer_keeps_small_fifo(void) {
 /* The worker boundaries are immutable and independent of the owner's syscall
  * journal. A real borrowed fd plus real STOP eventfd exercises join/rebind;
  * no packet can escape to a network from these hooks. */
+#undef send
 #undef sendto
-#undef poll
+#undef write
 #include <stdatomic.h>
 typedef struct { atomic_int fd,once_error;atomic_uint attempts;bool accept;
     size_t lengths[64];nc_endpoint destinations[64]; } sender_loop_probe;
@@ -6064,7 +9047,7 @@ static int sender_loop_wait(void *context,struct pollfd *fds,nfds_t count,int ti
     (void)context;
     NC_ASSERT(count==1 || count==2);
     if (count==2) fds[1].revents=0;
-    return (int)syscall(SYS_poll,fds,1,timeout<20 ? timeout : 20);
+    return poll(fds,1,timeout<20 ? timeout : 20);
 }
 static void sender_loop_create(nc_linux *io,sender_loop_probe *p) {
     memset(p,0,sizeof *p);atomic_init(&p->fd,-1);atomic_init(&p->once_error,0);atomic_init(&p->attempts,0);
@@ -6072,7 +9055,7 @@ static void sender_loop_create(nc_linux *io,sender_loop_probe *p) {
     io->udp_sender_mode=NC_UDP_SENDER_THREAD;
     nc_udp_sender_test_hooks hooks={.context=p,.sendto=sender_loop_again,.poll=sender_loop_wait};
     NC_ASSERT(!nc_udp_sender_test_configure(io->udp_sender,&hooks));
-    NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->udp,false,(nc_endpoint){0}));
+    NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->tunnel.udp,false,(nc_endpoint){0}));
 }
 static void sender_loop_publish(nc_udp_sender *w,unsigned number) {
     nc_buf wire={0};NC_ASSERT(!nc_udp_sender_acquire(w,&wire));
@@ -6082,6 +9065,399 @@ static void sender_loop_publish(nc_udp_sender *w,unsigned number) {
 static void sender_loop_block_signals(sigset_t *old) {
     sigset_t set;sigemptyset(&set);sigaddset(&set,SIGINT);sigaddset(&set,SIGTERM);
     NC_ASSERT(!pthread_sigmask(SIG_BLOCK,&set,old));
+}
+typedef struct {
+    int old_fd;
+    atomic_int replacement;
+    atomic_bool blocked;
+} silence_sender_probe;
+static silence_sender_probe *silence_sender;
+static nc_linux *silence_sender_io;
+
+static ssize_t silence_sender_send(void *context,int fd,const void *data,size_t len,int flags) {
+    (void)flags;
+    silence_sender_probe *probe=context;
+    NC_ASSERT(len==148 && nc_load_le32(data)==1);
+    if (fd==probe->old_fd) {
+        atomic_store_explicit(&probe->blocked,true,memory_order_release);
+        errno=EAGAIN;
+        return -1;
+    }
+    atomic_store_explicit(&probe->replacement,fd,memory_order_release);
+    return (ssize_t)len;
+}
+static void silence_sender_poll(unsigned turn) {
+    nc_test_clock_timespec((struct timespec){(time_t)(1+turn),0},
+        (struct timespec){(time_t)(1700000001+turn),0});
+    if (turn!=2 && (turn!=24 || !silence_sender_io->tunnel.generation)) return;
+    const struct timespec pause={.tv_nsec=1000000};
+    for (unsigned n=0;n<1000;++n) {
+        if (turn==2 ? atomic_load_explicit(&silence_sender->blocked,memory_order_acquire) :
+            atomic_load_explicit(&silence_sender->replacement,memory_order_acquire)>=0) return;
+        NC_ASSERT(!nanosleep(&pause,NULL));
+    }
+    NC_ASSERT(false);
+}
+static void silent_server_restarts_blocked_sender(void) {
+    nc_test_linux_reset(); nc_test_sender_sockets(true);
+    nc_settings s; nc_netplan plan; egress_settings(&s,&plan);
+    plan.udp_sender_mode=NC_UDP_SENDER_THREAD;
+    plan.udp_connect=plan.udp_gso=true;
+    nc_linux *io=NULL;
+    NC_ASSERT(nc_linux_open(&s,&plan,&io)==NC_OK);
+    silence_sender_probe probe={.old_fd=io->tunnel.udp}; atomic_init(&probe.replacement,-1); atomic_init(&probe.blocked,false);
+    nc_udp_sender_test_hooks hooks={.context=&probe,.send=silence_sender_send,.poll=sender_loop_wait};
+    NC_ASSERT(!nc_udp_sender_test_configure(io->udp_sender,&hooks));
+    nc_crypto *crypto=NULL; nc_engine *engine=NULL;
+    nc_time now={1000,1700000001,0};
+    NC_ASSERT(nc_crypto_new(&crypto)==NC_OK && nc_engine_new(crypto,&s,now,&engine)==NC_OK);
+    silence_queue_ip(1);
+    nc_test_clock(now);
+    silence_sender=&probe; silence_sender_io=io;
+    nc_test_poll_script(24,silence_sender_poll);
+    sigset_t old; sender_loop_block_signals(&old);
+    char log[NC_TEST_LOOP_LOG_CAP(16384)];
+    NC_ASSERT(run_log(io,engine,log,sizeof log)==0);
+    NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL));
+    nc_udp_sender_stats stats;
+    NC_ASSERT(!nc_udp_sender_statistics(io->udp_sender,&stats) && stats.cancelled && stats.packets);
+    NC_ASSERT(io->tunnel.generation==1 && atomic_load(&probe.replacement)==io->tunnel.udp && io->tunnel.udp!=probe.old_fd);
+    nc_linux_close(io); nc_engine_free(engine); nc_crypto_free(crypto);
+    NC_ASSERT(!nc_test_open_fds());
+}
+static void cpu_affinity_owner_rebind_reapplies_new_sender_mask_and_falls_back(void) {
+    /* Before the first owner pin, a new sender already inherits original.
+     * The same holds when reading the original mask disabled auto at open. */
+    for (unsigned excluded=0;excluded<2;++excluded) for (unsigned disabled=0;disabled<2;++disabled) {
+        nc_test_linux_reset();nc_test_sender_sockets(true);
+        nc_test_affinity_config(15,disabled ? EPERM : 0,UINT_MAX,0,0);
+        nc_settings s;nc_netplan p;settings(&s,&p);
+        p.udp_connect=p.cpu_affinity_auto=p.cpu_affinity_owner_only=true;
+        p.cpu_affinity_others_excl=excluded!=0;p.udp_sender_mode=NC_UDP_SENDER_THREAD;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+        sigset_t old;sender_loop_block_signals(&old);
+        NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->tunnel.udp,true,io->tunnel.udp_endpoint));
+        size_t before=nc_test_affinity_snapshot(NULL,0);
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && nc_test_affinity_snapshot(NULL,0)==before);
+        NC_ASSERT(!io->cpu_owner_active && io->cpu_auto_disabled==(disabled!=0));
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+    }
+    for (unsigned mode=0;mode<3;++mode) {
+        nc_test_linux_reset();nc_test_sender_sockets(true);
+        nc_test_affinity_config(15,0,UINT_MAX,0,0);
+        nc_settings s;nc_netplan p;settings(&s,&p);
+        p.udp_connect=p.cpu_affinity_auto=p.cpu_affinity_owner_only=true;
+        p.cpu_affinity_others_excl=mode!=0;p.udp_sender_mode=NC_UDP_SENDER_THREAD;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+        sigset_t old;sender_loop_block_signals(&old);
+        NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->tunnel.udp,true,io->tunnel.udp_endpoint));
+        int incoming=0;nc_test_socket_option(SO_INCOMING_CPU,&incoming,sizeof incoming,0);
+        io->tunnel.udp_rx_messages=1;nc_linux_affinity_auto_check(io,&io->tunnel,1000);
+        NC_ASSERT(io->affinity_owner_cpu==1 && io->cpu_owner_active && !io->cpu_auto_disabled);
+        size_t before=nc_test_affinity_snapshot(NULL,0);
+        if (mode==2) nc_test_affinity_mask_fail(1,EACCES);
+        FILE *capture=tmpfile(),*saved=fdopen(dup(STDERR_FILENO),"w");NC_ASSERT(capture && saved);
+        NC_ASSERT(!fflush(stderr) && dup2(fileno(capture),STDERR_FILENO)>=0);
+        NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && !nc_udp_sender_joined(io->udp_sender));
+        /* Rebinding again after a failed mask must retain disabled auto,
+         * restore the new worker, and avoid a second warning. */
+        if (mode==2) NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
+        NC_ASSERT(!fflush(stderr) && dup2(fileno(saved),STDERR_FILENO)>=0 && !fclose(saved));
+        rewind(capture);char log[512];size_t n=fread(log,1,sizeof log-1,capture);log[n]=0;
+        NC_ASSERT(!ferror(capture) && feof(capture) && !fclose(capture));
+        nc_test_affinity_call notes[16];size_t count=nc_test_affinity_snapshot(notes,16);
+        NC_ASSERT(count<=16 && count>before && notes[before].tid>0 && notes[before].mask_bytes==sizeof(nc_cpu_mask));
+        nc_cpu_mask expected=io->cpu_original;
+        if (mode) expected.words[0]&=~2UL;
+        NC_ASSERT(!memcmp(notes[before].mask,&expected,sizeof expected));
+        NC_ASSERT(!strcmp(notes[before].name,mode ? "sched_maskaffinity_tid" : "sched_restoreaffinity_tid"));
+        if (mode==2) {
+            const char *warning=strstr(log,"io_diag affinity_auto_disabled=1");
+            NC_ASSERT(warning && !strstr(warning+1,"io_diag affinity_auto_disabled=1") &&
+                io->cpu_auto_disabled && !io->cpu_owner_active && io->affinity_owner_cpu==-1);
+            NC_ASSERT(notes[before].error==EACCES);
+            bool restored=false;
+            for (size_t i=before+1;i<count;++i)
+                if (notes[i].tid>0 && !strcmp(notes[i].name,"sched_restoreaffinity_tid") &&
+                    !memcmp(notes[i].mask,&io->cpu_original,sizeof io->cpu_original)) restored=true;
+            NC_ASSERT(restored);
+        } else NC_ASSERT(!n && !io->cpu_auto_disabled && io->affinity_owner_cpu==1);
+        NC_ASSERT(!io->cpu_auto_checked && !io->cpu_auto_collision && io->affinity_incoming_cpu==-1);
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+    }
+}
+typedef struct {
+    pthread_t owner;nc_engine *engine;
+    atomic_uint accepted;
+    unsigned owner_attempts,fail_at;int error;
+    struct { uint8_t bytes[256];size_t len;bool owner;nc_endpoint to; } records[8];
+} sender_inline_probe;
+static ssize_t sender_inline_record(sender_inline_probe *p,const void *data,size_t len,nc_endpoint to) {
+    bool owner=pthread_equal(pthread_self(),p->owner)!=0;
+    if (owner) {
+        nc_stats stats;nc_engine_stats(p->engine,&stats);
+        /* The engine has committed this output before the write hook runs. */
+        NC_ASSERT(stats.tx==(uint64_t)++p->owner_attempts);
+        if (p->owner_attempts==p->fail_at) {errno=p->error;return -1;}
+    }
+    unsigned n=atomic_load_explicit(&p->accepted,memory_order_relaxed);
+    NC_ASSERT(n<8 && len<=sizeof p->records[n].bytes);
+    memcpy(p->records[n].bytes,data,len);p->records[n].len=len;
+    p->records[n].owner=owner;p->records[n].to=to;
+    atomic_store_explicit(&p->accepted,n+1,memory_order_release);return (ssize_t)len;
+}
+static ssize_t sender_inline_write(void *context,int fd,const void *data,size_t len) {
+    NC_ASSERT(fcntl(fd,F_GETFL)&O_NONBLOCK);
+    return sender_inline_record(context,data,len,nc_test_source);
+}
+static ssize_t sender_inline_sendto(void *context,int fd,const void *data,size_t len,int flags,
+        const struct sockaddr *to,socklen_t size) {
+    (void)fd;NC_ASSERT(size==sizeof(struct sockaddr_in) && (flags&MSG_DONTWAIT) && (flags&MSG_NOSIGNAL));
+    const struct sockaddr_in *a=(const void *)to;nc_endpoint endpoint={.port=ntohs(a->sin_port)};
+    memcpy(endpoint.ipv4,&a->sin_addr,4);return sender_inline_record(context,data,len,endpoint);
+}
+static void sender_inline_create(nc_linux *io,nc_engine *e,sender_inline_probe *p,unsigned budget) {
+    memset(p,0,sizeof *p);p->owner=pthread_self();p->engine=e;atomic_init(&p->accepted,0);
+    io->tunnel.udp_connect=io->tunnel.udp_syscall_cheap=true;io->udp_sender_mode=NC_UDP_SENDER_THREAD;
+    io->udp_sender_inline=budget;
+    nc_stats stats;nc_engine_stats(e,&stats);io->tunnel.udp_endpoint=stats.endpoint;
+    NC_ASSERT(!nc_udp_sender_create(false,&io->udp_sender) && !nc_udp_sender_set_cheap(io->udp_sender,true));
+    nc_udp_sender_test_hooks hooks={.context=p,.write=sender_inline_write,.sendto=sender_inline_sendto,.poll=sender_loop_wait};
+    NC_ASSERT(!nc_udp_sender_test_configure(io->udp_sender,&hooks));
+    NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->tunnel.udp,true,stats.endpoint));
+}
+static void sender_inline_wait(sender_inline_probe *p,unsigned count) {
+    struct timespec pause={.tv_nsec=1000000};
+    for (unsigned n=0;n<1000 && atomic_load_explicit(&p->accepted,memory_order_acquire)<count;++n)
+        NC_ASSERT(!nanosleep(&pause,NULL));
+    NC_ASSERT(atomic_load_explicit(&p->accepted,memory_order_acquire)==count);
+}
+static void sender_inline_transport_batch(unsigned budget,int error,bool other_endpoint) {
+    nc_test_linux_reset();nc_test_sender_sockets(true);nc_settings s;nc_linux *io=opened(&s);
+    sigset_t old;sender_loop_block_signals(&old);nc_crypto *c=NULL;
+    NC_ASSERT(nc_crypto_new(&c)==NC_OK);nc_wg_fixture fixture;
+    nc_engine *e=nc_test_established(c,&s,&fixture),*reference=NULL;
+    NC_ASSERT(nc_engine_new(c,&s,fixture.now,&reference)==NC_OK && nc_test_engine_load(reference,&fixture)==NC_OK);
+    sender_inline_probe probe;sender_inline_create(io,e,&probe,budget);
+    if (other_endpoint) {++e->stats.endpoint.port;++reference->stats.endpoint.port;}
+    if (error) {probe.fail_at=2;probe.error=error;}
+    for (unsigned n=0;n<5;++n) {
+        uint8_t ip[24];nc_test_ip4(ip,true);ip[23]=(uint8_t)n;
+        NC_ASSERT(nc_engine_enqueue(e,(nc_span){ip,sizeof ip},fixture.now)==NC_OK);
+        NC_ASSERT(nc_engine_enqueue(reference,(nc_span){ip,sizeof ip},fixture.now)==NC_OK);
+    }
+    nc_engine_tick(e,fixture.now);nc_engine_tick(reference,fixture.now);
+    /* Both engines must draw the same new-handshake timer jitter. */
+    uint8_t entropy[512]={0};nc_test_crypto_random(c,(nc_span){entropy,sizeof entropy});
+    uint8_t expected[5][256];size_t lengths[5];
+    for (unsigned n=0;n<5;++n) {
+        nc_buf wire={expected[n],sizeof expected[n],0};nc_kind kind=0;
+        NC_ASSERT(nc_engine_next(reference,fixture.now,&wire,&kind)==NC_OK && kind==NC_TRANSPORT);
+        lengths[n]=wire.len;nc_engine_sent(reference,NC_OK,fixture.now);
+    }
+    nc_buf empty={expected[0],sizeof expected[0],0};nc_kind kind=0;
+    NC_ASSERT(nc_engine_next(reference,fixture.now,&empty,&kind)==NC_EMPTY);
+    nc_test_crypto_random(c,(nc_span){entropy,sizeof entropy});
+    bool immediate=true;NC_ASSERT(nc_test_linux_transmit(io,e,fixture.now,&immediate)==NC_OK && !immediate);
+    nc_test_crypto_random(c,(nc_span){0});
+    /* Includes nonce, queue, action budget and pending-output equality: a
+     * deferred send cannot hide another next/encrypt or a sent(AGAIN). */
+    NC_ASSERT(nc_test_engine_same_state(e,reference));
+    sender_inline_wait(&probe,5);NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));
+    unsigned inline_count=other_endpoint ? 0 : error ? 1 : budget<5 ? budget : 5;
+    for (unsigned n=0;n<5;++n) {
+        NC_ASSERT(probe.records[n].owner==(n<inline_count) && probe.records[n].len==lengths[n]);
+        NC_ASSERT(!memcmp(probe.records[n].bytes,expected[n],lengths[n]));
+        if (other_endpoint) NC_ASSERT(probe.records[n].to.port==e->stats.endpoint.port &&
+            !memcmp(probe.records[n].to.ipv4,e->stats.endpoint.ipv4,sizeof e->stats.endpoint.ipv4));
+    }
+    nc_udp_sender_stats stats;NC_ASSERT(!nc_udp_sender_statistics(io->udp_sender,&stats));
+    NC_ASSERT(stats.packets==5-inline_count && stats.inline_packets==inline_count && stats.inline_deferred==(error ? 1u : 0u));
+    NC_ASSERT(probe.owner_attempts==inline_count+(error ? 1u : 0u) && !stats.errors && !stats.cancelled);
+    NC_ASSERT(nc_udp_sender_test_released(io->udp_sender));
+    nc_engine_free(e);nc_engine_free(reference);nc_crypto_free(c);nc_linux_close(io);
+    NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+}
+static void sender_inline_preserves_five_packet_order_and_zero_path(void) {
+    const unsigned budgets[]={0,1,2,4,8};
+    for (unsigned n=0;n<sizeof budgets/sizeof budgets[0];++n) sender_inline_transport_batch(budgets[n],0,false);
+}
+static void sender_inline_deferred_retains_ciphertext_and_stops_inline(void) {
+    const int errors[]={EAGAIN,EWOULDBLOCK,ENOBUFS};
+    for (unsigned n=0;n<sizeof errors/sizeof errors[0];++n) sender_inline_transport_batch(8,errors[n],false);
+}
+static void sender_inline_other_endpoint_uses_only_fifo(void) {
+    sender_inline_transport_batch(8,0,true);
+}
+static void sender_inline_junk_and_handshake_use_owner(void) {
+    nc_test_linux_reset();nc_test_sender_sockets(true);nc_settings s;nc_linux *io=opened(&s);
+    sigset_t old;sender_loop_block_signals(&old);nc_crypto *c=NULL;nc_engine *e=NULL;
+    s.jc=2;s.jmin=s.jmax=4;nc_time now={1000,1700000000,0};
+    NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,now,&e)==NC_OK);
+    sender_inline_probe probe;sender_inline_create(io,e,&probe,8);
+    uint8_t ip[24];nc_test_ip4(ip,true);
+    NC_ASSERT(nc_engine_enqueue(e,(nc_span){ip,sizeof ip},now)==NC_OK);nc_engine_tick(e,now);
+    bool immediate=false;NC_ASSERT(nc_test_linux_transmit(io,e,now,&immediate)==NC_OK);
+    sender_inline_wait(&probe,3);NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));
+    NC_ASSERT(probe.owner_attempts==3 && probe.records[0].len==4 && probe.records[1].len==4 && probe.records[2].len==148);
+    for (unsigned n=0;n<3;++n) NC_ASSERT(probe.records[n].owner);
+    nc_udp_sender_stats stats;NC_ASSERT(!nc_udp_sender_statistics(io->udp_sender,&stats));
+    NC_ASSERT(stats.inline_packets==3 && !stats.packets && !stats.inline_deferred && !stats.errors);
+    nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);
+    NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+}
+static void sender_inline_cookie_to_primary_keeps_following_handshake_in_fifo(void) {
+    nc_test_linux_reset();nc_test_sender_sockets(true);nc_settings s;nc_linux *io=opened(&s);
+    sigset_t old;sender_loop_block_signals(&old);nc_crypto *c=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+    nc_time now={1000,1700000000,0};nc_settings sa,sb;nc_engine *a=NULL,*b=NULL;
+    nc_test_pair(c,&sa,&sb,&a,&b,now);
+    uint8_t bytes[1600],plain[1600],ip[24],bad[3]={0};nc_test_ip4(ip,true);
+    nc_buf wire={bytes,sizeof bytes,0},out={plain,sizeof plain,0};nc_kind kind=0;nc_rx_result result;
+    NC_ASSERT(nc_engine_enqueue(a,(nc_span){ip,sizeof ip},now)==NC_OK &&
+        nc_engine_next(a,now,&wire,&kind)==NC_OK && kind==NC_INIT);nc_engine_sent(a,NC_OK,now);
+    nc_endpoint later={{203,0,113,99},3333};
+    for (unsigned n=0;n<32;++n) NC_ASSERT(nc_engine_receive(b,(nc_span){bad,sizeof bad},later,now,&out,&result)!=NC_OK);
+    NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},sb.endpoint,now,&out,&result)==NC_AGAIN);
+    /* A cookie takes precedence over this ordinary handshake. Both have the
+     * connected peer as destination, so kind alone must keep the first FIFO. */
+    nc_test_ip4(ip,false);NC_ASSERT(nc_engine_enqueue(b,(nc_span){ip,sizeof ip},now)==NC_OK);nc_engine_tick(b,now);
+    sender_inline_probe probe;sender_inline_create(io,b,&probe,8);
+    io->tunnel.cookie_associated=true;io->tunnel.cookie_to=sb.endpoint;
+    NC_ASSERT(!memcmp(&io->tunnel.cookie_to,&io->tunnel.udp_endpoint,sizeof io->tunnel.udp_endpoint));
+    bool immediate=false;NC_ASSERT(nc_test_linux_transmit(io,b,now,&immediate)==NC_OK && !io->tunnel.cookie_associated);
+    sender_inline_wait(&probe,2);NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));
+    NC_ASSERT(!probe.owner_attempts && !probe.records[0].owner && !probe.records[1].owner &&
+        probe.records[0].len==64 && probe.records[1].len==148);
+    nc_udp_sender_stats stats;NC_ASSERT(!nc_udp_sender_statistics(io->udp_sender,&stats));
+    NC_ASSERT(stats.packets==2 && !stats.inline_packets && !stats.inline_deferred && !stats.errors);
+    nc_stats engine;nc_engine_stats(b,&engine);NC_ASSERT(engine.tx==2 && engine.queued==1);
+    nc_engine_free(a);nc_engine_free(b);nc_crypto_free(c);nc_linux_close(io);
+    NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+}
+static void sender_inline_final_diagnostics_are_opt_in_and_bounded(void) {
+#if !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+    for (unsigned enabled=0;enabled<2;++enabled) {
+        nc_test_linux_reset();nc_test_sender_sockets(true);nc_settings s;nc_linux *io=opened(&s);
+        sigset_t old;sender_loop_block_signals(&old);nc_crypto *c=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+        nc_wg_fixture fixture;nc_engine *e=nc_test_established(c,&s,&fixture);
+        sender_inline_probe probe;sender_inline_create(io,e,&probe,enabled ? 8 : 0);
+        if (enabled) {probe.fail_at=2;probe.error=EAGAIN;}
+        uint8_t ip[24];nc_test_ip4(ip,true);
+        for (unsigned n=0;n<2;++n) NC_ASSERT(nc_engine_enqueue(e,(nc_span){ip,sizeof ip},fixture.now)==NC_OK);
+        nc_engine_tick(e,fixture.now);bool immediate=false;
+        NC_ASSERT(nc_test_linux_transmit(io,e,fixture.now,&immediate)==NC_OK);
+        sender_inline_wait(&probe,2);NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));
+        nc_test_clock(fixture.now);nc_test_poll_script(0,NULL);char log[NC_TEST_LOOP_LOG_CAP(16384)];
+        NC_ASSERT(run_log(io,e,log,sizeof log)==0);
+        if (enabled) NC_ASSERT(diagnostic(log,"udp_sender_inline_packets")==1 && diagnostic(log,"udp_sender_inline_deferred")==1);
+        else NC_ASSERT(!strstr(log,"udp_sender_inline_packets=") && !strstr(log,"udp_sender_inline_deferred="));
+        const char *line=strstr(log,"io_diag io_drops=");NC_ASSERT(line);
+        const char *end=strchr(line,'\n');NC_ASSERT(end && (size_t)(end-line)<960);
+        nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);
+        NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+    }
+#endif
+}
+static void sender_inline_fatal_error_rebinds_after_committing_once(void) {
+    nc_test_linux_reset();nc_test_sender_sockets(true);nc_settings s;nc_linux *io=opened(&s);
+    sigset_t old;sender_loop_block_signals(&old);nc_crypto *c=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+    nc_wg_fixture fixture;nc_engine *e=nc_test_established(c,&s,&fixture);
+    sender_inline_probe probe;sender_inline_create(io,e,&probe,2);probe.fail_at=1;probe.error=EBADF;
+    uint8_t ip[24];nc_test_ip4(ip,true);NC_ASSERT(nc_engine_enqueue(e,(nc_span){ip,sizeof ip},fixture.now)==NC_OK);
+    nc_engine_tick(e,fixture.now);io->tunnel.engine=e;int retired=io->tunnel.udp;bool immediate=true;
+    NC_ASSERT(nc_test_linux_transmit(io,e,fixture.now,&immediate)==NC_OK && !immediate);
+    NC_ASSERT(io->tunnel.generation==1 && io->drops==1 && io->tunnel.udp!=retired && probe.owner_attempts==1);
+    nc_stats engine;nc_engine_stats(e,&engine);NC_ASSERT(engine.tx==1 && !engine.queued);
+    NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));nc_udp_sender_stats stats;
+    NC_ASSERT(!nc_udp_sender_statistics(io->udp_sender,&stats) && stats.errors==1 && !stats.packets && !stats.inline_packets);
+    NC_ASSERT(!stats.inline_deferred && !atomic_load(&probe.accepted) && nc_udp_sender_test_released(io->udp_sender));
+    io->tunnel.engine=NULL;nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);
+    NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+}
+static nc_linux *fixed_retry_io;
+static void fixed_port_retry_turn(unsigned turn) {
+    nc_linux_tunnel *t=&fixed_retry_io->tunnel;
+    const nc_test_call *poll_call=&nc_test_journal[nc_test_journal_count-1];
+    if (turn==2) {
+        NC_ASSERT(!strcmp(poll_call->name,"poll") && poll_call->fd==-1 && poll_call->arg==1000);
+        NC_ASSERT(t->udp==-1 && !t->bound_port && t->rebind_attempts==1 && !t->generation);
+        NC_ASSERT(nc_udp_sender_joined(fixed_retry_io->udp_sender));
+    } else if (turn==3) {
+        NC_ASSERT(t->udp>=0 && t->rebind_attempts==2 && t->rebind_successes==1 && t->generation==1);
+        if (fixed_retry_io->udp_sender) {
+            NC_ASSERT(!nc_udp_sender_joined(fixed_retry_io->udp_sender));
+            /* The sender committed the failed datagram, so the handshake
+             * retry is still subject to the protocol's send interval. */
+            nc_time now; NC_ASSERT(nc_clock_read(&now)==NC_OK);
+            uint64_t deadline=nc_engine_deadline(t->engine);
+            if (deadline>now.mono_ms && deadline<UINT64_MAX) {
+                now.mono_ms=deadline; nc_test_clock(now);
+            }
+        }
+    }
+}
+static void check_fixed_port_retry(bool threaded) {
+    nc_test_linux_reset(); nc_test_sender_sockets(threaded);
+    nc_settings s; nc_netplan p; settings(&s,&p); s.listen_port=51821;
+    nc_linux *io=NULL; NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+    nc_crypto *c=NULL; nc_engine *e=NULL; nc_time now={1000,1700000000,0};
+    NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,now,&e)==NC_OK);
+    sender_inline_probe probe; sigset_t old;
+    if (threaded) {
+        sender_loop_block_signals(&old);
+        sender_inline_create(io,e,&probe,2); probe.fail_at=1; probe.error=EBADF;
+        NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));
+    } else nc_test_send_short(false);
+    uint8_t ip[24]; nc_test_ip4(ip,true); nc_test_tun_rx((nc_span){ip,sizeof ip});
+    nc_test_syscall_fail("bind",EADDRINUSE,1);
+    fixed_retry_io=io; nc_test_poll_script(3,fixed_port_retry_turn);
+    char log[NC_TEST_LOOP_LOG_CAP(16384)],expected[96];
+    NC_ASSERT(run_log(io,e,log,sizeof log)==0 && io->tunnel.bound_port==s.listen_port);
+    NC_ASSERT(snprintf(expected,sizeof expected,"field=UDP_rebind listen_port=%u errno=%d retry_s=1",
+        (unsigned)s.listen_port,EADDRINUSE)>0 && strstr(log,expected));
+    if (threaded) NC_ASSERT(probe.owner_attempts==2 && atomic_load(&probe.accepted)==1);
+    else NC_ASSERT(nc_test_calls("sendto")==2);
+    fixed_retry_io=NULL; nc_engine_free(e); nc_crypto_free(c); nc_linux_close(io);
+    NC_ASSERT(!nc_test_open_fds());
+    if (threaded) NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL));
+}
+static void fixed_port_inline_retries_after_bind_failure(void) { check_fixed_port_retry(false); }
+static void fixed_port_sender_restarts_after_bind_failure(void) {
+#if !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+    check_fixed_port_retry(true);
+#endif
+}
+static void fail_group_clock_read(unsigned turn) {
+    if (turn==1) nc_test_syscall_fail("clock_gettime",EIO,1);
+}
+static void regress_group_clock(unsigned turn) {
+    if (turn==1) nc_test_clock_timespec((struct timespec){.tv_nsec=999999999},
+        (struct timespec){.tv_sec=1700000000});
+}
+static void check_group_loop_error(unsigned fault,const char *reason,int error) {
+    nc_test_linux_reset(); nc_settings a,b; nc_netplan p; settings(&a,&p);
+    b=a; b.sk[1]^=1; b.addresses[0].addr[3]=4;
+    const nc_settings *members[]={&a,&b}; nc_linux *io=NULL;
+    NC_ASSERT(nc_linux_open_group(members,2,&p,&io)==NC_OK);
+    nc_crypto *c=NULL; nc_engine *e[2]={0}; nc_time now={1000,1700000000,0};
+    NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&a,now,&e[0])==NC_OK &&
+        nc_engine_new(c,&b,now,&e[1])==NC_OK && nc_linux_set_engines(io,e,2)==NC_OK);
+    if (fault==0) nc_test_syscall_fail("signal-read",error,1);
+    if (fault==1) nc_test_signal_short_read();
+    nc_test_poll_script(fault<2 ? 0 : 1,fault<2 ? NULL : fault==2 ? fail_group_clock_read : regress_group_clock);
+    char log[NC_TEST_LOOP_LOG_CAP(16384)],expected[128];
+    NC_ASSERT(run_log(io,e[0],log,sizeof log)==1);
+    NC_ASSERT(snprintf(expected,sizeof expected,"reason=%s errno=%d",reason,error)>0 && strstr(log,expected));
+    nc_linux_close(io); nc_engine_free(e[0]); nc_engine_free(e[1]); nc_crypto_free(c);
+    NC_ASSERT(!nc_test_open_fds());
+}
+static void group_signal_read_logs_reason(void) {
+    check_group_loop_error(0,"read_signalfd",EBADF);
+    check_group_loop_error(1,"signalfd_short_read",EPROTO);
+}
+static void group_clock_update_logs_reason(void) {
+    check_group_loop_error(2,"clock_tick",EIO);
+    check_group_loop_error(3,"monotonic_regressed",ERANGE);
 }
 static void sender_full_ring_does_not_call_next_or_consume_nonce(void) {
     nc_test_linux_reset();nc_test_sender_sockets(true);
@@ -6104,8 +9480,8 @@ static void sender_full_ring_does_not_call_next_or_consume_nonce(void) {
     NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));nc_udp_sender_stats stats;
     NC_ASSERT(!nc_udp_sender_statistics(io->udp_sender,&stats));
     NC_ASSERT(stats.queue_full==1 && stats.cancelled==64 && !stats.packets);
-    NC_ASSERT(nc_udp_sender_test_erased(io->udp_sender));
-    NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->udp,false,(nc_endpoint){0}));
+    NC_ASSERT(nc_udp_sender_test_released(io->udp_sender));
+    NC_ASSERT(!nc_udp_sender_start(io->udp_sender,io->tunnel.udp,false,(nc_endpoint){0}));
     NC_ASSERT(nc_test_linux_transmit(io,e,f.now,&immediate)==NC_OK);
     nc_stats engine;nc_engine_stats(e,&engine);NC_ASSERT(engine.tx==1 && engine.queued==0);
     NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));
@@ -6120,23 +9496,23 @@ static void sender_rebind_joins_and_wipes_before_fd_recycling(void) {
     for (unsigned i=0;i<NC_UDP_SENDER_CAPACITY;++i) sender_loop_publish(io->udp_sender,i);
     NC_ASSERT(!nc_udp_sender_kick(io->udp_sender));
     for (unsigned generation=1;generation<=3;++generation) {
-        int previous=io->udp;NC_ASSERT(nc_udp_rebind(io)==NC_OK);
-        NC_ASSERT(io->generation==generation && io->udp!=previous &&
+        int previous=io->tunnel.udp;NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK);
+        NC_ASSERT(io->tunnel.generation==generation && io->tunnel.udp!=previous &&
             !nc_udp_sender_joined(io->udp_sender) && !nc_udp_sender_full(io->udp_sender));
         NC_ASSERT(fcntl(previous,F_GETFL)==-1 && errno==EBADF);
         /* Recycle precisely the retired numeric descriptor as foreign state.
          * The current worker must report only the explicit replacement fd. */
-        int foreign=fcntl(io->udp,F_DUPFD_CLOEXEC,previous);NC_ASSERT(foreign==previous);
+        int foreign=fcntl(io->tunnel.udp,F_DUPFD_CLOEXEC,previous);NC_ASSERT(foreign==previous);
         unsigned attempts=atomic_load_explicit(&probe.attempts,memory_order_acquire);
         sender_loop_publish(io->udp_sender,generation);NC_ASSERT(!nc_udp_sender_kick(io->udp_sender));
         struct timespec pause={.tv_nsec=1000000};
         for (unsigned n=0;n<1000 && atomic_load_explicit(&probe.attempts,memory_order_acquire)==attempts;++n)
             NC_ASSERT(!nanosleep(&pause,NULL));
         NC_ASSERT(atomic_load_explicit(&probe.attempts,memory_order_acquire)>attempts &&
-            atomic_load_explicit(&probe.fd,memory_order_acquire)==io->udp);
+            atomic_load_explicit(&probe.fd,memory_order_acquire)==io->tunnel.udp);
         NC_ASSERT(!syscall(SYS_close,foreign));
     }
-    int last=io->udp;nc_linux_close(io);
+    int last=io->tunnel.udp;nc_linux_close(io);
     NC_ASSERT(!nc_test_open_fds() && fcntl(last,F_GETFL)==-1 && errno==EBADF);
     NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL));
 }
@@ -6146,20 +9522,70 @@ static void sender_worker_error_reaches_owner_and_rebinds(void) {
     nc_settings s;nc_linux *io=opened(&s);sender_loop_probe probe;sigset_t old;
     sender_loop_block_signals(&old);sender_loop_create(io,&probe);
     nc_crypto *c=NULL;nc_engine *e=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK);
-    nc_time now={1000,1700000000,0};NC_ASSERT(nc_engine_new(c,&s,now,&e)==NC_OK);io->engine=e;
+    nc_time now={1000,1700000000,0};NC_ASSERT(nc_engine_new(c,&s,now,&e)==NC_OK);io->tunnel.engine=e;
     atomic_store(&probe.once_error,EBADF);sender_loop_publish(io->udp_sender,1);
     NC_ASSERT(!nc_udp_sender_kick(io->udp_sender));
     struct pollfd ready={nc_udp_sender_ready_fd(io->udp_sender),POLLIN,0};
-    NC_ASSERT(syscall(SYS_poll,&ready,1,1000)>0 && nc_udp_sender_error(io->udp_sender)==EBADF);
-    int retired=io->udp;bool immediate=true;
+    NC_ASSERT(poll(&ready,1,1000)>0 && nc_udp_sender_error(io->udp_sender)==EBADF);
+    int retired=io->tunnel.udp;bool immediate=true;
     NC_ASSERT(nc_test_linux_transmit(io,e,now,&immediate)==NC_OK && !immediate);
-    NC_ASSERT(io->generation==1 && io->drops==1 && io->udp!=retired &&
+    NC_ASSERT(io->tunnel.generation==1 && io->drops==1 && io->tunnel.udp!=retired &&
         !nc_udp_sender_joined(io->udp_sender) && !nc_udp_sender_error(io->udp_sender));
     NC_ASSERT(fcntl(retired,F_GETFL)==-1 && errno==EBADF);
     NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));nc_udp_sender_stats stats;
     NC_ASSERT(!nc_udp_sender_statistics(io->udp_sender,&stats) && stats.errors==1 && stats.cancelled==1 && !stats.packets);
-    io->engine=NULL;nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);
+    io->tunnel.engine=NULL;nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);
     NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+}
+static void deferred_draw_failure_keeps_cookie_destination(void) {
+    for (unsigned threaded=0;threaded<2;++threaded) {
+        nc_test_linux_reset();nc_test_sender_sockets(threaded);
+        nc_settings s,sa,sb;nc_linux *io=opened(&s);sender_loop_probe probe;sigset_t old;
+        sender_loop_block_signals(&old);
+        if (threaded) { sender_loop_create(io,&probe);probe.accept=true; }
+        nc_crypto *c=NULL;nc_engine *a=NULL,*b=NULL;nc_time now={1000,1700000000,0};
+        NC_ASSERT(nc_crypto_new(&c)==NC_OK);nc_test_pair(c,&sa,&sb,&a,&b,now);
+        b->s.timers[NC_MAX_ATTEMPTS]=(nc_range){2,4};
+        nc_test_crypto_fault(c,NC_CRYPTO,1);nc_engine_rebind(b);nc_test_crypto_fault(c,NC_CRYPTO,0);
+        NC_ASSERT(b->error==NC_CRYPTO);
+        uint8_t bytes[1600],plain[24],bad[3]={0};nc_buf wire={bytes,sizeof bytes,0},out={plain,sizeof plain,0};
+        nc_kind kind;nc_rx_result r;nc_endpoint challenger={{198,51,100,8},2222};
+        NC_ASSERT(nc_engine_connect(a,now)==NC_OK && nc_engine_next(a,now,&wire,&kind)==NC_OK && kind==NC_INIT);
+        nc_engine_sent(a,NC_OK,now);
+        for (unsigned i=0;i<32;++i) NC_ASSERT(nc_engine_receive(b,(nc_span){bad,3},challenger,now,&out,&r)==NC_DROP);
+        NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},challenger,now,&out,&r)==NC_AGAIN);
+        io->tunnel.cookie_associated=true;io->tunnel.cookie_to=challenger;
+        bool immediate=false;
+        NC_ASSERT(nc_test_linux_transmit(io,b,now,&immediate)==NC_OK && io->engine_tx_failed);
+        NC_ASSERT(!io->tunnel.cookie_associated && !b->want_cookie && b->stats.tx==1 && !b->stats.handshakes);
+        if (threaded) {
+            struct timespec pause={.tv_nsec=1000000};
+            for (unsigned n=0;n<1000 && !atomic_load_explicit(&probe.attempts,memory_order_acquire);++n)
+                NC_ASSERT(!nanosleep(&pause,NULL));
+            NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));
+            NC_ASSERT(atomic_load(&probe.attempts)==1 && probe.lengths[0]==64 &&
+                !memcmp(&probe.destinations[0],&challenger,sizeof challenger));
+        } else {
+            NC_ASSERT(nc_test_calls("sendto")==1);
+            for (size_t i=0;i<nc_test_journal_count;++i) if (!strcmp(nc_test_journal[i].name,"sendto"))
+                NC_ASSERT(nc_test_journal[i].len==64 && !memcmp(&nc_test_journal[i].endpoint,&challenger,sizeof challenger));
+        }
+        NC_ASSERT(nc_engine_deadline(b)==now.mono_ms+1000 && !memcmp(&b->stats.endpoint,&sb.endpoint,sizeof sb.endpoint));
+        nc_engine_free(a);nc_engine_free(b);nc_crypto_free(c);nc_linux_close(io);
+        NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+    }
+}
+static void signal_before_next_reports_deferred_draw_failure(void) {
+    nc_test_linux_reset();nc_settings s;nc_linux *io=opened(&s);
+    nc_crypto *c=NULL;nc_engine *e=NULL;nc_time now={1000,1700000000,0};
+    s.timers[NC_MAX_ATTEMPTS]=(nc_range){2,4};
+    NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,now,&e)==NC_OK);
+    nc_test_crypto_fault(c,NC_CRYPTO,1);nc_engine_rebind(e);nc_test_crypto_fault(c,NC_CRYPTO,0);
+    NC_ASSERT(e->error==NC_CRYPTO);nc_test_poll_script(0,NULL);
+    char log[NC_TEST_LOOP_LOG_CAP(16384)];
+    NC_ASSERT(run_log(io,e,log,sizeof log)==1 && !nc_test_calls("sendto"));
+    NC_ASSERT(strstr(log,"drop field=engine_TX line=0 code=10\n"));
+    nc_engine_free(e);nc_crypto_free(c);nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
 }
 static void sender_engine_junk_handshake_and_cookie_keep_fifo_destination(void) {
     nc_test_linux_reset();nc_test_sender_sockets(true);
@@ -6186,9 +9612,9 @@ static void sender_engine_junk_handshake_and_cookie_keep_fifo_destination(void) 
     nc_endpoint challenger={{198,51,100,8},2222},later={{203,0,113,99},3333};
     for (unsigned n=0;n<32;++n) NC_ASSERT(nc_engine_receive(b,(nc_span){bad,sizeof bad},later,now,&out,&result)!=NC_OK);
     NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},challenger,now,&out,&result)==NC_AGAIN);
-    io->cookie_associated=true;io->cookie_to=challenger;
+    io->tunnel.cookie_associated=true;io->tunnel.cookie_to=challenger;
     NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},later,now,&out,&result)!=NC_OK);
-    NC_ASSERT(nc_test_linux_transmit(io,b,now,&immediate)==NC_OK && !io->cookie_associated);
+    NC_ASSERT(nc_test_linux_transmit(io,b,now,&immediate)==NC_OK && !io->tunnel.cookie_associated);
     for (unsigned n=0;n<1000 && !atomic_load_explicit(&probe.attempts,memory_order_acquire);++n)
         NC_ASSERT(!nanosleep(&pause,NULL));
     NC_ASSERT(!nc_udp_sender_stop(io->udp_sender));
@@ -6244,12 +9670,12 @@ static nc_linux *loop_rebind_io;
 static int loop_rebind_fd;
 static void loop_wait_recycle_hook(unsigned turn) {
     if (turn!=2) return;
-    loop_rebind_fd=loop_rebind_io->udp;uint64_t generation=loop_rebind_io->generation;
+    loop_rebind_fd=loop_rebind_io->tunnel.udp;uint64_t generation=loop_rebind_io->tunnel.generation;
     /* Rebind opens its replacement first. Two atomic replacements between
      * waits recycle the original number without violating that ownership. */
-    NC_ASSERT(nc_udp_rebind(loop_rebind_io)==NC_OK && loop_rebind_io->udp!=loop_rebind_fd);
-    NC_ASSERT(nc_udp_rebind(loop_rebind_io)==NC_OK && loop_rebind_io->udp==loop_rebind_fd &&
-        loop_rebind_io->generation==generation+2);
+    NC_ASSERT(nc_udp_rebind(loop_rebind_io,&loop_rebind_io->tunnel)==NC_OK && loop_rebind_io->tunnel.udp!=loop_rebind_fd);
+    NC_ASSERT(nc_udp_rebind(loop_rebind_io,&loop_rebind_io->tunnel)==NC_OK && loop_rebind_io->tunnel.udp==loop_rebind_fd &&
+        loop_rebind_io->tunnel.generation==generation+2);
     uint8_t bad[64]={4};nc_test_rx((nc_span){bad,sizeof bad},nc_test_source,0);
 }
 static void loop_wait_rebind_same_numeric_fd_preserves_receive_events(void) {
@@ -6258,9 +9684,9 @@ static void loop_wait_rebind_same_numeric_fd_preserves_receive_events(void) {
     nc_crypto *c=NULL;nc_engine *e=NULL;NC_ASSERT(nc_crypto_new(&c)==NC_OK &&
         nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
     loop_rebind_fd=-1;nc_test_poll_script(4,loop_wait_recycle_hook);
-    NC_ASSERT(nc_linux_run(loop_rebind_io,e)==0 && loop_rebind_fd>=0 && loop_rebind_io->generation==2);
-    NC_ASSERT(loop_rebind_io->udp==loop_rebind_fd && loop_rebind_io->udp_rx_messages==1 &&
-        loop_rebind_io->engine_rx_rejects==1 && !nc_test_rx_available());
+    NC_ASSERT(nc_linux_run(loop_rebind_io,e)==0 && loop_rebind_fd>=0 && loop_rebind_io->tunnel.generation==2);
+    NC_ASSERT(loop_rebind_io->tunnel.udp==loop_rebind_fd && loop_rebind_io->tunnel.udp_rx_messages==1 &&
+        loop_rebind_io->tunnel.engine_rx_rejects==1 && !nc_test_rx_available());
     nc_engine_free(e);nc_crypto_free(c);nc_linux_close(loop_rebind_io);loop_rebind_io=NULL;
     NC_ASSERT(!nc_test_open_fds());
 }
@@ -6268,20 +9694,20 @@ static nc_linux *loop_sender_io;
 static sender_loop_probe *loop_sender_probe;
 static void loop_wait_sender_recover_hook(unsigned turn) {
     if (turn>3) return;
-    NC_ASSERT(loop_sender_io->generation==turn-1);
+    NC_ASSERT(loop_sender_io->tunnel.generation==turn-1);
     if (turn<3) atomic_store(&loop_sender_probe->once_error,EBADF);
     sender_loop_publish(loop_sender_io->udp_sender,turn);
     NC_ASSERT(!nc_udp_sender_kick(loop_sender_io->udp_sender));
     if (turn<3) {
         struct pollfd ready={nc_udp_sender_ready_fd(loop_sender_io->udp_sender),POLLIN,0};
-        NC_ASSERT(syscall(SYS_poll,&ready,1,1000)>0 &&
+        NC_ASSERT(poll(&ready,1,1000)>0 &&
             nc_udp_sender_error(loop_sender_io->udp_sender)==EBADF);
     } else {
         struct timespec pause={.tv_nsec=1000000};
         for (unsigned n=0;n<1000 && atomic_load_explicit(&loop_sender_probe->attempts,memory_order_acquire)<3;++n)
             NC_ASSERT(!nanosleep(&pause,NULL));
         NC_ASSERT(atomic_load_explicit(&loop_sender_probe->attempts,memory_order_acquire)==3 &&
-            atomic_load_explicit(&loop_sender_probe->fd,memory_order_acquire)==loop_sender_io->udp);
+            atomic_load_explicit(&loop_sender_probe->fd,memory_order_acquire)==loop_sender_io->tunnel.udp);
         uint8_t bad[64]={4};nc_test_rx((nc_span){bad,sizeof bad},nc_test_source,0);
     }
 }
@@ -6296,7 +9722,7 @@ static void loop_wait_sender_recover_keeps_ready_and_udp_events(void) {
     sigset_t old;sender_loop_block_signals(&old);nc_crypto *c=NULL;nc_engine *e=NULL;
     NC_ASSERT(nc_crypto_new(&c)==NC_OK && nc_engine_new(c,&s,(nc_time){1000,1700000000,0},&e)==NC_OK);
     nc_test_poll_script(4,loop_wait_sender_recover_hook);
-    NC_ASSERT(nc_linux_run(loop_sender_io,e)==0 && loop_sender_io->generation==2 && loop_sender_io->drops==2);
+    NC_ASSERT(nc_linux_run(loop_sender_io,e)==0 && loop_sender_io->tunnel.generation==2 && loop_sender_io->drops==2);
     /* Rebind also starts an engine handshake. Its final queued INIT may be
      * sent or cancelled at STOP; the first three manual sends stay exact. */
     nc_udp_sender_stats stats;NC_ASSERT(!nc_udp_sender_statistics(loop_sender_io->udp_sender,&stats) &&
@@ -6304,7 +9730,7 @@ static void loop_wait_sender_recover_keeps_ready_and_udp_events(void) {
     NC_ASSERT(atomic_load_explicit(&probe.attempts,memory_order_acquire)==stats.packets+2);
     for (unsigned i=0;i<3;++i) NC_ASSERT(probe.lengths[i]==1 &&
         !memcmp(&probe.destinations[i],&nc_test_source,sizeof nc_test_source));
-    NC_ASSERT(loop_sender_io->udp_rx_messages==1 && loop_sender_io->engine_rx_rejects==1);
+    NC_ASSERT(loop_sender_io->tunnel.udp_rx_messages==1 && loop_sender_io->tunnel.engine_rx_rejects==1);
     nc_engine_free(e);nc_crypto_free(c);nc_linux_close(loop_sender_io);loop_sender_io=NULL;loop_sender_probe=NULL;
     NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
 }
@@ -6379,14 +9805,365 @@ static void status_interval_netplan_rejects_outside_range_before_io(void) {
         NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_INVALID && !io && !nc_test_journal_count);
     }
 }
+/* Drop-gate tests use packet GSO's real configuration while keeping the
+ * writer joined. All UDP/socket operations remain in the syscall fixture. */
+static void tun_gso_drop_settings(nc_settings *s,nc_netplan *p,unsigned milliseconds) {
+    settings(s,p);
+    p->disable_udp_service_diagnostics=true;
+    p->tun_writer_mode=NC_TUN_WRITER_THREAD;
+    p->tun_writer_path=NC_TUN_WRITER_PATH_PACKET;
+    p->tun_writer_gso_tcp=8;p->tun_writer_gso_drop_ms=milliseconds;
+}
+static unsigned tun_gso_drop_socket_options(unsigned *ordinal) {
+    unsigned count=0,sets=0;
+    for(size_t i=0;i<nc_test_journal_count;++i) {
+        const nc_test_call *r=&nc_test_journal[i];
+        if(strcmp(r->name,"setsockopt"))continue;
+        ++sets;
+        if(r->flags==SOL_SOCKET && r->arg==SO_RXQ_OVFL) {
+            NC_ASSERT(r->len==sizeof(int) && r->oif==1);
+            ++count;if(ordinal)*ordinal=sets;
+        }
+    }
+    return count;
+}
+static void tun_gso_drop_netplan_bounds_and_socket_setup_fail_closed(void) {
+    const unsigned invalid[]={1,49,5001,UINT_MAX};
+    for(size_t i=0;i<sizeof invalid/sizeof invalid[0];++i) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;tun_gso_drop_settings(&s,&p,invalid[i]);
+        nc_linux *io=NULL;
+        NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID &&
+            nc_linux_open(&s,&p,&io)==NC_INVALID && !io && !nc_test_journal_count);
+    }
+    nc_test_linux_reset();nc_settings s;nc_netplan p;tun_gso_drop_settings(&s,&p,300);
+    p.tun_writer_gso_tcp=0;nc_linux *io=NULL;
+    NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID &&
+        nc_linux_open(&s,&p,&io)==NC_INVALID && !io && !nc_test_journal_count);
+    const unsigned valid[]={0,50,300,5000};
+    for(size_t i=0;i<sizeof valid/sizeof valid[0];++i) {
+        tun_gso_drop_settings(&s,&p,valid[i]);
+        NC_ASSERT(!p.clock_counter && nc_netplan_validate(&s,&p)==NC_OK);
+    }
+    unsigned option_ordinal=0;
+    for(unsigned enabled=0;enabled<2;++enabled) {
+        nc_test_linux_reset();tun_gso_drop_settings(&s,&p,enabled ? 300 : 0);
+        NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK && io &&
+            io->tun_writer_gso_drop_ms==p.tun_writer_gso_drop_ms &&
+            io->tun_packet.gso_drop_ms==p.tun_writer_gso_drop_ms &&
+            atomic_load_explicit(&io->tun_packet.gso_drop_allowed,memory_order_acquire));
+        NC_ASSERT(tun_gso_drop_socket_options(enabled ? &option_ordinal : NULL)==enabled);
+        if(enabled) {
+            size_t option=SIZE_MAX,bound=SIZE_MAX;
+            for(size_t i=0;i<nc_test_journal_count;++i) {
+                const nc_test_call *r=&nc_test_journal[i];
+                if(!strcmp(r->name,"setsockopt") && r->arg==SO_RXQ_OVFL && r->fd==io->tunnel.udp)option=i;
+                if(!strcmp(r->name,"bind") && r->fd==io->tunnel.udp)bound=i;
+            }
+            NC_ASSERT(option<bound && bound!=SIZE_MAX);
+        }
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+    const int errors[]={ENOPROTOOPT,EPERM,EIO};
+    for(size_t i=0;i<sizeof errors/sizeof errors[0];++i) {
+        nc_test_linux_reset();tun_gso_drop_settings(&s,&p,300);
+        nc_test_syscall_fail("setsockopt",errors[i],option_ordinal);
+        char log[NC_TEST_LOOP_LOG_CAP(2048)];io=NULL;
+        NC_ASSERT(open_log(&s,&p,&io,log,sizeof log)==NC_SYS && !io && !nc_test_open_fds());
+        NC_ASSERT(strstr(log,"field=SO_RXQ_OVFL reason=tun_writer_gso_drop_ms_unavailable ") &&
+            diagnostic(log,"errno")== (unsigned)errors[i]);
+        NC_ASSERT(!nc_test_calls("bind") && !nc_test_calls("tun-read") && !nc_test_calls("sendto"));
+    }
+}
+static void tun_gso_drop_monotonic_cooldown_extend_wrap_and_saturation(void) {
+    nc_test_linux_reset();nc_linux *io=calloc(1,sizeof *io);NC_ASSERT(io);
+    nc_tun_packet_path_init(&io->tun_packet);io->tun_writer_gso_drop_ms=300;
+    io->tun_packet.gso_drop_ms=300;io->tun_packet.gso_busy=50;
+    size_t calls=nc_test_journal_count;errno=E2BIG;
+    nc_tun_gso_drop_tick(io,&io->tunnel,1000);nc_tun_gso_drop_observe(io,&io->tunnel,0);
+    NC_ASSERT(!io->tun_gso_drop.closed && nc_tun_gso_drop_deadline(io,&io->tunnel)==UINT64_MAX);
+    nc_tun_gso_drop_observe(io,&io->tunnel,UINT32_MAX-1);
+    NC_ASSERT(io->tun_gso_drop.closed && io->tun_gso_drop.closes==1 &&
+        nc_tun_gso_drop_deadline(io,&io->tunnel)==1300 && !atomic_load(&io->tun_packet.gso_drop_allowed) &&
+        !atomic_load(&io->tun_packet.gso_busy_allowed));
+    nc_tun_gso_drop_tick(io,&io->tunnel,1100);nc_tun_gso_drop_observe(io,&io->tunnel,UINT32_MAX-1);
+    NC_ASSERT(io->tun_gso_drop.closed_ms==100 && nc_tun_gso_drop_deadline(io,&io->tunnel)==1300);
+    /* The kernel's cumulative uint32_t wraps without resetting the cooldown. */
+    nc_tun_gso_drop_observe(io,&io->tunnel,1);
+    NC_ASSERT(nc_tun_gso_drop_deadline(io,&io->tunnel)==1400 && io->tun_gso_drop.closes==1);
+    atomic_store(&io->tun_packet.gso_busy_allowed,true);
+    nc_tun_gso_drop_tick(io,&io->tunnel,1399);
+    NC_ASSERT(io->tun_gso_drop.closed_ms==399 && !atomic_load(&io->tun_packet.gso_drop_allowed) &&
+        atomic_load(&io->tun_packet.gso_busy_allowed));
+    nc_tun_gso_drop_tick(io,&io->tunnel,1400);
+    NC_ASSERT(!io->tun_gso_drop.closed && io->tun_gso_drop.closed_ms==400 &&
+        atomic_load(&io->tun_packet.gso_drop_allowed) && nc_tun_gso_drop_deadline(io,&io->tunnel)==UINT64_MAX);
+    nc_tun_gso_drop_tick(io,&io->tunnel,1401);nc_tun_gso_drop_observe(io,&io->tunnel,1);
+    NC_ASSERT(!io->tun_gso_drop.closed && io->tun_gso_drop.closes==1);
+    atomic_store(&io->tun_packet.gso_busy_allowed,false);nc_tun_gso_drop_observe(io,&io->tunnel,2);
+    NC_ASSERT(io->tun_gso_drop.closes==2 && nc_tun_gso_drop_deadline(io,&io->tunnel)==1701);
+    nc_tun_gso_drop_tick(io,&io->tunnel,1300); /* A stale sample cannot reopen or lose time. */
+    NC_ASSERT(io->tun_gso_drop.now_ms==1401 && io->tun_gso_drop.closed_ms==400 &&
+        !atomic_load(&io->tun_packet.gso_drop_allowed));
+    nc_tun_gso_drop_tick(io,&io->tunnel,2000);
+    NC_ASSERT(!io->tun_gso_drop.closed && io->tun_gso_drop.closed_ms==700 &&
+        atomic_load(&io->tun_packet.gso_drop_allowed) && !atomic_load(&io->tun_packet.gso_busy_allowed));
+    io->tun_gso_drop.closed_ms=UINT64_MAX-5;nc_tun_gso_drop_observe(io,&io->tunnel,3);
+    nc_tun_gso_drop_tick(io,&io->tunnel,2010);nc_tun_gso_drop_tick(io,&io->tunnel,2300);
+    NC_ASSERT(io->tun_gso_drop.closed_ms==UINT64_MAX && io->tun_gso_drop.closes==3);
+    io->tun_gso_drop.closes=UINT64_MAX;nc_tun_gso_drop_tick(io,&io->tunnel,UINT64_MAX-10);
+    nc_tun_gso_drop_observe(io,&io->tunnel,4);
+    NC_ASSERT(io->tun_gso_drop.closed && io->tun_gso_drop.until_ms==UINT64_MAX &&
+        io->tun_gso_drop.closes==UINT64_MAX);
+    nc_tun_gso_drop_tick(io,&io->tunnel,UINT64_MAX);
+    NC_ASSERT(!io->tun_gso_drop.closed && io->tun_gso_drop.closed_ms==UINT64_MAX &&
+        atomic_load(&io->tun_packet.gso_drop_allowed) && errno==E2BIG && nc_test_journal_count==calls);
+    free(io);
+}
+static void tun_gso_drop_ancillary_bounds_gro_and_no_flag_parity(void) {
+    for(unsigned enabled=0;enabled<2;++enabled)for(unsigned split=0;split<2;++split)
+        for(unsigned test=0;test<13;++test) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;
+        tun_gso_drop_settings(&s,&p,enabled ? 300 : 0);p.udp_rx_layout=split ? NC_UDP_RX_SPLIT2K : NC_UDP_RX_COMPACT;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+        nc_tun_gso_drop_tick(io,&io->tunnel,1000);
+        uint8_t payload[10]={1,2,3,4,5,6,7,8,9,10},bytes[16];uint32_t drops=7;
+        nc_udp_control control={0};
+        struct cmsghdr h={.cmsg_level=SOL_SOCKET,.cmsg_type=SO_RXQ_OVFL,.cmsg_len=CMSG_LEN(sizeof drops)};
+        if(test==2)--h.cmsg_len;
+        if(test==3)++h.cmsg_len;
+        if(test==4)h.cmsg_len=CMSG_LEN(0);
+        if(test==7)h.cmsg_level=IPPROTO_IP;
+        if(test==8)h.cmsg_type=1234;
+        if(test==9)h.cmsg_len=CMSG_LEN(0)-1;
+        memcpy(control.bytes,&h,sizeof h);memcpy(control.bytes+CMSG_LEN(0),&drops,sizeof drops);
+        /* Case 3 is a complete cmsg with a wrong-sized counter, ignored
+         * when disabled. ARMv7 has no tail padding to hold the extra byte.
+         * Case 12 overruns the returned buffer even when ignored. */
+        size_t used=test==4 ? CMSG_SPACE(0) : CMSG_SPACE(sizeof drops+(test==3));
+        if(test==12)used=h.cmsg_len-1;
+        if(test==5) {
+            memcpy(control.bytes+used,&h,sizeof h);
+            memcpy(control.bytes+used+CMSG_LEN(0),&drops,sizeof drops);used*=2;
+        }
+        if(test==6) {
+            int segment=4;struct cmsghdr gro={.cmsg_level=IPPROTO_UDP,.cmsg_type=UDP_GRO,.cmsg_len=CMSG_LEN(sizeof segment)};
+            memcpy(control.bytes+used,&gro,sizeof gro);
+            memcpy(control.bytes+used+CMSG_LEN(0),&segment,sizeof segment);used+=CMSG_SPACE(sizeof segment);
+        }
+        nc_test_rx((nc_span){payload,sizeof payload},s.endpoint,test==11 ? MSG_CTRUNC : 0);
+        if(test)nc_test_rx_control((nc_span){control.bytes,used},test==10 ? sizeof control.bytes+1 : SIZE_MAX);
+        nc_test_rx((nc_span){payload,3},s.endpoint,0);
+        unsigned mem_calls=meminfo_calls(),clocks=clock_calls(CLOCK_MONOTONIC);
+        nc_udp_refill(io,&io->tunnel);
+        if(test==1 || test==6) {
+            /* A short recvmmsg alone is not the explicit EAGAIN required by
+             * the snapshot API. Observe the drain before checking its purity. */
+            nc_udp_refill(io,&io->tunnel);
+            unsigned count=0;size_t before=nc_test_journal_count;
+            NC_ASSERT(nc_udp_rx_short_batch(io,&io->tunnel,8,&count) && count==(test==6 ? 4u : 2u) &&
+                nc_test_journal_count==before && !io->tun_gso_drop.closed && !io->tunnel.tun_gso_drop.last_drops);
+        }
+        bool valid=test<9 && !(enabled && test>=2 && test<=5);
+        nc_buf out={bytes,sizeof bytes,0};nc_endpoint from={0};
+        if(!valid)NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_DROP && !out.len);
+        else {
+            unsigned count=test==6 ? 3 : 1;size_t offset=0;
+            for(unsigned i=0;i<count;++i) {
+                size_t length=test==6 ? (i==2 ? 2u : 4u) : sizeof payload;
+                NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==length &&
+                    !memcmp(out.data,payload+offset,length));offset+=length;
+            }
+        }
+        bool closed=enabled && (test==1 || test==6);
+        NC_ASSERT(io->tun_gso_drop.closed==closed && io->tun_gso_drop.closes==(unsigned)closed &&
+            io->tunnel.tun_gso_drop.last_drops==(closed ? drops : 0) &&
+            atomic_load(&io->tun_packet.gso_drop_allowed)==!closed);
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_OK && out.len==3 && !memcmp(out.data,payload,3));
+        NC_ASSERT(nc_udp_receive(io,&io->tunnel,&out,&from)==NC_AGAIN &&
+            meminfo_calls()==mem_calls && clock_calls(CLOCK_MONOTONIC)==clocks);
+        NC_ASSERT(io->tunnel.udp_gro_bad_control==(!valid && test!=11 ? 1u : 0u) &&
+            io->tunnel.udp_gro_truncated==(test==11));
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void tun_gso_drop_thread_ancillary_is_observed_only_by_owner(void) {
+    for(unsigned split=0;split<2;++split) {
+        nc_test_linux_reset();nc_test_rx_reader_events(true);nc_settings s;nc_netplan p;
+        tun_gso_drop_settings(&s,&p,300);p.udp_connect=true;p.udp_rx_reader=NC_UDP_RX_THREAD;
+        p.udp_rx_layout=split ? NC_UDP_RX_SPLIT2K : NC_UDP_RX_COMPACT;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+        thread_rx_trigger=io->tunnel.udp;thread_rx_reads=0;nc_test_receive_hook(thread_rx_receive);
+        nc_tun_gso_drop_tick(io,&io->tunnel,1000);sigset_t old;thread_rx_block_signals(&old);
+        uint8_t payload[3]={1,2,3};uint32_t drops=4;nc_udp_control control={0};
+        struct cmsghdr h={.cmsg_level=SOL_SOCKET,.cmsg_type=SO_RXQ_OVFL,.cmsg_len=CMSG_LEN(sizeof drops)};
+        memcpy(control.bytes,&h,sizeof h);memcpy(control.bytes+CMSG_LEN(0),&drops,sizeof drops);
+        nc_test_rx((nc_span){payload,sizeof payload},s.endpoint,0);
+        nc_test_rx_control((nc_span){control.bytes,CMSG_SPACE(sizeof drops)},SIZE_MAX);
+        thread_rx_start(io,2);thread_rx_wait(io,1);
+        NC_ASSERT(!io->tun_gso_drop.closed && !io->tunnel.tun_gso_drop.last_drops &&
+            !io->tun_gso_drop.closes && !meminfo_calls());
+        nc_span wire;nc_endpoint from;nc_udp_lease lease;
+        NC_ASSERT(nc_udp_borrow(io,&io->tunnel,&wire,&from,&lease)==NC_OK && wire.len==sizeof payload &&
+            !memcmp(wire.data,payload,sizeof payload) && io->tun_gso_drop.closed &&
+            io->tunnel.tun_gso_drop.last_drops==drops && io->tun_gso_drop.closes==1 &&
+            !atomic_load(&io->tun_packet.gso_drop_allowed));
+        NC_ASSERT(nc_udp_release(&io->tunnel,&lease)==NC_OK && nc_udp_reader_stop(&io->tunnel)==NC_OK);
+        nc_test_receive_hook(NULL);nc_linux_close(io);
+        NC_ASSERT(!nc_test_open_fds() && !pthread_sigmask(SIG_SETMASK,&old,NULL));
+    }
+}
+static void tun_gso_drop_fallback_throttles_only_paths_without_ancillary(void) {
+    for(unsigned enabled=0;enabled<2;++enabled)for(unsigned source=0;source<3;++source) {
+        nc_test_linux_reset();nc_settings s;nc_netplan p;tun_gso_drop_settings(&s,&p,enabled ? 300 : 0);
+        p.udp_connect=p.udp_syscall_cheap=source!=0;p.udp_rx_ring_frames=source==2 ? 256 : 0;
+        nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+        if(source==2)NC_ASSERT(io->tunnel.udp_rx_ring.ready);
+        uint32_t mem[SK_MEMINFO_VARS]={0};nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
+        bool polls=enabled && source;unsigned samples=meminfo_calls(),clocks=clock_calls(CLOCK_MONOTONIC);
+        errno=E2BIG;nc_tun_gso_drop_tick(io,&io->tunnel,1000);
+        NC_ASSERT(meminfo_calls()==samples+(unsigned)polls && errno==E2BIG &&
+            nc_tun_gso_drop_deadline(io,&io->tunnel)==(polls ? 1010u : UINT64_MAX));
+        mem[SK_MEMINFO_DROPS]=3;nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);
+        for(uint64_t now=1000;now<1010;++now)nc_tun_gso_drop_tick(io,&io->tunnel,now);
+        NC_ASSERT(meminfo_calls()==samples+(unsigned)polls && !io->tun_gso_drop.closed);
+        nc_tun_gso_drop_tick(io,&io->tunnel,1010);
+        NC_ASSERT(meminfo_calls()==samples+2u*(unsigned)polls && io->tun_gso_drop.closed==polls);
+        if(polls)NC_ASSERT(io->tun_gso_drop.until_ms==1310 && io->tun_gso_drop.closes==1);
+        nc_tun_gso_drop_tick(io,&io->tunnel,1015);mem[SK_MEMINFO_DROPS]=4;
+        nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);nc_tun_gso_drop_tick(io,&io->tunnel,1020);
+        if(polls)NC_ASSERT(io->tun_gso_drop.until_ms==1320 && io->tun_gso_drop.closes==1);
+        nc_test_socket_option(SO_MEMINFO,NULL,0,EIO);nc_tun_gso_drop_tick(io,&io->tunnel,1030);
+        nc_test_socket_option(SO_MEMINFO,mem,sizeof mem-4,0);nc_tun_gso_drop_tick(io,&io->tunnel,1040);
+        nc_tun_gso_drop_tick(io,&io->tunnel,1041);
+        NC_ASSERT(meminfo_calls()==samples+5u*(unsigned)polls && errno==E2BIG);
+        nc_test_socket_option(SO_MEMINFO,mem,sizeof mem,0);nc_tun_gso_drop_tick(io,&io->tunnel,1050);
+        if(polls)NC_ASSERT(io->tunnel.tun_gso_drop.last_drops==4 && io->tun_gso_drop.until_ms==1320);
+        nc_tun_gso_drop_tick(io,&io->tunnel,1320);
+        NC_ASSERT(!io->tun_gso_drop.closed && io->tun_gso_drop.closed_ms==(polls ? 310u : 0u) &&
+            io->tun_gso_drop.closes==(unsigned)polls && atomic_load(&io->tun_packet.gso_drop_allowed) &&
+            meminfo_calls()==samples+7u*(unsigned)polls && clock_calls(CLOCK_MONOTONIC)==clocks);
+        if(!enabled) {
+            nc_tun_gso_drop_observe(io,&io->tunnel,99);
+            NC_ASSERT(!io->tunnel.tun_gso_drop.last_drops && !io->tun_gso_drop.closed &&
+                !io->tunnel.tun_gso_drop.poll_attempted && nc_tun_gso_drop_deadline(io,&io->tunnel)==UINT64_MAX &&
+                !tun_gso_drop_socket_options(NULL));
+        }
+        nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
+static void tun_gso_drop_rebind_resets_socket_baseline_after_publication(void) {
+    nc_test_linux_reset();nc_settings s;nc_netplan p;tun_gso_drop_settings(&s,&p,300);
+    nc_linux *io=NULL;NC_ASSERT(nc_linux_open(&s,&p,&io)==NC_OK);
+    nc_tun_gso_drop_tick(io,&io->tunnel,1000);nc_tun_gso_drop_observe(io,&io->tunnel,9);
+    io->tunnel.tun_gso_drop.poll_attempted=true;io->tunnel.tun_gso_drop.last_poll_ms=1000;
+    uint8_t before[sizeof io->tun_gso_drop];memcpy(before,&io->tun_gso_drop,sizeof before);
+    uint8_t socket_before[sizeof io->tunnel.tun_gso_drop];
+    memcpy(socket_before,&io->tunnel.tun_gso_drop,sizeof socket_before);
+    int original=io->tunnel.udp;uint64_t generation=io->tunnel.generation;
+    nc_test_syscall_fail("bind",EIO,1);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_SYS && io->tunnel.udp==original && io->tunnel.generation==generation &&
+        !memcmp(before,&io->tun_gso_drop,sizeof before) &&
+        !memcmp(socket_before,&io->tunnel.tun_gso_drop,sizeof socket_before) &&
+        !atomic_load(&io->tun_packet.gso_drop_allowed));
+    nc_test_syscall_fail(NULL,0,0);
+    NC_ASSERT(nc_udp_rebind(io,&io->tunnel)==NC_OK && io->tunnel.udp!=original && io->tunnel.generation==generation+1 &&
+        !io->tunnel.tun_gso_drop.last_drops && !io->tunnel.tun_gso_drop.poll_attempted &&
+        io->tun_gso_drop.closed && io->tun_gso_drop.closes==1 && io->tun_gso_drop.until_ms==1300 &&
+        !atomic_load(&io->tun_packet.gso_drop_allowed));
+    nc_tun_gso_drop_observe(io,&io->tunnel,0);NC_ASSERT(io->tun_gso_drop.until_ms==1300);
+    nc_tun_gso_drop_tick(io,&io->tunnel,1100);nc_tun_gso_drop_observe(io,&io->tunnel,1);
+    NC_ASSERT(io->tun_gso_drop.until_ms==1400 && io->tun_gso_drop.closes==1);
+    nc_tun_gso_drop_tick(io,&io->tunnel,1400);
+    NC_ASSERT(!io->tun_gso_drop.closed && io->tun_gso_drop.closed_ms==400 &&
+        atomic_load(&io->tun_packet.gso_drop_allowed) && tun_gso_drop_socket_options(NULL)==3);
+    nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+}
+static void tun_gso_drop_diagnostics_are_opt_in_and_bounded(void) {
+    for(unsigned enabled=0;enabled<2;++enabled) {
+        nc_test_linux_reset();nc_settings s;nc_linux *io=opened(&s);
+        nc_tun_packet_path_init(&io->tun_packet);io->tun_writer_gso_tcp=8;
+        io->tun_writer_gso_drop_ms=enabled ? 300 : 0;
+        io->tun_gso_drop.closes=io->tun_gso_drop.closed_ms=UINT64_MAX;
+        io->tun_packet_gso.drop_skips=UINT64_MAX;
+        nc_crypto *crypto=NULL;nc_engine *engine=NULL;
+        NC_ASSERT(nc_crypto_new(&crypto)==NC_OK && nc_engine_new(crypto,&s,(nc_time){1000,1700000000,0},&engine)==NC_OK);
+        nc_test_poll_script(0,NULL);char log[NC_TEST_LOOP_LOG_CAP(16384)];
+        NC_ASSERT(!run_log(io,engine,log,sizeof log));
+        const char *row=strstr(log,"io_diag tun_gso_drop_closes=");
+        NC_ASSERT((row!=NULL)==(enabled!=0));
+        if(enabled) {
+            const char *end=strchr(row,'\n');NC_ASSERT(end && end-row<960);
+            const char *fields[]={"tun_gso_drop_closes","tun_gso_drop_closed_ms","tun_gso_drop_skips"};
+            for(size_t i=0;i<sizeof fields/sizeof fields[0];++i) {
+                NC_ASSERT(diagnostic(row,fields[i])==UINT64_MAX);
+                const char *first=strstr(log,fields[i]);NC_ASSERT(first && first<end && !strstr(first+strlen(fields[i]),fields[i]));
+            }
+            const char *reserved[]={"handshakes=","rekeys=","udp_rx_drops=","tun_tx_dropped=","tun_rx_dropped=","udp_rx_drops_ok=","tun_stats_ok="};
+            for(size_t i=0;i<sizeof reserved/sizeof reserved[0];++i) {
+                const char *found=strstr(row,reserved[i]);NC_ASSERT(!found || found>end);
+            }
+        } else NC_ASSERT(!strstr(log,"tun_gso_drop_"));
+        nc_engine_free(engine);nc_crypto_free(crypto);nc_linux_close(io);NC_ASSERT(!nc_test_open_fds());
+    }
+}
 const nc_test_case nc_io_tests[]={
+    {"io","embedded_tunnel_borrows_engine_during_run",embedded_tunnel_borrows_engine_during_run},
+    {"io","tun_gso_drop_netplan_bounds_and_socket_setup_fail_closed",tun_gso_drop_netplan_bounds_and_socket_setup_fail_closed},
+    {"io","tun_gso_drop_monotonic_cooldown_extend_wrap_and_saturation",tun_gso_drop_monotonic_cooldown_extend_wrap_and_saturation},
+    {"io","tun_gso_drop_ancillary_bounds_gro_and_no_flag_parity",tun_gso_drop_ancillary_bounds_gro_and_no_flag_parity},
+    {"io","tun_gso_drop_thread_ancillary_is_observed_only_by_owner",tun_gso_drop_thread_ancillary_is_observed_only_by_owner},
+    {"io","tun_gso_drop_fallback_throttles_only_paths_without_ancillary",tun_gso_drop_fallback_throttles_only_paths_without_ancillary},
+    {"io","tun_gso_drop_rebind_resets_socket_baseline_after_publication",tun_gso_drop_rebind_resets_socket_baseline_after_publication},
+    {"io","tun_gso_drop_diagnostics_are_opt_in_and_bounded",tun_gso_drop_diagnostics_are_opt_in_and_bounded},
+    {"io","udp_rx_thread_owner_drains_fifo_while_read_reserve_is_hidden",udp_rx_thread_owner_drains_fifo_while_read_reserve_is_hidden},
+    {"io","udp_rx_thread_stop_and_rebind_cancel_open_reserve",udp_rx_thread_stop_and_rebind_cancel_open_reserve},
+    {"io","udp_rx_thread_mid_reserve_error_publishes_fifo_before_error",udp_rx_thread_mid_reserve_error_publishes_fifo_before_error},
+    {"io","udp_rx_thread_cheap_read_fifo_and_idle_snapshot",udp_rx_thread_cheap_read_fifo_and_idle_snapshot},
+    {"io","udp_rx_thread_cheap_icmp_and_fatal_rebind_with_sender",udp_rx_thread_cheap_icmp_and_fatal_rebind_with_sender},
+    {"io","udp_rx_thread_rebind_revokes_lease_before_fd_recycling",udp_rx_thread_rebind_revokes_lease_before_fd_recycling},
+#if !defined(NC_PIPELINE_PROFILE) && !defined(NC_MATCHED_WINDOW_DIAG) && !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+    {"io","udp_rx_thread_run_starts_and_joins_writers_and_sender",udp_rx_thread_run_starts_and_joins_writers_and_sender},
+#endif
+    {"io","udp_rx_idle_requires_drained_socket_after_full_batch",udp_rx_idle_requires_drained_socket_after_full_batch},
+    {"io","udp_rx_idle_cheap_short_errors_and_gro_remainder",udp_rx_idle_cheap_short_errors_and_gro_remainder},
+    {"io","udp_rx_short_batch_counts_gro_segments_without_io",udp_rx_short_batch_counts_gro_segments_without_io},
+    {"io","udp_rx_idle_ring_excludes_only_current_lease",udp_rx_idle_ring_excludes_only_current_lease},
+#if !defined(NC_PIPELINE_PROFILE) && !defined(NC_MATCHED_WINDOW_DIAG) && !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+    {"io","tun_idle_inline_ring_backlog_preserves_tcp_order",tun_idle_inline_ring_backlog_preserves_tcp_order},
+    {"io","tun_idle_inline_ring_arrivals_wait_for_next_service",tun_idle_inline_ring_arrivals_wait_for_next_service},
+    {"io","tun_idle_inline_ring_arrival_before_retry_enters_fifo",tun_idle_inline_ring_arrival_before_retry_enters_fifo},
+#endif
+    {"io","udp_rx_ring_netplan_bounds_and_no_flag_resources",udp_rx_ring_netplan_bounds_and_no_flag_resources},
+    {"io","udp_rx_ring_filter_is_narrow_and_precedes_bind",udp_rx_ring_filter_is_narrow_and_precedes_bind},
+    {"io","udp_rx_ring_borrows_shared_memory_and_releases_once",udp_rx_ring_borrows_shared_memory_and_releases_once},
+    {"io","udp_rx_ring_rejects_bad_lengths_and_restores_read",udp_rx_ring_rejects_bad_lengths_and_restores_read},
+    {"io","udp_rx_ring_nonzero_udp_checksums_are_checked",udp_rx_ring_nonzero_udp_checksums_are_checked},
+    {"io","udp_rx_ring_discards_prequeued_udp_and_setup_frames",udp_rx_ring_discards_prequeued_udp_and_setup_frames},
+    {"io","udp_rx_ring_monitor_and_rebind_disable_ring",udp_rx_ring_monitor_and_rebind_disable_ring},
+    {"io","udp_rx_ring_setup_failures_report_once_and_leave_udp",udp_rx_ring_setup_failures_report_once_and_leave_udp},
+    {"io","udp_rx_ring_restore_filter_failure_is_explicit",udp_rx_ring_restore_filter_failure_is_explicit},
+    {"io","udp_rx_ring_loop_decrypts_once_and_polls_ring",udp_rx_ring_loop_decrypts_once_and_polls_ring},
+    {"io","sender_inline_preserves_five_packet_order_and_zero_path",sender_inline_preserves_five_packet_order_and_zero_path},
+    {"io","sender_inline_deferred_retains_ciphertext_and_stops_inline",sender_inline_deferred_retains_ciphertext_and_stops_inline},
+    {"io","sender_inline_other_endpoint_uses_only_fifo",sender_inline_other_endpoint_uses_only_fifo},
+    {"io","sender_inline_junk_and_handshake_use_owner",sender_inline_junk_and_handshake_use_owner},
+    {"io","sender_inline_cookie_to_primary_keeps_following_handshake_in_fifo",sender_inline_cookie_to_primary_keeps_following_handshake_in_fifo},
+    {"io","sender_inline_final_diagnostics_are_opt_in_and_bounded",sender_inline_final_diagnostics_are_opt_in_and_bounded},
+    {"io","sender_inline_fatal_error_rebinds_after_committing_once",sender_inline_fatal_error_rebinds_after_committing_once},
+    {"io","fixed_port_inline_retries_after_bind_failure",fixed_port_inline_retries_after_bind_failure},
+    {"io","fixed_port_sender_restarts_after_bind_failure",fixed_port_sender_restarts_after_bind_failure},
+    {"io","group_signal_read_logs_reason",group_signal_read_logs_reason},
+    {"io","group_clock_update_logs_reason",group_clock_update_logs_reason},
     {"io","status_interval_reports_real_engine_values_and_flushes",status_interval_reports_real_engine_values_and_flushes},
     {"io","status_interval_netplan_rejects_outside_range_before_io",status_interval_netplan_rejects_outside_range_before_io},
     {"io","cheap_read_datagrams_keep_bytes_endpoint_and_empty_control",cheap_read_datagrams_keep_bytes_endpoint_and_empty_control},
+    {"io","cheap_reads_land_at_published_aligned_positions",cheap_reads_land_at_published_aligned_positions},
+    {"io","cheap_packed_reads_preserve_short_suffix_wrap_and_live_neighbours",cheap_packed_reads_preserve_short_suffix_wrap_and_live_neighbours},
     {"io","cheap_read_full_then_short_batch_stops_at_first_eagain",cheap_read_full_then_short_batch_stops_at_first_eagain},
     {"io","cheap_read_error_is_deferred_until_successful_records_are_consumed",cheap_read_error_is_deferred_until_successful_records_are_consumed},
     {"io","cheap_read_zero_datagrams_are_dropped_without_ending_the_batch",cheap_read_zero_datagrams_are_dropped_without_ending_the_batch},
     {"io","cheap_read_full_record_ring_leaves_the_next_datagram_in_kernel",cheap_read_full_record_ring_leaves_the_next_datagram_in_kernel},
+    {"io","mmsg_syscall_batches_compact_without_gro_name_or_control",mmsg_syscall_batches_compact_without_gro_name_or_control},
     {"io","cheap_read_full_byte_arena_reuses_only_released_windows",cheap_read_full_byte_arena_reuses_only_released_windows},
     {"io","cheap_socket_has_no_gro_and_keeps_nonblocking_read_write_after_rebind",cheap_socket_has_no_gro_and_keeps_nonblocking_read_write_after_rebind},
     {"io","cheap_write_matches_peer_and_preserves_send_error_contract",cheap_write_matches_peer_and_preserves_send_error_contract},
@@ -6411,6 +10188,8 @@ const nc_test_case nc_io_tests[]={
     {"io","udp_rps_directory_errors_are_strict_and_release_directory",udp_rps_directory_errors_are_strict_and_release_directory},
     {"io","sender_worker_error_reaches_owner_and_rebinds",sender_worker_error_reaches_owner_and_rebinds},
     {"io","sender_engine_junk_handshake_and_cookie_keep_fifo_destination",sender_engine_junk_handshake_and_cookie_keep_fifo_destination},
+    {"io","deferred_draw_failure_keeps_cookie_destination",deferred_draw_failure_keeps_cookie_destination},
+    {"io","signal_before_next_reports_deferred_draw_failure",signal_before_next_reports_deferred_draw_failure},
     {"io","sender_full_ring_does_not_call_next_or_consume_nonce",sender_full_ring_does_not_call_next_or_consume_nonce},
     {"io","sender_rebind_joins_and_wipes_before_fd_recycling",sender_rebind_joins_and_wipes_before_fd_recycling},
     {"io","tun_txqueuelen_default_keeps_existing_ioctl_sequence",tun_txqueuelen_default_keeps_existing_ioctl_sequence},
@@ -6426,6 +10205,8 @@ const nc_test_case nc_io_tests[]={
     {"io","tun_offload_unexpected_read_header_is_dropped_and_counted",tun_offload_unexpected_read_header_is_dropped_and_counted},
     {"io","tun_offload_oversized_read_wipes_raw_header_and_payload",tun_offload_oversized_read_wipes_raw_header_and_payload},
     {"io","tun_offload_inline_singleton_has_zero_header_and_atomic_status",tun_offload_inline_singleton_has_zero_header_and_atomic_status},
+    {"io","tun_rx_gso_segments_tso4_and_completes_partial_csum",tun_rx_gso_segments_tso4_and_completes_partial_csum},
+    {"io","tun_tx_ring_close_skipped_when_disabled_on_zero_init_io",tun_tx_ring_close_skipped_when_disabled_on_zero_init_io},
     {"io","tun_offload_tcp4_loop_selects_worker_and_adaptive_512_boundary",tun_offload_tcp4_loop_selects_worker_and_adaptive_512_boundary},
     {"io","tun_offload_tcp6_loop_selects_worker_and_adaptive_512_boundary",tun_offload_tcp6_loop_selects_worker_and_adaptive_512_boundary},
     {"io","tun_offload_adaptive_tcp4_tcp6_busy_writer_keeps_small_fifo",tun_offload_adaptive_tcp4_tcp6_busy_writer_keeps_small_fifo},
@@ -6434,11 +10215,20 @@ const nc_test_case nc_io_tests[]={
     {"io","cpu_affinity_auto_mask_error_continues_once_without_pinning",cpu_affinity_auto_mask_error_continues_once_without_pinning},
     {"io","cpu_affinity_auto_rebind_resets_incoming_observations",cpu_affinity_auto_rebind_resets_incoming_observations},
     {"io","cpu_affinity_auto_live_writer_starts_and_pin_failure_falls_back",cpu_affinity_auto_live_writer_starts_and_pin_failure_falls_back},
+    {"io","cpu_affinity_modes_report_and_maximum_final_row_fits",cpu_affinity_modes_report_and_maximum_final_row_fits},
+    {"io","cpu_affinity_owner_rebind_reapplies_new_sender_mask_and_falls_back",cpu_affinity_owner_rebind_reapplies_new_sender_mask_and_falls_back},
     {"io","udp_connect_default_keeps_syscall_sequence",udp_connect_default_keeps_syscall_sequence},
     {"io","udp_connect_uses_configured_peer_and_reconnects_replacements",udp_connect_uses_configured_peer_and_reconnects_replacements},
     {"io","udp_connect_failure_preserves_previous_socket_and_unwinds_initial",udp_connect_failure_preserves_previous_socket_and_unwinds_initial},
     {"io","udp_connect_icmp_errors_are_transient_only_when_enabled",udp_connect_icmp_errors_are_transient_only_when_enabled},
     {"io","udp_connect_icmp_receive_and_send_do_not_terminate_loop",udp_connect_icmp_receive_and_send_do_not_terminate_loop},
+    {"io","silent_server_returns",silent_server_returns},
+    {"io","silent_server_requires_new_tuple",silent_server_requires_new_tuple},
+    {"io","silent_server_connected_icmp",silent_server_connected_icmp},
+    {"io","silent_server_backoff",silent_server_backoff},
+    {"io","silent_server_blocked_output",silent_server_blocked_output},
+    {"io","silent_server_fixed_port",silent_server_fixed_port},
+    {"io","silent_server_restarts_blocked_sender",silent_server_restarts_blocked_sender},
     {"io","udp_connect_persistent_enetunreach_consumes_each_datagram_once",udp_connect_persistent_enetunreach_consumes_each_datagram_once},
     {"io","cpu_affinity_reader_cond_failure_retry_keeps_same_worker_cpu_option",cpu_affinity_reader_cond_failure_retry_keeps_same_worker_cpu_option},
     {"io","cpu_affinity_mask_failure_and_unavailable_roles_precede_all_io",cpu_affinity_mask_failure_and_unavailable_roles_precede_all_io},
@@ -6487,12 +10277,50 @@ const nc_test_case nc_io_tests[]={
     {"io","udp_thread_rebind_preserves_pending_destination_and_plaintext",udp_thread_rebind_preserves_pending_destination_and_plaintext},
     {"io","tun_writer_pending_clear_refuses_live_writer_until_join",tun_writer_pending_clear_refuses_live_writer_until_join},
 #if !defined(NC_PIPELINE_PROFILE) && !defined(NC_MATCHED_WINDOW_DIAG) && !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+    {"io","tun_packet_owner_writev_errors_restore_exact_header_and_count",tun_packet_owner_writev_errors_restore_exact_header_and_count},
+    {"io","tun_packet_owner_ineligible_pending_disabled_and_default_use_tun",tun_packet_owner_ineligible_pending_disabled_and_default_use_tun},
+    {"io","tun_packet_owner_idle_inline_sends_wipes_and_restores_before_fifo",tun_packet_owner_idle_inline_sends_wipes_and_restores_before_fifo},
+    {"io","tun_packet_owner_overflow_retains_retries_drops_and_wipes",tun_packet_owner_overflow_retains_retries_drops_and_wipes},
+    {"io","tun_packet_owner_diagnostics_are_opt_in_and_fit_at_maximum_counters",tun_packet_owner_diagnostics_are_opt_in_and_fit_at_maximum_counters},
     {"io","tun_two_selection_preserves_non_udp_and_spills_at_depth",tun_two_selection_preserves_non_udp_and_spills_at_depth},
+    {"io","tun_overflow_full_queues_filter_non_udp_and_default_wait",tun_overflow_full_queues_filter_non_udp_and_default_wait},
+    {"io","tun_idle_busy_tcp_netplan_validation_and_snapshot",tun_idle_busy_tcp_netplan_validation_and_snapshot},
+    {"io","tun_idle_busy_tcp_load_transitions_keep_udp_inline",tun_idle_busy_tcp_load_transitions_keep_udp_inline},
+    {"io","tun_idle_busy_tcp_unavailable_estimate_queues_tcp_only",tun_idle_busy_tcp_unavailable_estimate_queues_tcp_only},
+    {"io","tun_idle_busy_tcp_and_common_thresholds_both_apply",tun_idle_busy_tcp_and_common_thresholds_both_apply},
+    {"io","tun_idle_busy_tcp_retry_rechecks_load_before_fifo",tun_idle_busy_tcp_retry_rechecks_load_before_fifo},
+    {"io","tun_idle_busy_tcp_diagnostics_are_opt_in_and_fit",tun_idle_busy_tcp_diagnostics_are_opt_in_and_fit},
+    {"io","tun_idle_busy_netplan_validation_and_snapshot",tun_idle_busy_netplan_validation_and_snapshot},
+    {"io","tun_gso_busy_publishes_owner_estimate_without_other_gates",tun_gso_busy_publishes_owner_estimate_without_other_gates},
+    {"io","tun_idle_busy_diagnostics_fit_at_maximum_counters",tun_idle_busy_diagnostics_fit_at_maximum_counters},
+    {"io","tun_idle_busy_load_transitions_select_inline_or_fifo",tun_idle_busy_load_transitions_select_inline_or_fifo},
+    {"io","tun_idle_busy_preserves_short_service_and_size_gates",tun_idle_busy_preserves_short_service_and_size_gates},
+    {"io","tun_idle_busy_retry_rechecks_load_without_overtaking",tun_idle_busy_retry_rechecks_load_without_overtaking},
+    {"io","tun_idle_inline_receive_cutoff_batch_and_zero_path",tun_idle_inline_receive_cutoff_batch_and_zero_path},
+    {"io","tun_idle_inline_proto_filters_authenticated_ip",tun_idle_inline_proto_filters_authenticated_ip},
+    {"io","tun_idle_inline_udp_keeps_mixed_tcp_fifo_order",tun_idle_inline_udp_keeps_mixed_tcp_fifo_order},
+    {"io","tun_idle_inline_batch_hysteresis_and_next_service_reset",tun_idle_inline_batch_hysteresis_and_next_service_reset},
+    {"io","tun_idle_inline_short_service_requires_eagain",tun_idle_inline_short_service_requires_eagain},
+    {"io","tun_idle_inline_unknown_reader_queues_short_service",tun_idle_inline_unknown_reader_queues_short_service},
+    {"io","tun_idle_inline_conditional_budgets_do_not_inline_full_eight",tun_idle_inline_conditional_budgets_do_not_inline_full_eight},
+    {"io","tun_idle_inline_recheck_defers_without_tcp_overtake",tun_idle_inline_recheck_defers_without_tcp_overtake},
+    {"io","tun_idle_inline_receive_again_errors_and_pending_wipe",tun_idle_inline_receive_again_errors_and_pending_wipe},
+    {"io","tun_idle_inline_interrupted_retry_eagain_enters_fifo",tun_idle_inline_interrupted_retry_eagain_enters_fifo},
+    {"io","tun_idle_inline_receive_reject_and_keepalive_leave_owner_untouched",tun_idle_inline_receive_reject_and_keepalive_leave_owner_untouched},
+    {"io","tun_idle_inline_eagain_full_fifo_retains_and_retries_same_packet",tun_idle_inline_eagain_full_fifo_retains_and_retries_same_packet},
+    {"io","tun_overflow_receive_full_queues_inline_retry_error_and_wipe",tun_overflow_receive_full_queues_inline_retry_error_and_wipe},
+    {"io","tun_overflow_again_arms_before_wait_and_worker_wakes",tun_overflow_again_arms_before_wait_and_worker_wakes},
+    {"io","tun_thread_receive_slot_delivers_exact_ip_without_owner_buffer",tun_thread_receive_slot_delivers_exact_ip_without_owner_buffer},
+    {"io","tun_thread_receive_slots_preserve_dual_order_and_pending_retry",tun_thread_receive_slots_preserve_dual_order_and_pending_retry},
+    {"io","tun_idle_inline_tcp_never_passes_queued_or_inflight_either_writer",tun_idle_inline_tcp_never_passes_queued_or_inflight_either_writer},
+    {"io","tun_thread_receive_reject_and_empty_leave_zero_unpublished_slot",tun_thread_receive_reject_and_empty_leave_zero_unpublished_slot},
     {"io","tun_two_loop_poll_count_second_ready_and_error",tun_two_loop_poll_count_second_ready_and_error},
 #endif
     {"io","tun_writer_resume_rejects_unsupported_netplans_before_io",tun_writer_resume_rejects_unsupported_netplans_before_io},
 #if !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
     {"io","tun_writer_resume_normalizes_and_reports_joined_counters",tun_writer_resume_normalizes_and_reports_joined_counters},
+    {"io","tun_queue_options_normalize_and_report_only_when_selected",tun_queue_options_normalize_and_report_only_when_selected},
+    {"io","tun_idle_inline_snapshots_limit_and_reports_only_when_enabled",tun_idle_inline_snapshots_limit_and_reports_only_when_enabled},
 #endif
     {"io","tun_writer_mode_and_incompatibilities_reject_before_linux_io",tun_writer_mode_and_incompatibilities_reject_before_linux_io},
     {"io","tun_writer_rebind_keeps_thread_plaintext_and_inline_cancels",tun_writer_rebind_keeps_thread_plaintext_and_inline_cancels},
@@ -6507,7 +10335,7 @@ const nc_test_case nc_io_tests[]={
     {"io","split2k_small_capacity_refill_and_cursor_wrap_preserve_fifo",split2k_small_capacity_refill_and_cursor_wrap_preserve_fifo},
     {"io","split2k_large_capacity_pauses_and_refills_after_final_release",split2k_large_capacity_pauses_and_refills_after_final_release},
     {"io","split2k_partial_batches_and_terminal_rollback_preserve_live_bytes",split2k_partial_batches_and_terminal_rollback_preserve_live_bytes},
-    {"io","split2k_large_lease_wipe_and_rebind_preserve_generation",split2k_large_lease_wipe_and_rebind_preserve_generation},
+    {"io","split2k_large_lease_release_and_rebind_preserve_generation",split2k_large_lease_release_and_rebind_preserve_generation},
     {"io","split2k_preserves_existing_gro_lease_and_budget_semantics",split2k_preserves_existing_gro_lease_and_budget_semantics},
     {"io","receive_fixture_scatter_preserves_capacity_and_guards",receive_fixture_scatter_preserves_capacity_and_guards},
     {"io","udp_rx_budget_netplan_rejects_before_io_and_preserves_zero_legacy",udp_rx_budget_netplan_rejects_before_io_and_preserves_zero_legacy},
@@ -6522,7 +10350,7 @@ const nc_test_case nc_io_tests[]={
     {"io","udp_flow_audit_integrates_authenticated_delivery",udp_flow_audit_integrates_authenticated_delivery},
     {"io","borrow_wrapped_partial_gro_cancellation_skips_released_prefix",borrow_wrapped_partial_gro_cancellation_skips_released_prefix},
     {"io","borrow_active_lease_is_cancelled_on_stop_and_loop_faults",borrow_active_lease_is_cancelled_on_stop_and_loop_faults},
-    {"io","borrow_aliases_gro_and_releases_each_byte_once",borrow_aliases_gro_and_releases_each_byte_once},
+    {"io","borrow_aliases_gro_and_releases_without_wiping",borrow_aliases_gro_and_releases_without_wiping},
     {"io","borrow_copy_refusal_keeps_public_dirty_prefix_and_short_tail",borrow_copy_refusal_keeps_public_dirty_prefix_and_short_tail},
     {"io","borrow_tokens_reject_foreign_stale_double_and_changed_fields",borrow_tokens_reject_foreign_stale_double_and_changed_fields},
     {"io","borrow_cancel_and_rebind_invalidate_only_the_old_lease",borrow_cancel_and_rebind_invalidate_only_the_old_lease},
@@ -6559,10 +10387,10 @@ const nc_test_case nc_io_tests[]={
     {"io","packed_512_authenticated_messages_are_owned_before_crypto",packed_512_authenticated_messages_are_owned_before_crypto},
     {"io","packed_terminal_status_survives_rx8_and_last_tun_again",packed_terminal_status_survives_rx8_and_last_tun_again},
     {"io","packed_prefill_owns_512_and_leaves_513_in_kernel",packed_prefill_owns_512_and_leaves_513_in_kernel},
-    {"io","packed_compaction_overlap_and_capacity_erase_only_owned_bytes",packed_compaction_overlap_and_capacity_erase_only_owned_bytes},
+    {"io","packed_compaction_overlap_and_capacity_preserve_wire_bytes",packed_compaction_overlap_and_capacity_preserve_wire_bytes},
     {"io","packed_partial_prefix_defers_status_and_preserves_raw_metadata",packed_partial_prefix_defers_status_and_preserves_raw_metadata},
     {"io","gro_diagnostics_are_ordered_numeric_and_saturate",gro_diagnostics_are_ordered_numeric_and_saturate},
-    {"io","gro_partial_aggregate_signal_and_fatal_exit_erase_remaining_bytes",gro_partial_aggregate_signal_and_fatal_exit_erase_remaining_bytes},
+    {"io","gro_partial_aggregate_signal_and_fatal_exit_release_remaining_bytes",gro_partial_aggregate_signal_and_fatal_exit_release_remaining_bytes},
     {"io","gro_partial_aggregate_rebind_preserves_or_cancels_all_retained_output",gro_partial_aggregate_rebind_preserves_or_cancels_all_retained_output},
     {"io","gro_bad_or_replayed_segment_does_not_cancel_valid_neighbours",gro_bad_or_replayed_segment_does_not_cancel_valid_neighbours},
     {"io","gro_logical_rx8_yields_tx8_and_resumes_one_aggregate",gro_logical_rx8_yields_tx8_and_resumes_one_aggregate},
@@ -6593,22 +10421,25 @@ const nc_test_case nc_io_tests[]={
     {"io","backpressure_resumes_and_drains_burst_in_packet_order",backpressure_resumes_and_drains_burst_in_packet_order},
     {"io","ordinary_io_drops_are_aggregated_without_per_packet_log",ordinary_io_drops_are_aggregated_without_per_packet_log},
     {"io","rejected_reads_erase_only_bytes_actually_written",rejected_reads_erase_only_bytes_actually_written},
-    {"io","transmit_wipes_packet_span_retains_again_and_clears_retry",transmit_wipes_packet_span_retains_again_and_clears_retry},
+    {"io","transmit_preserves_wire_span_retains_again_and_clears_retry",transmit_preserves_wire_span_retains_again_and_clears_retry},
     {"io","receive_wipes_packet_spans_including_short_tun_write",receive_wipes_packet_spans_including_short_tun_write},
     {"io","full_engine_queue_leaves_tun_input_unread",full_engine_queue_leaves_tun_input_unread},
-    {"io","rebind_wipes_only_retained_output_span",rebind_wipes_only_retained_output_span},
+    {"io","rebind_preserves_wire_and_revokes_pending_output",rebind_preserves_wire_and_revokes_pending_output},
     {"io","missing_tun_and_startup_faults_unwind",missing_tun_and_startup_faults_unwind},
     {"io","preexisting_tun_collision_never_mutates_foreign_device",preexisting_tun_collision_never_mutates_foreign_device},
     {"io","df_fixed_port_nonpersistent_and_host_return",df_fixed_port_nonpersistent_and_host_return},
     {"io","forwarding_is_required_not_written",forwarding_is_required_not_written},
     {"io","structured_ack_and_only_successful_routes_rollback",structured_ack_and_only_successful_routes_rollback},
     {"io","datagram_and_tun_partial_eagain_truncation_clock",datagram_and_tun_partial_eagain_truncation_clock},
-    {"io","rebind_new_first_failure_preserves_and_fixed_collision",rebind_new_first_failure_preserves_and_fixed_collision},
+    {"io","rebind_new_first_failure_preserves_and_fixed_port_rebinds",rebind_new_first_failure_preserves_and_fixed_port_rebinds},
     {"io","unauthenticated_receive_never_writes_tun",unauthenticated_receive_never_writes_tun},
     {"io","authenticated_transport_writes_exact_ip_and_atomic_endpoint",authenticated_transport_writes_exact_ip_and_atomic_endpoint},
     {"io","loop_retains_eagain_span_bounds_real_sends_and_yields",loop_retains_eagain_span_bounds_real_sends_and_yields},
     {"io","rebind_cancels_pending_before_old_fd_reused",rebind_cancels_pending_before_old_fd_reused},
     {"io","cookie_destination_not_endpoint_and_not_later_recvfrom",cookie_destination_not_endpoint_and_not_later_recvfrom},
     {"io","ipv6_routes_use_ipv6_gateway_and_reverse_cleanup",ipv6_routes_use_ipv6_gateway_and_reverse_cleanup},
+    {"io","dns_rebind_on_silence_updates_connected_endpoint_and_recovers",dns_rebind_on_silence_updates_connected_endpoint_and_recovers},
+    {"io","port_rotation_silence_interval_volume_and_soft_defer",port_rotation_silence_interval_volume_and_soft_defer},
+    {"io","fallback_chain_switches_on_silence_wraps_and_stays_on_working_profile",fallback_chain_switches_on_silence_wraps_and_stays_on_working_profile},
 };
 const size_t nc_io_test_count=sizeof nc_io_tests/sizeof nc_io_tests[0];

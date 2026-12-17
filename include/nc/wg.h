@@ -17,6 +17,10 @@ typedef struct { nc_wg *owner; uint64_t generation; } nc_wg_tx_ticket;
 
 nc_status nc_wg_new(nc_crypto *c, const uint8_t sk[32], const uint8_t server_pk[32],
                     const uint8_t psk[32], nc_wg **out);
+/* Configure per-key multi-worker RX/TX OpenSSL handles (0 disables; 1..2).
+ * Must be called before installing keys if changing from zero. */
+nc_status nc_wg_set_rx_workers(nc_wg *w, unsigned rx_workers);
+nc_status nc_wg_set_tx_workers(nc_wg *w, unsigned tx_workers);
 void nc_wg_free(nc_wg *w);
 /* Legacy RESPONSE publishes/retire roles immediately, with no rollback for
  * later framing/send failure. Composed send paths must use the checked
@@ -26,6 +30,12 @@ nc_status nc_wg_receive_handshake(nc_wg *w, nc_kind kind, nc_span body, nc_endpo
                                 nc_time now, bool disable_cookies, bool underload);
 nc_status nc_wg_seal(nc_wg *w, uint32_t wire_type, nc_span padded_ip, nc_time now,
                      uint64_t reject_ms, nc_buf *out);
+/* Reserve a monotonic transport nonce and retained per-worker TX key handle
+ * for offloaded encryption. Writes the 16-byte unprotected WG transport header
+ * to header_out. Caller must release *key_out via nc_tx_key_release. */
+nc_status nc_wg_tx_prepare(nc_wg *w, uint32_t wire_type, size_t plain_len,
+                           nc_time now, uint64_t reject_ms, uint8_t header_out[16],
+                           nc_tx_key_handle **key_out, uint64_t *counter_out);
 nc_status nc_wg_open(nc_wg *w, nc_span body, nc_time now, uint64_t reject_ms,
                      nc_buf *plain, nc_wg_ticket *pending);
 /* open replaces plain with BORROWED PRIVATE storage (max 65535 bytes), not

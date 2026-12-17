@@ -1,10 +1,27 @@
 #include "support.h"
+extern const nc_test_case nc_multi_config_tests[];
+extern const size_t nc_multi_config_test_count;
+extern const nc_test_case nc_multi_io_tests[];
+extern const size_t nc_multi_io_test_count;
+extern const nc_test_case nc_multi_loop_tests[];
+extern const size_t nc_multi_loop_test_count;
+extern const nc_test_case nc_multi_report_tests[];
+extern const size_t nc_multi_report_test_count;
+
+extern const nc_test_case nc_rx_reorder_tests[],nc_rx_reorder_flags_tests[],nc_rx_reorder_io_tests[],nc_rx_reorder_reservation_io_tests[];
+extern const size_t nc_rx_reorder_test_count,nc_rx_reorder_flags_test_count,nc_rx_reorder_io_test_count,nc_rx_reorder_reservation_io_test_count;
+extern const nc_test_case nc_rx_decrypt_tests[];
+extern const size_t nc_rx_decrypt_test_count;
+extern const nc_test_case nc_tx_encrypt_tests[];
+extern const size_t nc_tx_encrypt_test_count;
 #include "crypto_faults.h"
 #include <stdio.h>
 #include <string.h>
 
 extern const nc_test_case nc_crypto_base_tests[];
 extern const size_t nc_crypto_base_test_count;
+extern const nc_test_case nc_wipe_tests[];
+extern const size_t nc_wipe_test_count;
 extern const nc_test_case nc_aead_tests[], nc_cookie_aead_tests[], nc_header_stream_tests[];
 extern const size_t nc_aead_test_count, nc_cookie_aead_test_count, nc_header_stream_test_count;
 extern const nc_test_case nc_replay_tests[];
@@ -40,6 +57,11 @@ extern const size_t nc_tun_writer2_io_test_count;
 extern const nc_test_case nc_check_connect_tests[];
 extern const size_t nc_check_connect_test_count;
 
+extern const nc_test_case nc_thread_cpu_tests[];
+extern const size_t nc_thread_cpu_test_count;
+extern const nc_test_case nc_tcp_writer_diag_tests[],nc_tcp_order_diag_tests[],nc_tcp_diag_flags_tests[],nc_tcp_diag_output_tests[];
+extern const size_t nc_tcp_writer_diag_test_count,nc_tcp_order_diag_test_count,nc_tcp_diag_flags_test_count,nc_tcp_diag_output_test_count;
+
 int main(int argc, char **argv) {
     nc_test_crypto_memory_start();
     const char *suite = NULL, *name = NULL;
@@ -56,7 +78,23 @@ int main(int argc, char **argv) {
     if (all && (suite || name)) return 2;
     size_t selected = 0, passed = 0, skipped = 0;
     const struct { const nc_test_case *cases; size_t count; } suites[] = {
+        {nc_multi_config_tests,nc_multi_config_test_count},
+        {nc_multi_io_tests,nc_multi_io_test_count},
+        {nc_multi_loop_tests,nc_multi_loop_test_count},
+        {nc_multi_report_tests,nc_multi_report_test_count},
+        {nc_rx_reorder_tests,nc_rx_reorder_test_count},
+        {nc_rx_reorder_flags_tests,nc_rx_reorder_flags_test_count},
+        {nc_rx_reorder_io_tests,nc_rx_reorder_io_test_count},
+        {nc_rx_reorder_reservation_io_tests,nc_rx_reorder_reservation_io_test_count},
+        {nc_rx_decrypt_tests,nc_rx_decrypt_test_count},
+        {nc_tx_encrypt_tests,nc_tx_encrypt_test_count},
+        {nc_tcp_writer_diag_tests,nc_tcp_writer_diag_test_count},
+        {nc_tcp_order_diag_tests,nc_tcp_order_diag_test_count},
+        {nc_tcp_diag_flags_tests,nc_tcp_diag_flags_test_count},
+        {nc_tcp_diag_output_tests,nc_tcp_diag_output_test_count},
+        {nc_thread_cpu_tests, nc_thread_cpu_test_count},
         {nc_base_tests, nc_base_test_count},
+        {nc_wipe_tests, nc_wipe_test_count},
         {nc_crypto_base_tests, nc_crypto_base_test_count},
         {nc_aead_tests, nc_aead_test_count},
         {nc_cookie_aead_tests, nc_cookie_aead_test_count},

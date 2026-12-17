@@ -114,7 +114,15 @@ int nc_check_connect(const nc_settings *settings,unsigned timeout_sec,FILE *out)
     const char *reason="timeout"; int code=3,udp=-1,signal_fd=-1;
     nc_crypto *crypto=NULL; nc_engine *engine=NULL; nc_check_state *state=NULL;
     nc_time now={0},started={0}; bool masked=false; sigset_t set,old;
+    nc_settings resolved={0}; bool have_resolved=false;
     if (!settings || !timeout_sec || timeout_sec>120) { reason="arguments"; goto done; }
+    resolved=*settings; have_resolved=true;
+    if (resolved.endpoint_host[0] &&
+        (resolved.endpoint.ipv4[0]|resolved.endpoint.ipv4[1]|resolved.endpoint.ipv4[2]|resolved.endpoint.ipv4[3])==0) {
+        if (nc_dns_resolve_ipv4(resolved.endpoint_host,resolved.endpoint.ipv4)!=NC_OK) {
+            reason="dns_resolve"; goto done;
+        }
+    }
     if (nc_clock_read(&started)!=NC_OK) { reason="clock"; goto done; }
     now=started;
     sigemptyset(&set); sigaddset(&set,SIGINT); sigaddset(&set,SIGTERM);
@@ -124,11 +132,17 @@ int nc_check_connect(const nc_settings *settings,unsigned timeout_sec,FILE *out)
     if (signal_fd<0) { reason="signal"; goto done; }
     nc_status status=nc_crypto_new(&crypto);
     if (status!=NC_OK) { reason=engine_error(status); goto done; }
+    if (resolved.endpoint_ports.lo && resolved.endpoint_ports.hi>resolved.endpoint_ports.lo) {
+        uint32_t picked=0;
+        status=nc_pick_range(crypto,resolved.endpoint_ports,&picked);
+        if (status!=NC_OK) { reason=engine_error(status); goto done; }
+        resolved.endpoint.port=(uint16_t)picked;
+    }
     state=calloc(1,sizeof *state);
     if (!state) { reason="memory"; goto done; }
-    status=nc_engine_new(crypto,settings,now,&engine);
+    status=nc_engine_new(crypto,&resolved,now,&engine);
     if (status!=NC_OK) { reason=engine_error(status); goto done; }
-    if (nc_udp_check_open(settings,&udp,&reason)!=NC_OK) goto done;
+    if (nc_udp_check_open(&resolved,&udp,&reason)!=NC_OK) goto done;
     status=nc_engine_connect(engine,now);
     if (status!=NC_OK) { reason=engine_error(status); goto done; }
     uint64_t duration=(uint64_t)timeout_sec*1000;
@@ -147,7 +161,7 @@ int nc_check_connect(const nc_settings *settings,unsigned timeout_sec,FILE *out)
             break;
         }
         if (ready&(POLLIN|POLLERR)) {
-            const char *failure=receive_packets(udp,engine,state,settings->endpoint,now,started.mono_ms);
+            const char *failure=receive_packets(udp,engine,state,resolved.endpoint,now,started.mono_ms);
             if (failure) { reason=failure; break; }
         }
         if (ready&(POLLHUP|POLLNVAL)) { reason="socket"; break; }
@@ -195,5 +209,6 @@ done:
                 !strcmp(reason,"timeout") || !strcmp(reason,"icmp_unreachable") ?
                 "check_endpoint,firewall,keys,awg_params" : "check_configuration,retry");
     if (state) { nc_wipe(state,sizeof *state); free(state); }
+    if (have_resolved) nc_wipe(&resolved,sizeof resolved);
     return code;
 }

@@ -253,12 +253,46 @@ static void test_keys_hp_h_and_junk_validation(void) {
 }
 
 static void test_endpoint_cidr_mtu(void) {
-    const char *endpoints[] = {"127.0.0.1:0","127.0.0.1:65536","256.0.0.1:1","127.0.0.1:-1","127.0.0.1:1:2","127.0.0.1","127.0.0.1:1x"};
+    const char *endpoints[] = {
+        "127.0.0.1:0","127.0.0.1:65536","256.0.0.1:1","127.0.0.1:-1","127.0.0.1:1:2","127.0.0.1","127.0.0.1:1x",
+        "127.0.0.1:0-10","127.0.0.1:100-50","127.0.0.1:1-65536","127.0.0.1:1-","127.0.0.1:-10",
+        "12345:1","127.0.0.999:51820",".example.com:51820","example..com:51820","-bad.example:51820",
+        "bad-.example:51820","bad_host.example:51820","example.com..:51820",".:51820",":51820"
+    };
     for (size_t i = 0; i < sizeof endpoints / sizeof endpoints[0]; ++i) {
         char text[1024]; snprintf(text,sizeof text,IFACE "[Peer]\nPublicKey=" PK "\nAllowedIPs=0.0.0.0/0\nEndpoint=%s\n",endpoints[i]);
         refusal(text,NC_INVALID,7,"Endpoint","invalid");
     }
-    refusal(IFACE "[Peer]\nPublicKey=" PK "\nAllowedIPs=0.0.0.0/0\nEndpoint=example.invalid:1\n",NC_INVALID,7,"Endpoint","unsupported");
+    /* Strict DNS hostnames and port ranges parse without network I/O. */
+    {
+        nc_config *hc = parse(span(IFACE "[Peer]\nPublicKey=" PK "\nAllowedIPs=0.0.0.0/0\nEndpoint=vpn-01.example.invalid:51820-51900\n"));
+        const nc_settings *hs = nc_config_view(hc);
+        NC_ASSERT(!strcmp(hs->endpoint_host,"vpn-01.example.invalid"));
+        NC_ASSERT(!hs->endpoint.ipv4[0] && !hs->endpoint.ipv4[1] && !hs->endpoint.ipv4[2] && !hs->endpoint.ipv4[3]);
+        NC_ASSERT(hs->endpoint.port == 51820 && hs->endpoint_ports.lo == 51820 && hs->endpoint_ports.hi == 51900);
+        NC_ASSERT(nc_config_set_endpoint(hc,(nc_endpoint){{203,0,113,7},51850}) == NC_OK);
+        NC_ASSERT(hs->endpoint.port == 51850 && hs->endpoint.ipv4[0] == 203 && hs->endpoint.ipv4[3] == 7);
+        NC_ASSERT(nc_config_set_endpoint(hc,(nc_endpoint){{203,0,113,7},51901}) == NC_INVALID);
+        NC_ASSERT(nc_config_set_endpoint(hc,(nc_endpoint){{0,0,0,0},51850}) == NC_INVALID);
+        nc_config_free(hc);
+        nc_config *rc = parse(span(IFACE "[Peer]\nPublicKey=" PK "\nAllowedIPs=0.0.0.0/0\nEndpoint=203.0.113.10:40000-40100\n"));
+        const nc_settings *rs = nc_config_view(rc);
+        NC_ASSERT(!rs->endpoint_host[0] && rs->endpoint.ipv4[0] == 203 && rs->endpoint.ipv4[3] == 10);
+        NC_ASSERT(rs->endpoint.port == 40000 && rs->endpoint_ports.lo == 40000 && rs->endpoint_ports.hi == 40100);
+        nc_config_free(rc);
+        nc_config *fqdn = parse(span(IFACE "[Peer]\nPublicKey=" PK "\nAllowedIPs=0.0.0.0/0\nEndpoint=localhost.:1\n"));
+        NC_ASSERT(!strcmp(nc_config_view(fqdn)->endpoint_host,"localhost.") && nc_config_view(fqdn)->endpoint.port == 1);
+        nc_config_free(fqdn);
+        /* Reject 64-byte label and 254-byte hostname. */
+        char long_label[70]; memset(long_label,'a',64); long_label[64]=0;
+        char text[1024]; snprintf(text,sizeof text,IFACE "[Peer]\nPublicKey=" PK "\nAllowedIPs=0.0.0.0/0\nEndpoint=%s.com:51820\n",long_label);
+        refusal(text,NC_INVALID,7,"Endpoint","invalid");
+        char long_host[260]; size_t p=0;
+        for (int k=0;k<5;++k) { if (k) long_host[p++]='.'; memset(long_host+p,'a',50); p+=50; }
+        long_host[p]=0; /* 254 chars */
+        snprintf(text,sizeof text,IFACE "[Peer]\nPublicKey=" PK "\nAllowedIPs=0.0.0.0/0\nEndpoint=%s:51820\n",long_host);
+        refusal(text,NC_INVALID,7,"Endpoint","invalid");
+    }
     refusal(IFACE "[Peer]\nPublicKey=" PK "\nAllowedIPs=::/0\nEndpoint=[::1]:1\n",NC_INVALID,7,"Endpoint","unsupported");
     const char *cidrs[] = {"1.2.3.4","1.2.3.4/33","1.2.3.4/-1","1.2.3.256/24","::1/129",":::1/128","::1/+1","1.2.3.4/24,","1.2.3.4/24,,::1/128","hostname/32"};
     for (size_t i = 0; i < sizeof cidrs / sizeof cidrs[0]; ++i) {

@@ -8,16 +8,17 @@
  * Tail sentinels make the pre-instrumentation implementation fail on its
  * full-buffer clears, independently of these counters. */
 static nc_engine *wipe_owner;
-static size_t wipe_plain, wipe_body;
+static size_t wipe_plain, wipe_body, wipe_hp;
 void nc_test_engine_wipe(void *p, size_t len) {
     if (wipe_owner) {
         if (p==wipe_owner->plain) wipe_plain+=len;
         if (p==wipe_owner->body) wipe_body+=len;
+        if (p==wipe_owner->s.hp_key) wipe_hp+=len;
     }
     nc_wipe(p,len);
 }
 static void observe_wipes(nc_engine *e) {
-    wipe_owner=e; wipe_plain=wipe_body=0;
+    wipe_owner=e; wipe_plain=wipe_body=wipe_hp=0;
     e->plain[NC_WIRE_MAX-1]=e->body[NC_WIRE_MAX-1]=0xa5;
 }
 static void bounded_tails(const nc_engine *e) {
@@ -281,7 +282,7 @@ static void receive_faults_and_failed_accept_clear_private_dirty_bounds(void) {
         observe_wipes(a); nc_test_crypto_fault(c,NC_CRYPTO,nth);
         nc_status status=nc_engine_receive(a,(nc_span){wire,out.len},nc_test_source,now,&ip,&r);
         nc_test_crypto_fault(c,NC_CRYPTO,0);
-        size_t dirty=nth<=3 ? (out.len<148 ? out.len : 148) : 16;
+        size_t dirty=nth<=2 ? (out.len<148 ? out.len : 148) : 16; /* HP: Init, Update. */
         bounded_tails(a); zero_prefix(a->body,dirty); zero_prefix(a->wg->rx.plain,sizeof packet);
         for (size_t j=dirty;j<sizeof a->body;++j) NC_ASSERT(a->body[j]==0xa5);
         /* Failed classification retains the conservative bound; once decoded,
@@ -347,6 +348,7 @@ static void receive_unclassified_datagrams_bound_dirty_prefix_to_handshake(void)
         memset(e->body,0xa5,sizeof e->body); memset(delivered,0xa5,sizeof delivered); observe_wipes(e);
         NC_ASSERT(nc_engine_receive(e,(nc_span){wire,len},nc_test_source,now,&out,&r)==NC_DROP);
         NC_ASSERT(!out.len && !r.accept_endpoint && !r.handshake_complete && !r.keepalive);
+        NC_ASSERT(!r.transport && !r.counter && !r.epoch);
         NC_ASSERT(wipe_body==dirty && !wipe_plain); zero_prefix(e->body,dirty);
         for (size_t j=dirty;j<sizeof e->body;++j) NC_ASSERT(e->body[j]==0xa5);
         for (size_t j=0;j<sizeof delivered;++j) NC_ASSERT(delivered[j]==0xa5);
@@ -376,6 +378,7 @@ static void receive_transport_borrows_ciphertext_and_preserves_scratch_tail(void
             memset(a->body,0xa5,sizeof a->body); observe_wipes(a);
             NC_ASSERT(nc_engine_receive(a,(nc_span){out.data,out.len},nc_test_source,now,&ip,&r)==NC_OK);
             NC_ASSERT(r.accept_endpoint && ip.len==n && r.keepalive==!n);
+            NC_ASSERT(r.transport && r.counter==i && r.epoch==1);
             NC_ASSERT(!memcmp(out.data,saved,out.len) && (!n || !memcmp(ip.data,packet,n)));
             zero_prefix(a->body,16);
             size_t changed=0;
@@ -524,6 +527,44 @@ static void successful_noise_flush_and_keepalive_confirmation(void) {
     NC_ASSERT(x.state==NC_ESTABLISHED && y.state==NC_ESTABLISHED && !x.queued && !y.queued);
     NC_ASSERT(x.keypairs==1 && y.keypairs==1 && x.handshakes==1 && y.handshakes==1);
     NC_ASSERT(x.endpoint.port==nc_test_source.port);
+    nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c);
+}
+static size_t metadata_transport(nc_engine *from,nc_time now,uint8_t wire[1600]) {
+    uint8_t packet[24]; nc_test_ip4(packet,true);
+    nc_buf out={wire,1600,0}; nc_kind kind;
+    nc_engine_tick(from,now);
+    NC_ASSERT(nc_engine_enqueue(from,(nc_span){packet,sizeof packet},now)==NC_OK);
+    NC_ASSERT(nc_engine_next(from,now,&out,&kind)==NC_OK && kind==NC_TRANSPORT);
+    nc_engine_sent(from,NC_OK,now); return out.len;
+}
+static void receive_metadata_tracks_accepted_key_transitions(void) {
+    nc_crypto *c=NULL; nc_settings sa,sb; nc_engine *a=NULL,*b=NULL;
+    NC_ASSERT(nc_crypto_new(&c)==NC_OK); nc_time now={1000,1700000000,0};
+    nc_test_pair(c,&sa,&sb,&a,&b,now); nc_test_exchange(a,b,now);
+    NC_ASSERT(b->rx_epoch==1);
+    uint8_t old[2][1600],current[2][1600],delivered[24];
+    size_t old_len[2],current_len[2];
+    for (unsigned i=0;i<2;++i) old_len[i]=metadata_transport(a,now,old[i]);
+    now.mono_ms+=6000; ++now.unix_sec; nc_engine_rebind(a); nc_test_exchange(a,b,now);
+    NC_ASSERT(b->rx_epoch==2);
+    for (unsigned i=0;i<2;++i) current_len[i]=metadata_transport(a,now,current[i]);
+    nc_buf ip={delivered,sizeof delivered,0}; nc_rx_result r;
+    NC_ASSERT(nc_engine_receive(b,(nc_span){current[0],current_len[0]},nc_test_source,now,&ip,&r)==NC_OK);
+    NC_ASSERT(r.transport && r.counter==1 && r.epoch==2 && !r.keepalive);
+    NC_ASSERT(nc_engine_receive(b,(nc_span){old[0],old_len[0]},nc_test_source,now,&ip,&r)==NC_OK);
+    NC_ASSERT(r.transport && r.counter==1 && r.epoch==3);
+    NC_ASSERT(nc_engine_receive(b,(nc_span){old[0],old_len[0]},nc_test_source,now,&ip,&r)==NC_REPLAY);
+    NC_ASSERT(!r.transport && !r.counter && !r.epoch && b->rx_epoch==3);
+    /* Both late packets use the same previous pair, so no second transition. */
+    NC_ASSERT(nc_engine_receive(b,(nc_span){old[1],old_len[1]},nc_test_source,now,&ip,&r)==NC_OK);
+    NC_ASSERT(r.transport && r.counter==2 && r.epoch==3);
+    NC_ASSERT(nc_engine_receive(b,(nc_span){current[1],current_len[1]},nc_test_source,now,&ip,&r)==NC_OK);
+    NC_ASSERT(r.transport && r.counter==2 && r.epoch==4);
+    /* Further rekeys recycle the fixed key slots, retaining distinct epochs. */
+    for (unsigned i=0;i<3;++i) {
+        now.mono_ms+=6000; ++now.unix_sec; nc_engine_rebind(a); nc_test_exchange(a,b,now);
+        NC_ASSERT(b->rx_epoch==5+i);
+    }
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c);
 }
 static void rejected_send_gap_hard_counter_and_rebind(void) {
@@ -839,7 +880,88 @@ static void stats_wire_bytes_and_handshake_time_follow_committed_events(void) {
     nc_engine_rebind(a); nc_engine_stats(a,&x); NC_ASSERT(x.handshake_seen && !x.handshake_ms);
     nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c);
 }
+static void endpoint_and_port_pick_cover_range_and_exclude_current(void) {
+    nc_crypto *c; nc_settings a_s,b_s; nc_engine *a,*b; nc_time now={1000,1700000001,0};
+    NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+    nc_test_pair(c,&a_s,&b_s,&a,&b,now);
+    NC_ASSERT(nc_engine_set_endpoint(NULL,(nc_endpoint){{1,2,3,4},51820})==NC_INVALID);
+    NC_ASSERT(nc_engine_set_endpoint(a,(nc_endpoint){{0,0,0,0},51820})==NC_INVALID);
+    NC_ASSERT(nc_engine_set_endpoint(a,(nc_endpoint){{1,2,3,4},0})==NC_INVALID);
+    nc_endpoint updated={{203,0,113,9},51999};
+    NC_ASSERT(nc_engine_set_endpoint(a,updated)==NC_OK);
+    nc_stats st; nc_engine_stats(a,&st);
+    NC_ASSERT(st.endpoint.port==51999 && !memcmp(st.endpoint.ipv4,updated.ipv4,4));
+    uint16_t picked=0;
+    NC_ASSERT(nc_engine_pick_port(a,(nc_range){0,10},0,&picked)==NC_INVALID);
+    NC_ASSERT(nc_engine_pick_port(a,(nc_range){100,99},0,&picked)==NC_INVALID);
+    NC_ASSERT(nc_engine_pick_port(a,(nc_range){10,70000},0,&picked)==NC_INVALID);
+    NC_ASSERT(nc_engine_pick_port(a,(nc_range){51820,51820},51820,&picked)==NC_OK && picked==51820);
+    for (unsigned i=0;i<16;++i) {
+        NC_ASSERT(nc_engine_pick_port(a,(nc_range){51820,51821},51820,&picked)==NC_OK && picked==51821);
+        NC_ASSERT(nc_engine_pick_port(a,(nc_range){51820,51821},51821,&picked)==NC_OK && picked==51820);
+        NC_ASSERT(nc_engine_pick_port(a,(nc_range){51820,51829},51825,&picked)==NC_OK &&
+                  picked>=51820 && picked<=51829 && picked!=51825);
+    }
+    nc_test_crypto_fault(c,NC_CRYPTO,1);
+    NC_ASSERT(nc_engine_pick_port(a,(nc_range){51820,51829},51825,&picked)==NC_CRYPTO);
+    nc_test_crypto_fault(c,NC_CRYPTO,0);
+    nc_engine_free(a); nc_engine_free(b); nc_crypto_free(c);
+}
+static void set_profile_swaps_obfuscation_wipes_hp_and_rejects_identity_mismatch(void) {
+    nc_crypto *c; nc_settings a1,b1,a2,b2; nc_engine *a,*b_first,*b_second;
+    nc_time now={1000,1700000001,0};
+    NC_ASSERT(nc_crypto_new(&c)==NC_OK);
+    nc_test_pair(c,&a1,&b1,&a,&b_first,now);
+    nc_engine_free(a); nc_engine_free(b_first);
+    memset(a1.hp_key,0x33,sizeof a1.hp_key); a1.header_protection=true;
+    for (size_t i=0;i<4;++i) { a1.s[i]=16; a1.h[i]=(nc_range){100+i*10,100+i*10}; }
+    b1.header_protection=true; memcpy(b1.hp_key,a1.hp_key,sizeof b1.hp_key);
+    for (size_t i=0;i<4;++i) { b1.s[i]=a1.s[i]; b1.h[i]=a1.h[i]; }
+    NC_ASSERT(nc_engine_new(c,&a1,now,&a)==NC_OK && nc_engine_new(c,&b1,now,&b_first)==NC_OK);
+    uint8_t packet[24]; nc_test_ip4(packet,true);
+    NC_ASSERT(nc_engine_enqueue(a,(nc_span){packet,sizeof packet},now)==NC_OK);
+    nc_test_exchange(a,b_first,now);
+    nc_stats st; nc_engine_stats(a,&st);
+    NC_ASSERT(st.state==NC_ESTABLISHED && st.keypairs>=1);
+
+    /* Reject identity mismatches without mutating live engine. */
+    nc_settings bad=a1;
+    bad.mtu=a1.mtu+16; NC_ASSERT(nc_engine_set_profile(a,&bad)==NC_INVALID);
+    bad=a1; bad.sk[5]^=1; NC_ASSERT(nc_engine_set_profile(a,&bad)==NC_INVALID);
+    bad=a1; bad.server_pk[5]^=1; NC_ASSERT(nc_engine_set_profile(a,&bad)==NC_INVALID);
+    bad=a1; bad.psk[5]^=1; NC_ASSERT(nc_engine_set_profile(a,&bad)==NC_INVALID);
+    bad=a1; bad.addresses[0].addr[3]^=1; NC_ASSERT(nc_engine_set_profile(a,&bad)==NC_INVALID);
+    bad=a1; bad.allowed[0].prefix=16; NC_ASSERT(nc_engine_set_profile(a,&bad)==NC_INVALID);
+    bad=a1; memset(bad.endpoint.ipv4,0,4); NC_ASSERT(nc_engine_set_profile(a,&bad)==NC_INVALID);
+    nc_engine_stats(a,&st);
+    NC_ASSERT(st.state==NC_ESTABLISHED && a->s.s[0]==16 && a->s.hp_key[0]==0x33);
+
+    /* Valid switch to profile 2: different obfuscation, HP key and endpoint. */
+    a2=a1; b2=b1;
+    memset(a2.hp_key,0x77,sizeof a2.hp_key); a2.header_protection=true;
+    for (size_t i=0;i<4;++i) { a2.s[i]=24; a2.h[i]=(nc_range){500+i*10,500+i*10}; }
+    a2.endpoint=(nc_endpoint){{198,51,100,22},443};
+    a2.endpoint_ports=(nc_range){443,443};
+    memcpy(b2.hp_key,a2.hp_key,sizeof b2.hp_key); b2.header_protection=true;
+    for (size_t i=0;i<4;++i) { b2.s[i]=a2.s[i]; b2.h[i]=a2.h[i]; }
+    NC_ASSERT(nc_engine_new(c,&b2,now,&b_second)==NC_OK);
+
+    observe_wipes(a);
+    NC_ASSERT(nc_engine_set_profile(a,&a2)==NC_OK);
+    NC_ASSERT(wipe_hp==sizeof a1.hp_key);
+    wipe_owner=NULL;
+    nc_engine_stats(a,&st);
+    NC_ASSERT(st.state==NC_HANDSHAKING && st.keypairs==0 && st.endpoint.port==443 && st.endpoint.ipv4[0]==198);
+    now.mono_ms+=1000; ++now.unix_sec; nc_engine_tick(a,now); nc_engine_tick(b_second,now);
+    NC_ASSERT(nc_engine_enqueue(a,(nc_span){packet,sizeof packet},now)==NC_OK);
+    nc_test_exchange(a,b_second,now);
+    nc_engine_stats(a,&st);
+    NC_ASSERT(st.state==NC_ESTABLISHED && st.rx>=1);
+    nc_engine_free(a); nc_engine_free(b_first); nc_engine_free(b_second); nc_crypto_free(c);
+}
 const nc_test_case nc_engine_tests[]={
+    {"engine","endpoint_and_port_pick_cover_range_and_exclude_current",endpoint_and_port_pick_cover_range_and_exclude_current},
+    {"engine","set_profile_swaps_obfuscation_wipes_hp_and_rejects_identity_mismatch",set_profile_swaps_obfuscation_wipes_hp_and_rejects_identity_mismatch},
     {"engine","stats_wire_bytes_and_handshake_time_follow_committed_events",stats_wire_bytes_and_handshake_time_follow_committed_events},
     {"engine","connect_without_ip_confirms_with_keepalive",connect_without_ip_confirms_with_keepalive},
     {"engine","connect_rng_failure_leaves_idle_engine",connect_rng_failure_leaves_idle_engine},
@@ -864,6 +986,7 @@ const nc_test_case nc_engine_tests[]={
     {"engine","empty_engine_does_not_emit_plaintext",empty_engine_does_not_emit_plaintext},
     {"engine","stored_span_prelude_gate_and_poll_budget",stored_span_prelude_gate_and_poll_budget},
     {"engine","successful_noise_flush_and_keepalive_confirmation",successful_noise_flush_and_keepalive_confirmation},
+    {"engine","receive_metadata_tracks_accepted_key_transitions",receive_metadata_tracks_accepted_key_transitions},
     {"engine","rejected_send_gap_hard_counter_and_rebind",rejected_send_gap_hard_counter_and_rebind},
     {"engine","response_transaction_spans_framing_pending_send_and_confirmation",response_transaction_spans_framing_pending_send_and_confirmation},
     {"engine","queued_responder_waits_for_checked_confirmation",queued_responder_waits_for_checked_confirmation},

@@ -109,7 +109,12 @@ static void test_hp_decode_operation_budget_and_refusals(void) {
         nc_crypto_counts before=nc_test_crypto_counts();
         NC_ASSERT(nc_envelope_decode(c,&s,v.wire,&kind,&body)==NC_OK);
         NC_ASSERT(kind==v.kind && body.len==v.body.len && !memcmp(output,v.body.data,body.len));
-        NC_ASSERT(nc_test_crypto_counts().key_installs-before.key_installs==(i==3 ? 1u : 2u));
+        nc_crypto_counts after=nc_test_crypto_counts();
+        /* Count provider stream initializations independently from installing
+         * a key: classify and full handshake decode share the cached HP key. */
+        NC_ASSERT(after.stream_inits-before.stream_inits==(i==3 ? 1u : 2u));
+        bool key_changed=!i || !nc_equal(cases[i-1].key,v.key);
+        NC_ASSERT(after.key_installs-before.key_installs==(key_changed ? 1u : 0u));
         for (unsigned mutation=0;mutation<3;++mutation) {
             vector_settings(&s,v); memcpy(wire,v.wire.data,v.wire.len);
             if (mutation==0) s.h[i]=(nc_range){0,0};
@@ -127,7 +132,7 @@ static void test_hp_decode_operation_budget_and_refusals(void) {
         nc_test_crypto_fault(c,NC_CRYPTO,nth);
         nc_status status=nc_envelope_decode(c,&s,v.wire,&kind,&body);
         nc_test_crypto_fault(c,NC_OK,0);
-        if (nth<=3) {
+        if (nth<=2) { /* HP: Init and Update; the stream Final is gone. */
             NC_ASSERT(status==NC_CRYPTO && !body.len && kind==NC_COOKIE);
             bytes_are(output,sizeof output,0xa5);
         } else NC_ASSERT(status==NC_OK && body.len==v.body.len && !memcmp(output,v.body.data,body.len));
@@ -380,7 +385,7 @@ static void test_faults_wipe_and_bounded_reuse(void) {
     nc_settings s; vector_settings(&s,v);
     uint8_t entropy[19], output[169];
     memcpy(entropy,v.prefix.data,12); memcpy(entropy+12,v.trailer.data,7);
-    for (unsigned i = 1; i <= 5; ++i) {
+    for (unsigned i = 1; i <= 4; ++i) { /* One HP call lost its stream Final seam. */
         NC_ASSERT(nc_test_crypto_random(c,(nc_span){entropy,sizeof entropy}) == NC_OK);
         memset(output,0xa5,sizeof output); nc_buf wire = {output+1,167,99};
         nc_test_crypto_fault(c,NC_CRYPTO,i);
@@ -391,11 +396,11 @@ static void test_faults_wipe_and_bounded_reuse(void) {
         NC_ASSERT(nc_envelope_encode(c,&s,NC_INIT,v.input,7,&wire) == NC_OK && wire.len == 167);
         NC_ASSERT(!memcmp(wire.data,v.wire.data,167));
     }
-    for (unsigned i = 1; i <= 6; ++i) {
+    for (unsigned i = 1; i <= 4; ++i) {
         memset(output,0xa5,sizeof output); nc_buf body = {output+1,148,99}; nc_kind kind = NC_COOKIE;
         nc_test_crypto_fault(c,NC_CRYPTO,i);
         NC_ASSERT(nc_envelope_decode(c,&s,v.wire,&kind,&body) == NC_CRYPTO && !body.len && kind == NC_COOKIE);
-        bytes_are(output+1,148,i <= 3 ? 0xa5 : 0); /* Probe hasn't started caller output. */
+        bytes_are(output+1,148,i <= 2 ? 0xa5 : 0); /* Probe hasn't started caller output. */
         NC_ASSERT(output[0] == 0xa5 && output[149] == 0xa5);
         nc_test_crypto_fault(c,NC_OK,0);
         NC_ASSERT(nc_envelope_decode(c,&s,v.wire,&kind,&body) == NC_OK);
@@ -451,9 +456,9 @@ static void test_split_capacity_alias_and_faults(void) {
             nc_test_crypto_fault(c,NC_CRYPTO,nth);
             nc_status status=nc_envelope_decode_split(c,&s,input,&kind,&head,&suffix);
             nc_test_crypto_fault(c,NC_OK,0);
-            if (nth<=(i==3 ? 3u : 6u)) {
+            if (nth<=(i==3 ? 2u : 4u)) {
                 NC_ASSERT(status==NC_CRYPTO && !head.len && !suffix.data && !suffix.len && kind==NC_COOKIE);
-                bytes_are(output+1,n,nth<=3 ? 0xa5 : 0);
+                bytes_are(output+1,n,nth<=2 ? 0xa5 : 0);
             } else {
                 NC_ASSERT(status==NC_OK && head.len==n && kind==v.kind && !memcmp(output+1,v.body.data,n));
             }

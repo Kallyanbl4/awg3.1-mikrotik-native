@@ -2,9 +2,9 @@
 
 Экспериментальный клиент AmneziaWG 3.1 на C для контейнера MikroTik RouterOS.
 Клиент сам обрабатывает туннель; WireGuard в RouterOS для него не нужен.
-Проверка на оборудовании ограничена одним RB4011 (ARMv7) с RouterOS 7.25.1.
-ARM64 собирается, но на устройстве не проверен. Это не заявление о полной
-совместимости, безопасности или производительности.
+Проверка на оборудовании проводилась на RB4011 (ARMv7) и RB5009 (ARM64)
+с RouterOS 7.25.1. Это не заявление о полной совместимости, безопасности
+или производительности.
 
 ## Установка
 
@@ -52,7 +52,12 @@ $awg route list vpn_addresses
 
 ## Ограничения
 
-- Один peer; `Endpoint` — только числовой IPv4 с портом, без DNS-имён и IPv6.
+- Менеджер `$awg` рассчитан на один peer и числовой IPv4 `Endpoint` с одним портом.
+  Сам клиент `awg-native-c` при прямом запуске контейнера также поддерживает
+  IPv4 DNS-имена и диапазон портов сервера `lo-hi` в `Endpoint`, ротацию порта
+  (`--port-rotate-interval`, `--port-rotate-mb`, `--port-rotate-soft`) и цепочку
+  резервных профилей обфускации (`--fallback-config`, `--fallback-after`); IPv6-endpoint
+  отклоняется.
 - Менеджеру нужен один IPv4 `Address` (префикс не важен, на роутере он назначается как
   `/32`) и `AllowedIPs`, включающий `0.0.0.0/0`.
   IPv6 через туннель команды `$awg` не направляют; DNS роутера не настраивают.
@@ -104,15 +109,17 @@ python3 -B -m unittest discover -s tests/tooling
 ## English
 
 An experimental C client for AmneziaWG 3.1, running in a MikroTik RouterOS
-container without RouterOS WireGuard. Hardware testing is limited to one
-RB4011 (ARMv7), RouterOS 7.25.1. ARM64 builds are available but untested on
-hardware. No broader compatibility, security, or performance claim is made.
+container without RouterOS WireGuard. Hardware testing covers RB4011 (ARMv7)
+and RB5009 (ARM64) on RouterOS 7.25.1. No broader compatibility, security,
+or performance claim is made.
 
 Use the [setup form](https://kallyanbl4.github.io/awg3.1-mikrotik-native/) and
 the two installation commands above. Requirements: the `container` package
 and `container`, `fetch`, `scheduler` permissions in `device-mode`.
-Only one peer and a numeric IPv4 endpoint are supported by the manager.
-IPv6 is not routed by `$awg`. The configuration contains a private key and
+The `$awg` manager supports one peer and a numeric IPv4 `host:port` endpoint;
+when invoked directly, the `awg-native-c` binary also supports IPv4 DNS
+hostnames, server port ranges (`host:lo-hi`) with port rotation, and fallback
+obfuscation profile chains (`--fallback-config`). IPv6 is not routed by `$awg`. The configuration contains a private key and
 remains visible in RouterOS exports and container details; remove it before
 sharing. Server-management `vpn://` links are rejected; parsing has only been
 tested with synthetic links. LAN traffic through the manager's routing rules

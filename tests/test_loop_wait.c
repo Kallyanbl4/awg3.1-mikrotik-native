@@ -153,6 +153,25 @@ static void invalid_and_duplicate_inputs_fail_before_control(void) {
     NC_ASSERT(nc_loop_wait(&w,NULL,1,0,1)==-1 && errno==EINVAL);
     nc_loop_wait_close(&w);nc_test_close(fd);
 }
+static void ring_slots_deliver_and_retire_on_fallback(void) {
+    nc_test_linux_reset();struct nc_loop_wait w;NC_ASSERT(!nc_loop_wait_init(&w));
+    int rx=socket_fd(),udp=socket_fd(),monitor=socket_fd();
+    struct pollfd p[11];
+    for (unsigned i=0;i<11;++i) p[i]=(struct pollfd){-1,0,0};
+    p[0]=(struct pollfd){rx,POLLIN,0};
+    p[9]=(struct pollfd){udp,POLLOUT,0};p[10]=(struct pollfd){monitor,POLLIN,0};
+    const struct epoll_event ready[]={
+        {.events=EPOLLOUT,.data.u32=9},{.events=EPOLLIN,.data.u32=10}};
+    nc_test_epoll_events(ready,2);
+    NC_ASSERT(nc_loop_wait(&w,p,11,0,1)==2 && p[9].revents==POLLOUT && p[10].revents==POLLIN);
+    NC_ASSERT(nc_test_journal[nc_test_journal_count-1].flags==11);
+    p[0]=(struct pollfd){udp,POLLIN,0};
+    NC_ASSERT(!wait_empty(&w,p,3,1));
+    NC_ASSERT(nc_test_journal[nc_test_journal_count-1].flags==9);
+    NC_ASSERT(!w.slots[9].registered && !w.slots[10].registered);
+    nc_loop_wait_close(&w);nc_test_close(rx);nc_test_close(udp);nc_test_close(monitor);
+    NC_ASSERT(!nc_test_open_fds());
+}
 static void counters_saturate_and_untrusted_index_is_rejected(void) {
     nc_test_linux_reset();struct nc_loop_wait w;NC_ASSERT(!nc_loop_wait_init(&w));
     int fd=socket_fd();struct pollfd p={fd,POLLIN,0};w.ctl_count=w.errors=UINT64_MAX;
@@ -161,7 +180,46 @@ static void counters_saturate_and_untrusted_index_is_rejected(void) {
     NC_ASSERT(w.ctl_count==UINT64_MAX && w.errors==UINT64_MAX);
     nc_loop_wait_close(&w);nc_test_close(fd);
 }
+typedef struct {
+    struct nc_loop_wait *wait;
+    const struct pollfd *fds;
+    unsigned count,controls,waits,calls;
+    size_t boundary;
+} before_wait_context;
+static void observe_before_wait(void *context) {
+    before_wait_context *c=context;
+    NC_ASSERT(nc_test_calls("epoll_ctl")==c->controls && nc_test_calls("epoll_wait")==c->waits);
+    NC_ASSERT(nc_test_journal_count && !strcmp(nc_test_journal[nc_test_journal_count-1].name,"epoll_ctl"));
+    NC_ASSERT(c->wait->generation_set && c->wait->generation==1);
+    for (unsigned i=0;i<c->count;++i) {
+        NC_ASSERT(c->wait->slots[i].registered && c->wait->slots[i].fd==c->fds[i].fd &&
+            c->wait->slots[i].events==c->fds[i].events);
+    }
+    c->boundary=nc_test_journal_count;++c->calls;errno=EDOM;
+}
+static void before_wait_observes_completed_control_and_skips_control_failure(void) {
+    nc_test_linux_reset();struct nc_loop_wait w;memset(&w,0xff,sizeof w);
+    NC_ASSERT(!nc_loop_wait_init(&w) && !w.before_wait && !w.wait_context);
+    int a=socket_fd(),b=socket_fd();struct pollfd p[]={{a,POLLIN,0},{b,POLLOUT,0}};
+    before_wait_context context={.wait=&w,.fds=p,.count=2,.controls=2};
+    w.before_wait=observe_before_wait;w.wait_context=&context;
+    errno=EAGAIN;
+    NC_ASSERT(!wait_empty(&w,p,2,1) && context.calls==1 && errno==EAGAIN);
+    NC_ASSERT(!strcmp(nc_test_journal[context.boundary].name,"epoll_wait"));
+    p[1].events=POLLIN;context.controls=3;context.waits=1;
+    NC_ASSERT(!wait_empty(&w,p,2,1) && context.calls==2);
+    NC_ASSERT(!strcmp(nc_test_journal[context.boundary].name,"epoll_wait"));
+    p[0].events=POLLOUT;nc_test_syscall_fail("epoll_ctl",ENOSPC,1);
+    NC_ASSERT(nc_loop_wait(&w,p,2,0,1)==-1 && errno==ENOSPC && context.calls==2 && nc_test_calls("epoll_wait")==2);
+    nc_test_syscall_fail(NULL,0,0);context.controls=5;context.waits=2;
+    nc_test_syscall_fail("epoll_wait",EINTR,1);
+    NC_ASSERT(nc_loop_wait(&w,p,2,0,1)==-1 && errno==EINTR && context.calls==3);
+    NC_ASSERT(!strcmp(nc_test_journal[context.boundary].name,"epoll_wait"));
+    nc_test_syscall_fail(NULL,0,0);nc_loop_wait_close(&w);nc_test_close(a);nc_test_close(b);
+    NC_ASSERT(!nc_test_open_fds());
+}
 const nc_test_case nc_loop_wait_tests[]={
+    {"loop_wait","before_wait_observes_completed_control_and_skips_control_failure",before_wait_observes_completed_control_and_skips_control_failure},
     {"loop_wait","unchanged_set_and_events_mod_only",unchanged_set_and_events_mod_only},
     {"loop_wait","disable_replace_swap_and_shrink",disable_replace_swap_and_shrink},
     {"loop_wait","generation_same_number_registers_new_socket",generation_same_number_registers_new_socket},
@@ -174,6 +232,7 @@ const nc_test_case nc_loop_wait_tests[]={
     {"loop_wait","generation_fallback_mod_failure_is_explicit",generation_fallback_mod_failure_is_explicit},
     {"loop_wait","failed_generation_refresh_keeps_removed_slots_tracked",failed_generation_refresh_keeps_removed_slots_tracked},
     {"loop_wait","invalid_and_duplicate_inputs_fail_before_control",invalid_and_duplicate_inputs_fail_before_control},
+    {"loop_wait","ring_slots_deliver_and_retire_on_fallback",ring_slots_deliver_and_retire_on_fallback},
     {"loop_wait","counters_saturate_and_untrusted_index_is_rejected",counters_saturate_and_untrusted_index_is_rejected},
 };
 const size_t nc_loop_wait_test_count=sizeof nc_loop_wait_tests/sizeof nc_loop_wait_tests[0];

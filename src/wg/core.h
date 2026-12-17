@@ -11,8 +11,13 @@ typedef struct {
 } nc_noise;
 typedef struct {
     nc_aead *aead;
+    nc_rx_key_handle *rx_handle;
+    nc_tx_key_handle *tx_handle;
     uint32_t local, remote;
-    uint64_t birth, send_counter;
+    uint64_t birth, send_counter, serial;
+    /* Engine diagnostic identity, fixed by the first accepted RX ticket.
+     * Zero until observed; cleared with the key, never used by WG/replay. */
+    uint64_t rx_id;
     bool initiator;
     nc_replay replay;
 } nc_key;
@@ -27,6 +32,9 @@ struct nc_wg_rx {
 };
 struct nc_wg {
     nc_crypto *c;
+    unsigned rx_workers;
+    unsigned tx_workers;
+    uint64_t key_serial_seq;
     uint8_t sk[32], pk[32], remote_pk[32], psk[32], static_dh[32];
     uint8_t initial_chain[32], initial_hash[32], greatest_timestamp[12];
     bool had_initiation;

@@ -2,6 +2,7 @@
 #include "io.h"
 #include <inttypes.h>
 #include <linux/fib_rules.h>
+#include <linux/ipv6_route.h>
 #include <linux/rtnetlink.h>
 typedef union { struct nlmsghdr align; uint8_t bytes[512]; } request;
 static struct nlmsghdr *start(nc_linux *io,request *r,unsigned type,size_t payload,unsigned flags) {
@@ -17,7 +18,9 @@ static void attr(struct nlmsghdr *h,unsigned type,const void *data,size_t size) 
 static bool send_request(int fd,const struct nlmsghdr *h) {
     struct sockaddr_nl kernel={.nl_family=AF_NETLINK};
     ssize_t n=sendto(fd,h,h->nlmsg_len,0,(const struct sockaddr *)&kernel,sizeof kernel);
-    return n>=0 && (size_t)n==h->nlmsg_len;
+    if (n<0) return false;
+    if ((size_t)n==h->nlmsg_len) return true;
+    errno=EIO; return false;
 }
 static ssize_t receive_kernel(int fd,void *buffer,size_t capacity) {
     struct sockaddr_nl from={0}; struct iovec vec={buffer,capacity};
@@ -38,24 +41,25 @@ static ssize_t receive_kernel(int fd,void *buffer,size_t capacity) {
     return n;
 }
 /* One request at a time, bounded wait; never accept a raw/foreign ACK. */
-static nc_status exchange(int fd,struct nlmsghdr *h,request *reply,bool route,bool *rejected) {
+static nc_status exchange(int fd,const struct nlmsghdr *h,request *reply,bool route,bool *uncertain) {
     if (!send_request(fd,h)) return NC_SYS;
+    if (uncertain) *uncertain=true;
     ssize_t n=receive_kernel(fd,reply->bytes,sizeof reply->bytes);
     if (n<0) return NC_SYS;
     struct nlmsghdr *a=(void *)reply->bytes;
-    if (a->nlmsg_len>(size_t)n || a->nlmsg_len<NLMSG_HDRLEN || a->nlmsg_seq!=h->nlmsg_seq) return NC_SYS;
+    if (a->nlmsg_len>(size_t)n || a->nlmsg_len<NLMSG_HDRLEN || a->nlmsg_seq!=h->nlmsg_seq) goto malformed;
     if (route && a->nlmsg_type==RTM_NEWROUTE && a->nlmsg_len>=NLMSG_LENGTH(sizeof(struct rtmsg))) return NC_OK;
-    if (a->nlmsg_type!=NLMSG_ERROR || a->nlmsg_len<NLMSG_LENGTH(sizeof(struct nlmsgerr))) return NC_SYS;
+    if (a->nlmsg_type!=NLMSG_ERROR || a->nlmsg_len<NLMSG_LENGTH(sizeof(struct nlmsgerr))) goto malformed;
     const struct nlmsgerr *e=NLMSG_DATA(a);
-    if (e->msg.nlmsg_seq!=h->nlmsg_seq || e->msg.nlmsg_type!=h->nlmsg_type || e->msg.nlmsg_len!=h->nlmsg_len) return NC_SYS;
+    if (e->msg.nlmsg_seq!=h->nlmsg_seq || e->msg.nlmsg_type!=h->nlmsg_type || e->msg.nlmsg_len!=h->nlmsg_len ||
+        e->msg.nlmsg_flags!=h->nlmsg_flags || e->error>0 || e->error< -4095) goto malformed;
+    if (uncertain) *uncertain=false;
     if (e->error) {
-        if (e->error<0 && e->error>=-4095) {
-            if (rejected) *rejected=true;
-            errno=-e->error;
-        } else errno=EPROTO;
-        return NC_SYS;
+        errno=-e->error; return NC_SYS;
     }
-    return route ? NC_SYS : NC_OK;
+    if (!route) return NC_OK;
+malformed:
+    errno=EPROTO; return NC_SYS;
 }
 nc_status nc_nl_gateway(nc_linux *io,nc_ipaddr gateway,unsigned *index) {
     request r,reply; struct nlmsghdr *h=start(io,&r,RTM_GETROUTE,sizeof(struct rtmsg),0);
@@ -82,8 +86,170 @@ nc_status nc_nl_link(nc_linux *io) {
 }
 enum { EGRESS_TABLE=240, EGRESS_GUARD_METRIC=32767 };
 
-static nc_status change_route(nc_linux *io,int fd,const nc_owned_route *route,uint8_t table,uint8_t type,bool add) {
-    request r,reply; struct nlmsghdr *h=start(io,&r,add ? RTM_NEWROUTE : RTM_DELROUTE,sizeof(struct rtmsg),
+static int netlink_open(void) {
+    int fd=socket(AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,NETLINK_ROUTE);
+    if (fd<0) return -1;
+    const struct sockaddr_nl local={.nl_family=AF_NETLINK};
+    if (bind(fd,(const struct sockaddr *)&local,sizeof local)==0) return fd;
+    int saved=errno; close(fd); errno=saved; return -1;
+}
+
+static bool replace_netlink(int *fd) {
+    int fresh=netlink_open();
+    if (fresh<0) return false;
+    close(*fd); *fd=fresh; return true;
+}
+
+static bool attr_value(const struct rtattr *a,const void *value,size_t len) {
+    return RTA_PAYLOAD(a)==len && !memcmp(RTA_DATA(a),value,len);
+}
+
+/* A dump can add canonical attributes which the create request omitted. */
+static bool dump_default_attr(const struct rtattr *a,const struct nlmsghdr *wanted) {
+    const uint32_t unset=UINT32_MAX;
+    const uint8_t zero[16]={0};
+    if (wanted->nlmsg_type==RTM_NEWRULE) {
+        const struct fib_rule_hdr *m=NLMSG_DATA(wanted);
+        uint32_t table=m->table;
+        switch (a->rta_type) {
+        case FRA_TABLE: return attr_value(a,&table,sizeof table);
+        case FRA_SUPPRESS_PREFIXLEN: case FRA_SUPPRESS_IFGROUP: return attr_value(a,&unset,sizeof unset);
+        case FRA_PAD: return !RTA_PAYLOAD(a);
+        default: return false;
+        }
+    }
+    const struct rtmsg *m=NLMSG_DATA(wanted);
+    bool ipv6=m->rtm_family==AF_INET6;
+    uint32_t table=m->rtm_table,metric=ipv6 ? IP6_RT_PRIO_USER : 0;
+    switch (a->rta_type) {
+    case RTA_TABLE: return attr_value(a,&table,sizeof table);
+    case RTA_DST: return !m->rtm_dst_len && attr_value(a,zero,ipv6 ? 16 : 4);
+    case RTA_PRIORITY: return attr_value(a,&metric,sizeof metric);
+    case RTA_CACHEINFO: return ipv6 && RTA_PAYLOAD(a)==sizeof(struct rta_cacheinfo);
+    case RTA_PREF: return ipv6 && attr_value(a,zero,1);
+    default: return false;
+    }
+}
+
+/* A malformed candidate cannot certify the object's absence. */
+static int dump_matches_create(const struct nlmsghdr *record,const struct nlmsghdr *wanted,bool rule) {
+    unsigned table_attr;
+    bool table_missing;
+    if (rule) {
+        const struct fib_rule_hdr *m=NLMSG_DATA(record),*w=NLMSG_DATA(wanted);
+        if (m->family!=w->family || m->dst_len!=w->dst_len || m->src_len!=w->src_len ||
+            m->tos || m->res1 || m->res2 || m->action!=w->action ||
+            (m->flags&~(unsigned)FIB_RULE_IIF_DETACHED) || (m->table && m->table!=w->table)) return 0;
+        table_attr=FRA_TABLE; table_missing=!m->table && w->table;
+    } else {
+        const struct rtmsg *m=NLMSG_DATA(record),*w=NLMSG_DATA(wanted);
+        uint8_t scope=w->rtm_family==AF_INET6 ? RT_SCOPE_UNIVERSE : w->rtm_scope;
+        const unsigned state_flags=RTNH_F_DEAD|RTNH_F_LINKDOWN|RTM_F_OFFLOAD|RTM_F_TRAP|RTM_F_OFFLOAD_FAILED;
+        if (m->rtm_family!=w->rtm_family || m->rtm_dst_len!=w->rtm_dst_len || m->rtm_src_len ||
+            m->rtm_tos || m->rtm_protocol!=w->rtm_protocol || m->rtm_scope!=scope ||
+            m->rtm_type!=w->rtm_type || (m->rtm_flags&~state_flags) ||
+            (m->rtm_table && m->rtm_table!=w->rtm_table)) return 0;
+        table_attr=RTA_TABLE; table_missing=!m->rtm_table && w->rtm_table;
+    }
+    size_t base=NLMSG_LENGTH(rule ? sizeof(struct fib_rule_hdr) : sizeof(struct rtmsg));
+    const struct rtattr *expected[64]={0};
+    uint64_t required=table_missing ? UINT64_C(1)<<table_attr : 0,seen=0;
+    int left=(int)(wanted->nlmsg_len-base);
+    for (const struct rtattr *a=(const void *)((const uint8_t *)wanted+base);RTA_OK(a,left);a=RTA_NEXT(a,left)) {
+        expected[a->rta_type]=a;
+        required|=UINT64_C(1)<<a->rta_type;
+    }
+    bool match=true;
+    left=(int)(record->nlmsg_len-base);
+    for (const struct rtattr *a=(const void *)((const uint8_t *)record+base);RTA_OK(a,left);a=RTA_NEXT(a,left)) {
+        unsigned type=a->rta_type;
+        if (type>=64) { match=false; continue; }
+        if (seen&(UINT64_C(1)<<type)) return -1;
+        seen|=UINT64_C(1)<<type;
+        const struct rtattr *w=expected[type];
+        if (w ? !attr_value(a,RTA_DATA(w),RTA_PAYLOAD(w)) : !dump_default_attr(a,wanted)) match=false;
+    }
+    if (left) return -1;
+    return match && (seen&required)==required;
+}
+
+static int dump_done_error(const struct nlmsghdr *h,unsigned left) {
+    int error=0;
+    if (left!=NLMSG_ALIGN(h->nlmsg_len)) return EPROTO;
+    if (h->nlmsg_len==NLMSG_HDRLEN) return 0;
+    if (h->nlmsg_len!=NLMSG_LENGTH(sizeof error)) return EPROTO;
+    memcpy(&error,NLMSG_DATA(h),sizeof error);
+    return error<0 && error>=-4095 ? -error : error ? EPROTO : 0;
+}
+
+static int dump_find_create(nc_linux *io,int fd,const struct nlmsghdr *wanted) {
+    bool rule=wanted->nlmsg_type==RTM_NEWRULE;
+    size_t payload=rule ? sizeof(struct fib_rule_hdr) : sizeof(struct rtmsg);
+    request req;
+    struct nlmsghdr *query=start(io,&req,rule ? RTM_GETRULE : RTM_GETROUTE,payload,NLM_F_DUMP);
+    *(uint8_t *)NLMSG_DATA(query)=*(const uint8_t *)NLMSG_DATA(wanted);
+    if (!send_request(fd,query)) return -1;
+    int matches=0;
+    for (unsigned datagram=0;datagram<8;++datagram) {
+        union { struct nlmsghdr align; uint8_t bytes[8192]; } reply;
+        ssize_t received=receive_kernel(fd,reply.bytes,sizeof reply.bytes);
+        if (received<0) return -1;
+        unsigned left=(unsigned)received;
+        for (const struct nlmsghdr *h=(const void *)reply.bytes;NLMSG_OK(h,left);h=NLMSG_NEXT(h,left)) {
+            if (h->nlmsg_seq!=query->nlmsg_seq || NLMSG_ALIGN(h->nlmsg_len)>left ||
+                !(h->nlmsg_flags&NLM_F_MULTI) || (h->nlmsg_flags&NLM_F_DUMP_INTR)) goto malformed;
+            if (h->nlmsg_type==NLMSG_DONE) {
+                int error=dump_done_error(h,left);
+                if (error) { errno=error; return -1; }
+                return matches;
+            }
+            if (h->nlmsg_type!=wanted->nlmsg_type || h->nlmsg_len<NLMSG_LENGTH(payload)) goto malformed;
+            int match=dump_matches_create(h,wanted,rule);
+            if (match<0) goto malformed;
+            matches+=match;
+        }
+        if (left) goto malformed;
+    }
+    errno=EOVERFLOW; return -1;
+malformed:
+    errno=EPROTO; return -1;
+}
+
+static bool rollback_create(nc_linux *io,int *fd,struct nlmsghdr *h) {
+    /* Keep delayed ACKs on the retired socket, including during the rest of rollback. */
+    if (!replace_netlink(fd)) return false;
+    int matches=dump_find_create(io,*fd,h);
+    if (matches<0) {
+        int saved=errno; (void)replace_netlink(fd); errno=saved;
+        return false;
+    }
+    if (!matches) return true;
+    if (matches!=1) { errno=EEXIST; return false; }
+    h->nlmsg_type=h->nlmsg_type==RTM_NEWRULE ? RTM_DELRULE : RTM_DELROUTE;
+    h->nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK; h->nlmsg_seq=++io->seq;
+    request reply; bool uncertain=false;
+    if (exchange(*fd,h,&reply,false,&uncertain)==NC_OK) return true;
+    if (uncertain) { int saved=errno; (void)replace_netlink(fd); errno=saved; }
+    return false;
+}
+
+static nc_status change(nc_linux *io,int *fd,struct nlmsghdr *h,bool add,bool *unresolved) {
+    request reply; bool uncertain=false;
+    nc_status status=exchange(*fd,h,&reply,false,add ? &uncertain : NULL);
+    if (uncertain) {
+        int saved=errno;
+        unsigned type=h->nlmsg_type;
+        if (!rollback_create(io,fd,h)) {
+            if (unresolved) *unresolved=true;
+            fprintf(stderr,"warning field=netlink_create_cleanup type=%u errno=%d\n",type,errno);
+        }
+        errno=saved;
+    }
+    return status;
+}
+
+static nc_status change_route(nc_linux *io,int *fd,const nc_owned_route *route,uint8_t table,uint8_t type,bool add) {
+    request r; struct nlmsghdr *h=start(io,&r,add ? RTM_NEWROUTE : RTM_DELROUTE,sizeof(struct rtmsg),
                                                NLM_F_ACK|(add ? NLM_F_CREATE|NLM_F_EXCL : 0));
     struct rtmsg *m=NLMSG_DATA(h); m->rtm_family=route->dst.family==4 ? AF_INET : AF_INET6;
     m->rtm_dst_len=route->dst.prefix; m->rtm_table=table; m->rtm_protocol=RTPROT_STATIC;
@@ -96,10 +262,10 @@ static nc_status change_route(nc_linux *io,int fd,const nc_owned_route *route,ui
         const uint32_t metric=EGRESS_GUARD_METRIC;
         attr(h,RTA_PRIORITY,&metric,sizeof metric);
     }
-    return exchange(fd,h,&reply,false,NULL);
+    return change(io,fd,h,add,NULL);
 }
 nc_status nc_nl_route(nc_linux *io,const nc_owned_route *route,bool add) {
-    return change_route(io,io->nl,route,RT_TABLE_MAIN,RTN_UNICAST,add);
+    return change_route(io,&io->nl,route,RT_TABLE_MAIN,RTN_UNICAST,add);
 }
 
 typedef struct {
@@ -252,28 +418,28 @@ static bool egress_preflight_dump(nc_linux *io,bool rules) {
     return reject_egress_dump(rules,"datagram_limit",count,NULL,empty,EOVERFLOW);
 }
 
-static nc_status egress_rule(nc_linux *io,bool lookup,bool add,bool *rejected) {
-    request req,reply;
+static nc_status egress_rule(nc_linux *io,bool lookup,bool add,bool *unresolved) {
+    request req;
     struct nlmsghdr *h=start(io,&req,add ? RTM_NEWRULE : RTM_DELRULE,sizeof(struct fib_rule_hdr),
                             NLM_F_ACK|(add ? NLM_F_CREATE|NLM_F_EXCL : 0));
     struct fib_rule_hdr *m=NLMSG_DATA(h);
-    m->family=AF_INET; m->src_len=32;
+    m->family=AF_INET; m->src_len=io->tunnel_count>1 ? 0 : 32;
     m->table=lookup ? EGRESS_TABLE : RT_TABLE_UNSPEC;
     m->action=lookup ? FR_ACT_TO_TBL : FR_ACT_UNREACHABLE;
     /* Linux appends equal-priority rules. Keep a nonstandard local lookup
      * first so route input for ARP can resolve the container address. */
     uint32_t priority=lookup ? io->egress.lookup_priority : 32765;
     const uint8_t protocol=RTPROT_STATIC;
-    attr(h,FRA_SRC,io->egress.source,sizeof io->egress.source);
+    if (io->tunnel_count<=1) attr(h,FRA_SRC,io->egress.source,sizeof io->egress.source);
     attr(h,FRA_IIFNAME,io->egress.ingress,strlen(io->egress.ingress)+1);
     attr(h,FRA_PRIORITY,&priority,sizeof priority);
     attr(h,FRA_PROTOCOL,&protocol,sizeof protocol);
-    return exchange(io->egress.nl,h,&reply,false,rejected);
+    return change(io,&io->egress.nl,h,add,unresolved);
 }
 
 static nc_status egress_default(nc_linux *io,bool add) {
     nc_owned_route route={.dst={.family=4},.oif=io->tun_index};
-    return change_route(io,io->egress.nl,&route,EGRESS_TABLE,RTN_UNICAST,add);
+    return change_route(io,&io->egress.nl,&route,EGRESS_TABLE,RTN_UNICAST,add);
 }
 
 static nc_status egress_guard(nc_linux *io,bool add) {
@@ -281,19 +447,17 @@ static nc_status egress_guard(nc_linux *io,bool add) {
     /* An unreachable default also handles adjacent priorities and
      * remains in the private table if the TUN dies. */
     nc_owned_route route={.dst={.family=4}};
-    return change_route(io,io->egress.nl,&route,EGRESS_TABLE,RTN_UNREACHABLE,add);
+    return change_route(io,&io->egress.nl,&route,EGRESS_TABLE,RTN_UNREACHABLE,add);
 }
 
 nc_status nc_nl_egress_open(nc_linux *io,const nc_cidr *source) {
     struct ifreq ingress={.ifr_ifindex=(int)io->gateway4_index};
-    if (ioctl(io->udp,SIOCGIFNAME,&ingress)<0 || !ingress.ifr_name[0] ||
+    if (ioctl(io->tunnel.udp,SIOCGIFNAME,&ingress)<0 || !ingress.ifr_name[0] ||
         !memchr(ingress.ifr_name,0,IFNAMSIZ)) return NC_SYS;
     /* A rejected multipart dump or an uncertain policy ACK must not consume
      * acknowledgments for the separately owned main-table host routes. */
-    io->egress.nl=socket(AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,NETLINK_ROUTE);
+    io->egress.nl=netlink_open();
     if (io->egress.nl<0) return NC_SYS;
-    struct sockaddr_nl local={.nl_family=AF_NETLINK};
-    if (bind(io->egress.nl,(const struct sockaddr *)&local,sizeof local)<0) return NC_SYS;
     if (!egress_preflight_dump(io,true) || !egress_preflight_dump(io,false)) return NC_SYS;
     memcpy(io->egress.source,source->addr,sizeof io->egress.source);
     memcpy(io->egress.ingress,ingress.ifr_name,sizeof io->egress.ingress);
@@ -301,11 +465,7 @@ nc_status nc_nl_egress_open(nc_linux *io,const nc_cidr *source) {
     io->egress.guard_owned=true;
     if (egress_default(io,true)!=NC_OK) return NC_SYS;
     io->egress.default_owned=true;
-    bool rejected=false;
-    if (egress_rule(io,true,true,&rejected)!=NC_OK) {
-        io->egress.lookup_uncertain=!rejected;
-        return NC_SYS;
-    }
+    if (egress_rule(io,true,true,&io->egress.lookup_uncertain)!=NC_OK) return NC_SYS;
     io->egress.lookup_owned=true;
     return NC_OK;
 }

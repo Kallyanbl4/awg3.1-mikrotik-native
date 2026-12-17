@@ -35,7 +35,7 @@ static void attempt_gate(nc_engine *e, nc_time now) {
     else nc_prelude_start(&e->prelude);
 }
 nc_status nc_sched_start(nc_engine *e, nc_time now) {
-    if (e->active) return NC_OK;
+    if (e->active || (e->work_due!=NC_NEVER && now.mono_ms<e->work_due)) return NC_OK;
     uint64_t attempts;
     nc_status status=nc_sched_pick(e,NC_MAX_ATTEMPTS,&attempts);
     if (status!=NC_OK) return status;
@@ -52,6 +52,18 @@ void nc_sched_abort(nc_engine *e, bool flush, nc_time now) {
     if (flush) nc_queue_flush(e);
     if (e->zero_due==NC_NEVER) e->zero_due=nc_sched_add(now.mono_ms,3*nc_sched_expiry(e));
     nc_engine_state(e);
+}
+/* Admission, timers and rebind report a failed MaxHandshakeAttempts
+ * draw via next(), never substitute a limit. Retry even without
+ * further traffic, until the original wipe deadline. The current transport
+ * key remains usable in the meantime, unlike during a packet backoff. */
+void nc_sched_request(nc_engine *e,nc_time now) {
+    nc_status status=nc_sched_start(e,now);
+    if (status!=NC_OK) {
+        e->error=status;
+        nc_sched_abort(e,false,now);
+        e->work_due=nc_sched_add(now.mono_ms,1000);
+    }
 }
 nc_status nc_sched_prepare_send(nc_engine *e, nc_kind kind, bool data, nc_send_timing *out) {
     nc_send_timing plan={0}; nc_status status; uint64_t n,j;
@@ -88,7 +100,7 @@ void nc_sched_sent(nc_engine *e, nc_kind kind, bool data, nc_send_timing plan, n
         e->had_init=true; e->last_init=now.mono_ms; e->gate=false;
         e->work_due=e->start_due=NC_NEVER; e->retry_due=nc_sched_add(now.mono_ms,plan.retry);
     }
-    if (kind==NC_RESPONSE) e->zero_due=nc_sched_add(now.mono_ms,3*nc_sched_expiry(e));
+    /* Only a committed response arms zero_due (see nc_engine_sent). */
     if (kind==NC_TRANSPORT && data && e->new_due==NC_NEVER)
         e->new_due=nc_sched_add(now.mono_ms,plan.new_handshake);
     if (kind==NC_TRANSPORT && plan.start_rekey && !e->active && nc_wg_ready(e->wg)) nc_sched_start_with(e,plan.attempts,now);
@@ -100,12 +112,14 @@ static void retry(nc_engine *e, nc_time now) {
     if (e->stats.retries<UINT64_MAX) ++e->stats.retries;
     e->retry_due=NC_NEVER; attempt_gate(e,now);
 }
+static bool needs_exchange(const nc_engine *e) {
+    return e->count && !e->active && !e->want_response && !e->pending &&
+           e->work_due==NC_NEVER && e->backoff_due==NC_NEVER && !nc_wg_keypairs(e->wg);
+}
 void nc_engine_tick(nc_engine *e, nc_time now) {
     if (!e || now.mono_ms<e->now.mono_ms || now.mono_ms==NC_NEVER) return;
     e->now=now; e->actions=0;
     if (now.mono_ms-e->bucket_time>=1000) { e->bucket_time=now.mono_ms; e->bucket_drops=e->stats.drops; }
-    bool was_ready=nc_wg_ready(e->wg);
-    size_t had_keys=nc_wg_keypairs(e->wg);
     nc_wg_expire(e->wg,now,nc_sched_expiry(e));
     if (e->cookie_due<=now.mono_ms) {
         nc_wg_discard_challenge(e->wg); e->cookie_due=NC_NEVER; e->want_cookie=false;
@@ -121,11 +135,10 @@ void nc_engine_tick(nc_engine *e, nc_time now) {
         e->want_response=e->want_cookie=false;
     }
     if (e->active && (e->retry_due<=now.mono_ms || e->work_due<=now.mono_ms)) retry(e,now);
-    if (e->new_due<=now.mono_ms) {
-        e->new_due=NC_NEVER;
-        nc_status status=nc_sched_start(e,now);
-        if (status!=NC_OK) { e->error=status; nc_sched_abort(e,false,now); }
-    }
+    if (e->backoff_due<=now.mono_ms) e->backoff_due=NC_NEVER;
+    bool start=e->new_due<=now.mono_ms;
+    if (start) e->new_due=NC_NEVER;
+    if (!e->active && e->work_due<=now.mono_ms) start=true;
     if (e->keepalive_due<=now.mono_ms) {
         e->keepalive_due=NC_NEVER; e->want_keepalive=true;
         if (e->another_keepalive) {
@@ -140,27 +153,50 @@ void nc_engine_tick(nc_engine *e, nc_time now) {
         if (e->s.persistent_keepalive) {
             e->want_keepalive=true;
             e->persistent_due=nc_sched_add(now.mono_ms,(uint64_t)e->s.persistent_keepalive*1000);
-            if (!nc_wg_ready(e->wg)) {
-                nc_status status=nc_sched_start(e,now); if (status!=NC_OK) e->error=status;
-            }
+            if (!nc_wg_ready(e->wg)) start=true;
         }
     }
-    if (e->backoff_due<=now.mono_ms) e->backoff_due=NC_NEVER;
-    if ((was_ready || (had_keys && !nc_wg_keypairs(e->wg))) && e->count && !nc_wg_ready(e->wg) && !e->active && !e->want_response && !e->pending && e->backoff_due==NC_NEVER) {
-        nc_status status=nc_sched_start(e,now); if (status!=NC_OK) e->error=status;
-    }
+    /* Recheck demand, not just the edge on which the last key expired:
+     * backoff, a retained send or a failed response can outlive that edge.
+     * A staged responder key still waits for authenticated confirmation. */
+    if (start || needs_exchange(e)) nc_sched_request(e,now);
     nc_engine_state(e);
 }
-uint64_t nc_engine_deadline(const nc_engine *e) {
-    if (!e) return NC_NEVER;
+static uint64_t timer_deadline(const nc_engine *e) {
     uint64_t next=nc_wg_deadline(e->wg,nc_sched_expiry(e));
     const uint64_t timers[]={e->retry_due,e->work_due,e->response_due,e->cookie_due,e->keepalive_due,e->new_due,e->zero_due,e->persistent_due,e->backoff_due};
     for (size_t i=0;i<sizeof timers/sizeof *timers;++i) if (timers[i]<next) next=timers[i];
-    if (!e->pending && e->actions<8 && e->backoff_due==NC_NEVER) {
-        if (e->want_response || e->want_cookie || (!e->gate && nc_wg_ready(e->wg) && (e->count || e->want_keepalive)))
-            if (e->now.mono_ms<next) next=e->now.mono_ms;
-        if (e->active && e->gate && e->start_due<next) next=e->start_due;
-    }
-    if (e->actions>=8 && !e->pending && nc_sched_add(e->now.mono_ms,1)<next) next=nc_sched_add(e->now.mono_ms,1);
     return next;
+}
+bool nc_engine_tx_can_offload(const nc_engine *e,size_t min_bytes) {
+    return e && e->count && e->lengths[e->head]>=min_bytes && !nc_tx_needs_owner(e) &&
+        nc_wg_sendable(e->wg,e->now,nc_sched_expiry(e));
+}
+uint64_t nc_engine_tx_backlog_deadline(const nc_engine *e,bool full) {
+    if (!e) return NC_NEVER;
+    uint64_t next=timer_deadline(e);
+    /* A queued IP supersedes a keepalive, but cannot bypass a handshake,
+     * response or cookie. Use the same admission gate as tx_prepare. */
+    if (!full && e->now.mono_ms<next && nc_engine_tx_can_offload(e,0)) next=e->now.mono_ms;
+    return next;
+}
+uint64_t nc_engine_deadline(const nc_engine *e) {
+    if (!e) return NC_NEVER;
+    uint64_t next=timer_deadline(e);
+    if (e->pending) return next;
+    if (e->error!=NC_OK) return e->now.mono_ms<next ? e->now.mono_ms : next;
+    if (e->backoff_due!=NC_NEVER) return next;
+    uint64_t ready=NC_NEVER;
+    if (e->want_response || e->want_cookie) ready=e->now.mono_ms;
+    else if (e->active && e->gate) ready=e->start_due;
+    else if (e->count || e->want_keepalive) {
+        /* A retained send can outlive its key. Conversely a pair at its
+         * counter limit cannot send again while a new exchange is pending. */
+        if (nc_wg_ready(e->wg) ? ((!e->active && e->work_due==NC_NEVER) ||
+                                  nc_wg_sendable(e->wg,e->now,nc_sched_expiry(e))) :
+                                 needs_exchange(e))
+            ready=e->now.mono_ms;
+    }
+    if (e->actions>=8 && ready<=e->now.mono_ms) ready=nc_sched_add(e->now.mono_ms,1);
+    return ready<next ? ready : next;
 }

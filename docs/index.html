@@ -253,14 +253,18 @@ function parseConfig(text) {
       result.cidrs[name === 'Address' ? 'addresses' : 'allowed'] = cidrs;
     } else if (kind === 'endpoint') {
       const colon = value.indexOf(':');
-      if (colon < 0) invalid('Endpoint: требуется числовой IPv4-адрес и порт через двоеточие.');
-      if (value[0] === '[') invalid('Endpoint: клиент поддерживает только числовой IPv4-адрес, IPv6 не поддерживается.');
+      if (colon < 0) invalid('Endpoint: требуется IPv4-адрес или доменное имя и порт через двоеточие.');
+      if (value[0] === '[') invalid('Endpoint: клиент поддерживает только IPv4 или DNS-имя, IPv6 не поддерживается.');
       const host = value.slice(0, colon);
-      const port = configDecimal(value.slice(colon + 1), 65535);
-      if (port === null || port === 0) invalid('Endpoint: порт должен быть целым числом от 1 до 65535.');
-      if (!configIPv4(host)) {
-        if (/[A-Za-z]/.test(host)) invalid('Endpoint: клиент не разрешает имена, укажите IP-адрес.');
-        invalid('Endpoint: требуется корректный числовой IPv4-адрес.');
+      const ports = configRange(value.slice(colon + 1), 65535);
+      if (ports === null || ports.lo === 0) invalid('Endpoint: порт должен быть целым числом или диапазоном от 1 до 65535.');
+      const trimmedHost = host.endsWith('.') ? host.slice(0, -1) : host;
+      const hostLabels = trimmedHost ? trimmedHost.split('.') : [];
+      const validHost = host.length > 0 && host.length <= 253 && hostLabels.length > 0 &&
+        hostLabels.every(l => l.length > 0 && l.length <= 63 && /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(l)) &&
+        !/^[0-9]+$/.test(hostLabels[hostLabels.length - 1]);
+      if (!configIPv4(host) && !validHost) {
+        invalid('Endpoint: требуется корректный числовой IPv4-адрес или DNS-имя.');
       }
     }
     result[expected === 'Interface' ? 'interface' : 'peer'][name] = value;
@@ -638,10 +642,17 @@ function generateCommands(config, input = {}, configLine) {
   if (!rUnicast(source.ip)) throw new Error('Address: нужен обычный IPv4-адрес.');
   if (!allowed.some(cidr => /^0\.0\.0\.0\/0+$/.test(cidr)))
     throw new Error('В AllowedIPs нужен 0.0.0.0/0.');
-  const endpoint = /^([0-9.]+):([0-9]+)$/.exec(String(config.peer.Endpoint || ''));
-  if (!endpoint || !rUnicast(rIPv4(endpoint[1], 'Endpoint')))
-    throw new Error('Endpoint: нужен числовой IPv4 unicast и порт.');
-  if (source.ip === rIPv4(endpoint[1])) throw new Error('Address должен отличаться от Endpoint.');
+  const epRaw = String(config.peer.Endpoint || '');
+  const epColon = epRaw.indexOf(':');
+  const epHost = epColon > 0 ? epRaw.slice(0, epColon) : '';
+  const epPorts = epColon > 0 ? configRange(epRaw.slice(epColon + 1), 65535) : null;
+  if (!epHost || !epPorts || epPorts.lo === 0)
+    throw new Error('Endpoint: нужен IPv4 unicast или DNS-имя и порт (либо диапазон портов).');
+  if (configIPv4(epHost)) {
+    const epIp = rIPv4(epHost, 'Endpoint');
+    if (!rUnicast(epIp)) throw new Error('Endpoint: нужен числовой IPv4 unicast и порт.');
+    if (source.ip === epIp) throw new Error('Address должен отличаться от Endpoint.');
+  }
   const warnings = [];
   if (config.interface.MTU === undefined)
     warnings.push('MTU не указан: текущий C-клиент использует 1280, поэтому MSS равен 1240. Для MTU 1420 и MSS 1380 добавьте MTU = 1420 в [Interface].');

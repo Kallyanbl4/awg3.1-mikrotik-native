@@ -578,7 +578,9 @@ static void checked_accept_copy_refusals_preserve_ticket_and_output(void) {
         case 2: out.data=(uint8_t *)(uintptr_t)(UINTPTR_MAX-3); expected=NC_LIMIT; break;
         case 3: out.data=plain.data; break;
         case 4: out.data=(uint8_t *)b->slots; break;
-        case 5: out.data=(uint8_t *)&out; out.cap=sizeof out; break;
+        /* nc_buf is 12 bytes on 32-bit targets: keep n within cap so that the
+         * overlap check, not the size check, refuses the descriptor itself. */
+        case 5: out.data=(uint8_t *)&out; out.cap=sizeof out; if (n>out.cap) n=out.cap; break;
         case 6: n=33; break;
         default: break;
         }

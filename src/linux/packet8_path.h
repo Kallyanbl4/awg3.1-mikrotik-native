@@ -21,6 +21,16 @@ typedef struct {
  * fd. Does not retain whole settings or key material. */
 nc_status nc_packet8_path_open(const nc_settings *,const nc_netplan *,unsigned tun_index,
     unsigned eth_index,const char *tun_name,nc_packet8_path **out);
+/* Router container path: no LAB topology, identity, sysctl or RPDB shape
+ * requirements. Failures leave *out NULL and a nonsensitive literal stage. */
+nc_status nc_packet8_path_open_router(const nc_settings *,const nc_netplan *,
+    unsigned eth_index,nc_packet8_path **out,const char **stage);
+/* One certificate and destination set for the union of group Addresses.
+ * The existing eight-Address bound includes both IP families. Copies only
+ * Addresses, never key material or the complete settings objects. */
+nc_status nc_packet8_path_open_router_group(const nc_settings *const *,size_t,
+    const nc_netplan *,unsigned eth_index,nc_packet8_path **out,const char **stage);
+const char *nc_packet8_path_stage(const nc_packet8_path *);
 /* Arm after first authenticated handshake; never refresh READY on rekey. */
 nc_status nc_packet8_path_arm(nc_packet8_path *);
 nc_status nc_packet8_path_check(nc_packet8_path *);
@@ -46,6 +56,7 @@ typedef struct {
     pid_t (*getpid)(void *);
     uid_t (*geteuid)(void *);
     int (*wait_ipv6)(void *,unsigned eth_index);
+    int (*setsockopt)(void *,int,int,int,const void *,socklen_t);
 } nc_packet8_path_test_ops;
 /* Read-only cold-start algorithm boundaries. snapshot returns complete file
  * bytes, or -1/errno; ENOENT means IPv6 unavailable. No network mutations. */
@@ -58,5 +69,10 @@ int nc_packet8_path_test_ipv6_parse(nc_span,unsigned eth_index,bool *tentative,s
 int nc_packet8_path_test_wait_ipv6(unsigned eth_index,const nc_packet8_ipv6_wait_ops *,void *);
 nc_status nc_packet8_path_test_open(const nc_settings *,const nc_netplan *,unsigned,
     unsigned,const char *,const nc_packet8_path_test_ops *,void *,nc_packet8_path **);
+/* Defaults are copied into each newly opened router path, including userdata.
+ * Resetting them never changes a live path or its cleanup. */
+void nc_packet8_path_test_router_ops(const nc_packet8_path_test_ops *,void *);
+nc_status nc_packet8_path_test_open_router(const nc_settings *,const nc_netplan *,unsigned,
+    const nc_packet8_path_test_ops *,void *,nc_packet8_path **,const char **stage);
 #endif
 #endif

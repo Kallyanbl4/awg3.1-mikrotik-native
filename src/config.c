@@ -175,22 +175,60 @@ static nc_status cidrs(nc_span s, nc_cidr *out, size_t cap, size_t *count) {
     return NC_OK;
 }
 
-static nc_status endpoint(nc_span s, nc_endpoint *out, const char **reason) {
+static bool ascii_alnum(uint8_t b) {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
+}
+
+/* Strict RFC 1035/1123 DNS hostname. Rejects numeric-only final labels so
+ * malformed numeric IPv4 strings like 256.0.0.1 stay NC_INVALID. */
+static bool valid_hostname(nc_span host) {
+    if (!host.len || host.len > 253) return false;
+    size_t len = host.len;
+    if (host.data[len-1] == '.') {
+        --len;
+        if (!len) return false;
+    }
+    size_t label_start = 0;
+    bool last_all_digits = false;
+    for (size_t i = 0; i <= len; ++i) {
+        if (i == len || host.data[i] == '.') {
+            size_t label_len = i - label_start;
+            if (!label_len || label_len > 63) return false;
+            if (!ascii_alnum(host.data[label_start]) || !ascii_alnum(host.data[i-1])) return false;
+            bool digits = true;
+            for (size_t j = label_start; j < i; ++j) {
+                uint8_t ch = host.data[j];
+                if (ch < '0' || ch > '9') digits = false;
+                if (!ascii_alnum(ch) && ch != '-') return false;
+            }
+            last_all_digits = digits;
+            label_start = i + 1;
+        }
+    }
+    return !last_all_digits;
+}
+
+static nc_status endpoint(nc_span s, nc_settings *dst, const char **reason) {
     const uint8_t *colon = memchr(s.data,':',s.len);
     if (!colon) return NC_INVALID;
     if (s.data[0] == '[') { *reason = "unsupported"; return NC_INVALID; }
     nc_span host = {s.data,(size_t)(colon-s.data)};
-    uint32_t port;
-    if (!decimal((nc_span){colon+1,s.len-host.len-1},UINT16_MAX,&port) || !port) return NC_INVALID;
-    nc_endpoint parsed;
-    if (!ip(host,AF_INET,parsed.ipv4)) {
-        /* Hostnames are not resolved; malformed numeric IPv4 stays invalid. */
-        for (size_t i = 0; i < host.len; ++i)
-            if ((host.data[i] >= 'a' && host.data[i] <= 'z') ||
-                (host.data[i] >= 'A' && host.data[i] <= 'Z')) *reason = "unsupported";
+    nc_range ports = {0};
+    if (nc_range_parse((nc_span){colon+1,s.len-host.len-1},UINT16_MAX,&ports) != NC_OK || !ports.lo)
         return NC_INVALID;
+    nc_endpoint parsed = {0};
+    parsed.port = (uint16_t)ports.lo;
+    if (ip(host,AF_INET,parsed.ipv4)) {
+        dst->endpoint = parsed;
+        dst->endpoint_ports = ports;
+        dst->endpoint_host[0] = '\0';
+        return NC_OK;
     }
-    parsed.port = (uint16_t)port; *out = parsed;
+    if (!valid_hostname(host)) return NC_INVALID;
+    dst->endpoint = parsed;
+    dst->endpoint_ports = ports;
+    memcpy(dst->endpoint_host,host.data,host.len);
+    dst->endpoint_host[host.len] = '\0';
     return NC_OK;
 }
 
@@ -221,7 +259,7 @@ static nc_status set(nc_settings *s, size_t id, nc_span value, const char **reas
         if (status == NC_OK) *(const nc_cps **)dst = p;
         return status;
     }
-    case ENDPOINT: return endpoint(value,dst,reason);
+    case ENDPOINT: return endpoint(value,s,reason);
     case META: return NC_OK;
     default: return NC_INVALID;
     }
@@ -324,6 +362,14 @@ nc_status nc_config_parse(nc_span text, nc_config **out, nc_config_error *err) {
 }
 
 const nc_settings *nc_config_view(const nc_config *c) { return c ? &c->settings : NULL; }
+nc_status nc_config_set_endpoint(nc_config *c, nc_endpoint ep) {
+    if (!c || !ep.port) return NC_INVALID;
+    if ((ep.ipv4[0] | ep.ipv4[1] | ep.ipv4[2] | ep.ipv4[3]) == 0) return NC_INVALID;
+    nc_range ports = c->settings.endpoint_ports;
+    if (ports.hi && (ep.port < ports.lo || ep.port > ports.hi)) return NC_INVALID;
+    c->settings.endpoint = ep;
+    return NC_OK;
+}
 void nc_config_free(nc_config *c) {
     if (!c) return;
     for (size_t i = 0; i < 5; ++i) nc_cps_free((nc_cps *)c->settings.cps[i]);

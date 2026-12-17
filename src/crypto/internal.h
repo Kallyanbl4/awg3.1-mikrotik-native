@@ -8,7 +8,8 @@
 
 #ifdef NC_TESTING
 typedef struct { nc_status failure; unsigned index, seen; } nc_crypto_fault_state;
-enum nc_crypto_event { NC_EVENT_FETCH, NC_EVENT_CIPHER_CTX, NC_EVENT_KEY, NC_EVENT_SODIUM_INIT };
+enum nc_crypto_event { NC_EVENT_FETCH, NC_EVENT_CIPHER_CTX, NC_EVENT_KEY,
+    NC_EVENT_SODIUM_INIT, NC_EVENT_STREAM_INIT };
 #endif
 
 struct nc_crypto {
@@ -20,9 +21,13 @@ struct nc_crypto {
     EVP_KEYEXCH *x25519_keyexch;
     EVP_CIPHER *aead, *chacha;
     EVP_CIPHER_CTX *stream;
+    /* Last successfully installed raw stream key; never shared with AEAD. */
+    uint8_t stream_key[32];
+    bool stream_key_set;
     uint8_t public_pool[256];
     size_t public_remaining;
     pid_t public_pid;
+    uint64_t public_fork_gen;
 #ifdef NC_TESTING
     nc_crypto_fault_state fault;
     nc_span entropy_tape;

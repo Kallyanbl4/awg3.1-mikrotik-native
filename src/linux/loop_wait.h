@@ -4,14 +4,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* The owner loop has at most nine independent descriptors. Storage and
+/* The owner loop has at most thirteen independent descriptors. Storage and
  * registration state stay with that owner; no allocation in the wait path. */
-#define NC_LOOP_WAIT_MAX 9
+#define NC_LOOP_WAIT_MAX 13
 struct nc_loop_wait {
     int epfd;
     struct { int fd; short events; bool registered; } slots[NC_LOOP_WAIT_MAX];
     uint64_t generation, ctl_count, errors;
     bool generation_set;
+    /* Optional owner boundary hook, after registration and just before wait.
+     * init clears both fields; hook calls preserve the incoming errno. */
+    void (*before_wait)(void *context);
+    void *wait_context;
 };
 /* init always leaves epfd==-1 on failure. close preserves errno. */
 int nc_loop_wait_init(struct nc_loop_wait *w);

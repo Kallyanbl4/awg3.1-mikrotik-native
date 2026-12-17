@@ -276,7 +276,38 @@ static void udp_socket_preserves_df_and_listen_port(void) {
         nc_wipe(&settings,sizeof settings);
     }
 }
+static nc_status cc_dns_ok(const char *host,uint8_t out[4]) {
+    if (strcmp(host,"vpn.example.invalid")) return NC_SYS;
+    out[0]=127; out[1]=0; out[2]=0; out[3]=1;
+    return NC_OK;
+}
+static nc_status cc_dns_fail(const char *host,uint8_t out[4]) {
+    (void)host; (void)out; return NC_SYS;
+}
+static void check_connect_dns_resolve_and_failure(void) {
+    nc_test_linux_reset(); nc_test_poll_script(0,NULL);
+    nc_settings settings; nc_test_settings(&settings);
+    memset(settings.endpoint.ipv4,0,4);
+    strcpy(settings.endpoint_host,"vpn.example.invalid");
+    char log[512];
+    nc_test_set_dns_resolver(cc_dns_fail);
+    NC_ASSERT(captured(&settings,3,log,sizeof log)==3 && strstr(log,"result=fail reason=dns_resolve "));
+    nc_test_set_dns_resolver(cc_dns_ok);
+    nc_test_linux_reset(); nc_test_poll_script(0,NULL);
+    NC_ASSERT(captured(&settings,3,log,sizeof log)==3 && strstr(log,"reason=signal "));
+    bool saw_connect=false;
+    for (size_t i=0;i<nc_test_journal_count;++i) {
+        if (!strcmp(nc_test_journal[i].name,"connect")) {
+            saw_connect=true;
+            NC_ASSERT(!memcmp(nc_test_journal[i].endpoint.ipv4,"\x7f\0\0\x01",4));
+        }
+    }
+    NC_ASSERT(saw_connect);
+    nc_test_set_dns_resolver(NULL);
+    nc_wipe(&settings,sizeof settings);
+}
 const nc_test_case nc_check_connect_tests[]={
+    {"check-connect","dns-resolve-and-failure",check_connect_dns_resolve_and_failure},
     {"check-connect","real-udp-handshake-keepalive-obfuscation",real_udp_handshake_and_keepalive},
     {"check-connect","silent-real-udp-timeout",silent_real_udp_obeys_timeout},
     {"check-connect","timeout-engine-retries",timeout_uses_engine_retries},

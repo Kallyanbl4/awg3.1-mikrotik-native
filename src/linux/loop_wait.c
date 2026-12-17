@@ -96,7 +96,11 @@ int nc_loop_wait(struct nc_loop_wait *w,struct pollfd *fds,nfds_t count,
      * with a smaller set: old live descriptors still receive their DEL. */
     w->generation=generation;w->generation_set=true;
     struct epoll_event events[NC_LOOP_WAIT_MAX];
-    int ready=epoll_wait(w->epfd,events,NC_LOOP_WAIT_MAX,timeout_ms);
+    /* Preserve the legacy maxevents argument unless RX ring adds slots. */
+    if (w->before_wait) {
+        int saved=errno;w->before_wait(w->wait_context);errno=saved;
+    }
+    int ready=epoll_wait(w->epfd,events,count>11 ? NC_LOOP_WAIT_MAX : count>9 ? 11 : 9,timeout_ms);
     if (ready<0) return errno==EINTR ? -1 : failed(w,errno);
     int result=0;
     for (int i=0;i<ready;++i) {

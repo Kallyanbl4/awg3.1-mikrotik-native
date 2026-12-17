@@ -9,9 +9,13 @@
 #include "../src/config_line.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/rtnetlink.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
+extern int nc_test_cli_plan(int argc,char **argv,FILE *err,nc_netplan *out);
 static void execute(char **argv,int argc,int expected) {
     char *out=NULL,*err=NULL; size_t olen=0,elen=0;
     FILE *o=open_memstream(&out,&olen),*e=open_memstream(&err,&elen); NC_ASSERT(o && e);
@@ -67,6 +71,24 @@ static void check_config_and_version_have_no_io(void) {
     nc_test_linux_reset(); nc_test_config_input(nc_test_ini_awg31);
     char *argv[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32","--router-gateway","172.31.32.1"}; execute(argv,8,0);
     nc_test_linux_reset(); char *version[]={"nc","--version"}; execute(version,2,0);
+}
+static void crypto_startup_line_matches_runtime_target(void) {
+    nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);nc_test_poll_script(0,NULL);
+    char *args[]={"nc","--config","synthetic","--route","10.10.31.1/32","--router-gateway","172.31.32.1"};
+    char *out=NULL,*err=NULL;size_t olen=0,elen=0;
+    FILE *o=open_memstream(&out,&olen),*e=open_memstream(&err,&elen);NC_ASSERT(o && e);
+    NC_ASSERT(nc_cli_execute(sizeof args/sizeof *args,args,o,e)==0);
+    NC_ASSERT(!fclose(o) && !fclose(e));
+#if defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH == 7
+    char expected[120];int length=snprintf(expected,sizeof expected,"crypto armv7_neon=%u\n",(unsigned)nc_crypto_armv7_neon());
+    NC_ASSERT(length>0 && length<120 && elen==(size_t)length && !strcmp(err,expected));
+    const char *override=getenv("OPENSSL_armcap");
+    if (override && !strcmp(override,"0")) NC_ASSERT(!nc_crypto_armv7_neon());
+#else
+    /* amd64/arm64 preserve their startup output: this row is ARMv7-only. */
+    NC_ASSERT(!elen && !strstr(out,"armv7_neon") && !strstr(err,"armv7_neon"));
+#endif
+    NC_ASSERT(!olen && !nc_test_open_fds());free(out);free(err);
 }
 static void rejected_hooks_never_log_secret(void) {
     nc_test_linux_reset(); static const uint8_t text[]="[Interface]\nPostUp=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n";
@@ -310,13 +332,18 @@ static void check_connect_cli_rejects_all_runtime_selectors_in_both_orders(void)
     const char *options[][3]={
         {"--check-config"}, {"--route","10.10.31.1/32"},
         {"--router-gateway","172.31.32.1"}, {"--router-gateway6","fd00:32::1"},
-        {"--router-egress-source","10.10.31.3/32"},
+        {"--router-egress-source","10.10.31.3/32"}, {"--drop-caps"},
         {"--tun-writer","inline"}, {"--tun-writers","1"}, {"--tun-writer-resume","1"},
+        {"--tun-writer-overflow","inline"}, {"--tun-spill-depth","32"},
         {"--tun-offload","tcp"}, {"--tun-txqueuelen","64"},
         {"--tun-rps","1"}, {"--udp-rps","1"},
         {"--udp-sender","inline"}, {"--udp-gso","off"}, {"--udp-connect"},
         {"--udp-syscall","default"}, {"--clock-source","syscall"},
-        {"--cpu-affinity","owner=0"}, {"--cpu-affinity","auto"}, {"--cpu-sender","0"},
+        {"--cpu-affinity","owner=0"}, {"--cpu-affinity","auto"},
+        {"--cpu-affinity","auto-owner"}, {"--cpu-affinity","auto-owner-excl"}, {"--cpu-sender","0"},
+        {"--cpu-affinity","auto-pack"}, {"--cpu-pin","owner=0"},
+        {"--thread-nice","owner=0"},
+        {"--thread-sched","writer=idle"},
         {"--udp-service-diag","full"}, {"--udp-flow-audit","10.10.31.1:5201"},
         {"--udp-rx-reader","inline"}, {"--udp-rx-layout","compact"},
         {"--udp-rx-budget","8"}, {"--udp-rx-extra","0"}, {"--loop-wait","poll"},
@@ -401,6 +428,279 @@ static void shutdown_mask_covers_startup_and_route_cleanup(void) {
             if (!strcmp(r->name,"close")) last_close=i;
         }
         NC_ASSERT(saw_io && restored && last_restore>last_close && !nc_test_open_fds());
+    }
+}
+#define CAP_BIT(cap) (UINT64_C(1)<<(cap))
+enum { TEST_NEW_CAP = 42, CAPS_LOG_CAPACITY = 32768 };
+static const char caps_config_prefix[]=
+    "[Interface]\nPrivateKey=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+    "Address=10.10.31.3/32\nMTU=1280\n";
+static const char caps_config_peer[]=
+    "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+    "AllowedIPs=0.0.0.0/0\nEndpoint=203.0.113.11:51820\n";
+static const char caps_log_prefix[]="io_diag caps_dropped=1 caps_kept=";
+static const nc_test_caps_state caps_initial={
+    .effective=CAP_BIT(CAP_SETPCAP)|CAP_BIT(CAP_NET_ADMIN)|CAP_BIT(CAP_NET_BIND_SERVICE)|
+        CAP_BIT(CAP_NET_RAW)|CAP_BIT(CAP_SYS_NICE)|CAP_BIT(TEST_NEW_CAP),
+    .permitted=CAP_BIT(CAP_SETPCAP)|CAP_BIT(CAP_NET_ADMIN)|CAP_BIT(CAP_NET_BIND_SERVICE)|
+        CAP_BIT(CAP_NET_RAW)|CAP_BIT(CAP_SYS_NICE)|CAP_BIT(TEST_NEW_CAP),
+    .inheritable=CAP_BIT(CAP_NET_ADMIN)|CAP_BIT(CAP_NET_RAW)|CAP_BIT(TEST_NEW_CAP),
+    .bounding=CAP_BIT(CAP_SETPCAP)|CAP_BIT(CAP_NET_ADMIN)|CAP_BIT(CAP_NET_BIND_SERVICE)|
+        CAP_BIT(CAP_NET_RAW)|CAP_BIT(CAP_SYS_NICE)|CAP_BIT(TEST_NEW_CAP),
+    .ambient=CAP_BIT(CAP_NET_ADMIN)|CAP_BIT(CAP_NET_RAW),
+    .last=TEST_NEW_CAP,.dumpable=1
+};
+static void run_caps_cli(char **args,int count,int expected,char log[CAPS_LOG_CAPACITY]) {
+    char *out=NULL;size_t out_len=0;
+    int fd=memfd_create("nc-test-caps-log",MFD_CLOEXEC);
+    FILE *capture=fd>=0 ? fdopen(fd,"w+") : NULL;
+    FILE *output=open_memstream(&out,&out_len);
+    int original=dup(STDERR_FILENO);
+    NC_ASSERT(capture && output && original>=0);
+    NC_ASSERT(!fflush(stderr) && dup2(fd,STDERR_FILENO)==STDERR_FILENO);
+    int result=nc_cli_execute(count,args,output,stderr);
+    NC_ASSERT(!fflush(stderr) && dup2(original,STDERR_FILENO)==STDERR_FILENO && !close(original));
+    rewind(capture);
+    size_t length=fread(log,1,CAPS_LOG_CAPACITY-1,capture);
+    NC_ASSERT(!ferror(capture) && feof(capture) && !fclose(capture) && !fclose(output));
+    log[length]=0;
+    NC_ASSERT(result==expected && !out_len && !nc_test_open_fds() && !nc_test_owner_live());
+    free(out);
+}
+static void caps_input(char config[512],unsigned port) {
+    int n=snprintf(config,512,"%sListenPort=%u\n%s",caps_config_prefix,port,caps_config_peer);
+    NC_ASSERT(n>0 && n<512);
+    nc_test_config_input((nc_span){(const uint8_t *)config,(size_t)n});
+}
+static size_t caps_call(size_t index,const char *name,int operation,unsigned arg,unsigned subarg) {
+    for (;index<nc_test_journal_count;++index) {
+        const nc_test_call *r=&nc_test_journal[index];
+        if (strcmp(r->name,"prctl") && strcmp(r->name,"capget") && strcmp(r->name,"capset")) continue;
+        NC_ASSERT(!strcmp(r->name,name));
+        if (!strcmp(name,"prctl")) NC_ASSERT(r->arg==operation && r->oif==arg && r->flags==subarg);
+        return index+1;
+    }
+    NC_ASSERT(false);
+    return 0;
+}
+static void drop_caps_filters_all_sets_before_poll(void) {
+    const uint64_t admin=CAP_BIT(CAP_NET_ADMIN), bind=CAP_BIT(CAP_NET_BIND_SERVICE), nice=CAP_BIT(CAP_SYS_NICE);
+    nc_test_linux_reset();
+    nc_test_caps_state initial=caps_initial;
+    /* Required but initially non-effective. The flag cannot activate it. */
+    initial.effective&=~bind;
+    nc_test_caps_config(initial,false);
+    char config[512],log[CAPS_LOG_CAPACITY];caps_input(config,53);
+    char *args[]={"nc","--config","synthetic","--route","10.10.31.1/32",
+        "--router-gateway","172.31.32.1","--thread-nice","owner=-1","--drop-caps"};
+    run_caps_cli(args,sizeof args/sizeof *args,0,log);
+    const char *row=strstr(log,caps_log_prefix);
+    const char expected[]="io_diag caps_dropped=1 caps_kept=net_admin,net_bind_service,sys_nice\n";
+    NC_ASSERT(row && !strncmp(row,expected,sizeof expected-1) && !strstr(row+1,caps_log_prefix));
+    nc_test_caps_state after=nc_test_caps_snapshot();
+    NC_ASSERT(after.effective==(admin|nice) && after.permitted==(admin|bind|nice) &&
+        after.inheritable==admin && after.bounding==after.permitted && !after.ambient &&
+        after.no_new_privs && !after.dumpable);
+    size_t index=caps_call(0,"capget",0,0,0),first=index-1;
+    for (unsigned cap=0;cap<=TEST_NEW_CAP+1;++cap) {
+        index=caps_call(index,"prctl",PR_CAPBSET_READ,cap,0);
+        if ((initial.bounding&~after.bounding)&CAP_BIT(cap))
+            index=caps_call(index,"prctl",PR_CAPBSET_DROP,cap,0);
+    }
+    index=caps_call(index,"capset",0,0,0);
+    index=caps_call(index,"prctl",PR_SET_NO_NEW_PRIVS,1,0);
+    index=caps_call(index,"prctl",PR_SET_DUMPABLE,0,0);
+    index=caps_call(index,"prctl",PR_CAP_AMBIENT,PR_CAP_AMBIENT_CLEAR_ALL,0);
+    bool setup=false,ready=false;
+    for (size_t i=0;i<nc_test_journal_count;++i) {
+        const nc_test_call *r=&nc_test_journal[i];
+        if (!strcmp(r->name,"netlink") && r->arg==RTM_NEWROUTE) {NC_ASSERT(i<first);setup=true;}
+        if (!strcmp(r->name,"signalfd")) {NC_ASSERT(i>=index);ready=true;}
+        if (i>=index) NC_ASSERT(strcmp(r->name,"prctl") && strcmp(r->name,"capset"));
+    }
+    NC_ASSERT(setup && ready);
+}
+static void drop_caps_accounts_for_direct_tx_restart_priority(void) {
+    for (unsigned mode=0;mode<3;++mode) {
+        nc_test_linux_reset();nc_test_caps_config(caps_initial,false);
+        char config[512],log[CAPS_LOG_CAPACITY];caps_input(config,0);
+        char *args[]={"nc","--config","synthetic","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1","--drop-caps","--thread-nice",mode==1 ? "owner=0" : "owner=5",
+            "--tx-encrypt-workers","1"};
+        run_caps_cli(args,mode==2 ? 10 : 12,0,log);
+        /* Restoring 0 from an inherited 5 requires a priority raise. */
+        NC_ASSERT(!!(nc_test_caps_snapshot().effective&CAP_BIT(CAP_SYS_NICE))==(mode==0));
+    }
+}
+static void drop_caps_respects_initial_caps_and_port_threshold(void) {
+    static const struct { unsigned port; const char *threshold; bool keep_bind; } cases[]={
+        {0,"1024\n",false},{53,"0\n",false},{1024,"1024\n",false},
+        {2048,"4096\n",true},{51821,NULL,true}
+    };
+    char *args[]={"nc","--config","synthetic","--route","10.10.31.1/32",
+        "--router-gateway","172.31.32.1","--drop-caps"};
+    for (size_t i=0;i<sizeof cases/sizeof *cases;++i) {
+        nc_test_linux_reset();nc_test_caps_config(caps_initial,false);
+        nc_test_forwarding("ip_unprivileged_port_start",cases[i].threshold);
+        char config[512],log[CAPS_LOG_CAPACITY];caps_input(config,cases[i].port);
+        run_caps_cli(args,sizeof args/sizeof *args,0,log);
+        uint64_t expected=CAP_BIT(CAP_NET_ADMIN)|(cases[i].keep_bind ? CAP_BIT(CAP_NET_BIND_SERVICE) : 0);
+        NC_ASSERT(nc_test_caps_snapshot().effective==expected);
+    }
+    for (unsigned mode=0;mode<3;++mode) {
+        nc_test_linux_reset();
+        /* Preserve an already-allowed B bit without using CAP_SETPCAP,
+         * and never promote it to the credential sets. */
+        nc_test_caps_state initial={.last=CAP_AUDIT_READ,.dumpable=1};
+        if (mode<2) initial.bounding=CAP_BIT(CAP_NET_ADMIN);
+        if (mode==0) {
+            initial.effective=initial.permitted=CAP_BIT(CAP_SETPCAP);
+            initial.bounding|=initial.effective;
+        }
+        nc_test_caps_config(initial,false);
+        char config[512],log[CAPS_LOG_CAPACITY];caps_input(config,53);
+        run_caps_cli(args,sizeof args/sizeof *args,0,log);
+        NC_ASSERT(strstr(log,"io_diag caps_dropped=1 caps_kept=none\n"));
+        nc_test_caps_state after=nc_test_caps_snapshot();
+        NC_ASSERT(!after.effective && !after.permitted && !after.inheritable &&
+            after.bounding==(initial.bounding&CAP_BIT(CAP_NET_ADMIN)) &&
+            !after.ambient && after.no_new_privs && !after.dumpable && nc_test_calls("capset")==1);
+    }
+}
+static void drop_caps_aborts_on_every_step_failure(void) {
+    const struct { const char *step;int error;unsigned call; } faults[]={
+        {"capget",EIO,1},{"capbset_read",EIO,1},{"capbset_read",EINVAL,1},
+        {"capbset_read",EINVAL,CAP_AUDIT_READ+1},{"capbset_drop",EIO,1},
+        {"capbset_drop",EIO,2},{"capbset_drop",EPERM,0},{"capset",EIO,1},
+        {"no_new_privs",EIO,1},{"dumpable",EIO,1},{"ambient_clear",EIO,1}
+    };
+    char *args[]={"nc","--config","synthetic","--route","10.10.31.1/32",
+        "--router-gateway","172.31.32.1","--drop-caps"};
+    for (size_t i=0;i<sizeof faults/sizeof *faults;++i) {
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        nc_test_caps_state initial=caps_initial;
+        if (faults[i].call) nc_test_syscall_fail(faults[i].step,faults[i].error,faults[i].call);
+        else initial.effective&=~CAP_BIT(CAP_SETPCAP);
+        nc_test_caps_config(initial,true);
+        char log[CAPS_LOG_CAPACITY],diagnostic[160];
+        run_caps_cli(args,sizeof args/sizeof *args,2,log);
+        int length=snprintf(diagnostic,sizeof diagnostic,"error field=drop_caps line=0 code=%d reason=%s errno=%d\n",
+            (int)NC_SYS,faults[i].step,faults[i].error);
+        NC_ASSERT(length>0 && (size_t)length<sizeof diagnostic && strstr(log,diagnostic) &&
+            !strstr(log,caps_log_prefix) && !strstr(log,"route_cleanup") && !nc_test_calls("signalfd"));
+        size_t deleted=0;
+        for (size_t j=0;j<nc_test_journal_count;++j)
+            deleted+=!strcmp(nc_test_journal[j].name,"netlink") && nc_test_journal[j].arg==RTM_DELROUTE;
+        NC_ASSERT(deleted>0 && !nc_test_calls("poll"));
+    }
+}
+static void drop_caps_preserves_udp_rebind_and_egress_cleanup(void) {
+    nc_test_linux_reset();nc_test_caps_config(caps_initial,true);
+    nc_test_rcvbuf_limits(360448,2097152,0);nc_test_poll_script(2,NULL);
+    nc_test_syscall_fail("sendto",EBADF,1);
+    uint8_t ip[24];nc_test_ip4(ip,true);nc_test_tun_rx((nc_span){ip,sizeof ip});
+    char config[512],log[CAPS_LOG_CAPACITY];caps_input(config,0);
+    char *args[]={"nc","--config","synthetic","--route","10.10.31.1/32",
+        "--router-gateway","172.31.32.1","--router-egress-source","10.10.31.3/32","--drop-caps"};
+    run_caps_cli(args,sizeof args/sizeof *args,0,log);
+    NC_ASSERT(strstr(log,"io_diag caps_dropped=1 caps_kept=net_admin\n") &&
+        strstr(log,"io_diag udp_rcvbuf_ok=1 udp_rcvbuf=2097152 ") &&
+        !strstr(log,"field=UDP_RCVBUF") && !strstr(log,"field=UDP_rebind") && !strstr(log,"_cleanup"));
+    unsigned deleted=0,rules=0,force_after=0,force_before=0;bool hardened=false;
+    for (size_t i=0;i<nc_test_journal_count;++i) {
+        const nc_test_call *r=&nc_test_journal[i];
+        if (!strcmp(r->name,"prctl") && r->arg==PR_CAP_AMBIENT) hardened=true;
+        if (!strcmp(r->name,"setsockopt") && r->arg==SO_RCVBUFFORCE && r->flags==SOL_SOCKET) {
+            if (hardened) ++force_after;
+            else ++force_before;
+        }
+        if (!strcmp(r->name,"netlink") && (r->arg==RTM_DELROUTE || r->arg==RTM_DELRULE)) {
+            NC_ASSERT(hardened);
+            if (r->arg==RTM_DELROUTE) ++deleted;
+            else ++rules;
+        }
+    }
+    /* The standard rule layout owns both lookup and guard rules, plus
+     * the two main-table host routes and the private-table default. */
+    NC_ASSERT(force_before==1 && force_after==1 && deleted==3 && rules==2);
+}
+static void drop_caps_is_opt_in_and_preserves_the_legacy_journal(void) {
+    char *args[]={"nc","--config","synthetic","--route","10.10.31.1/32",
+        "--router-gateway","172.31.32.1","--drop-caps"};
+    char legacy[CAPS_LOG_CAPACITY],hardened[CAPS_LOG_CAPACITY];
+    nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+    nc_test_caps_config(caps_initial,false);
+    run_caps_cli(args,sizeof args/sizeof *args-1,0,legacy);
+    NC_ASSERT(!nc_test_calls("capget") && !nc_test_calls("capset") && !nc_test_calls("prctl") &&
+        !strstr(legacy,caps_log_prefix));
+    nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+    nc_test_caps_config(caps_initial,false);
+    run_caps_cli(args,sizeof args/sizeof *args,0,hardened);
+    char *row=strstr(hardened,caps_log_prefix);
+    NC_ASSERT(row && (row==hardened || row[-1]=='\n'));
+    char *end=strchr(row,'\n'); NC_ASSERT(end && !strstr(end,caps_log_prefix));
+    memmove(row,end+1,strlen(end+1)+1);
+    NC_ASSERT(!strcmp(legacy,hardened));
+}
+static const char caps_second[]="[Interface]\nPrivateKey=EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.32.3/32\nMTU=1280\nListenPort=53\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=203.0.113.11:51820\n";
+static void drop_caps_covers_the_whole_tunnel_group(void) {
+    char *args[]={"nc","--config","synthetic","--config","synthetic-second",
+        "--route","10.10.31.1/32","--router-gateway","172.31.32.1","--drop-caps"};
+    for (unsigned failure=0;failure<2;++failure) {
+        nc_test_linux_reset();nc_test_caps_config(caps_initial,true);
+        char config[512],log[CAPS_LOG_CAPACITY];caps_input(config,0);
+        nc_test_second_config_input((nc_span){(const uint8_t *)caps_second,sizeof caps_second-1});
+        if (failure) nc_test_syscall_fail("capset",EPERM,1);
+        run_caps_cli(args,sizeof args/sizeof *args,failure ? 2 : 0,log);
+        NC_ASSERT(nc_test_calls("capget")==1 && nc_test_calls("capset")==1 && !nc_test_parser_live());
+        size_t capget=caps_call(0,"capget",0,0,0)-1;
+        size_t created=0,deleted=0;bool bound_second=false,hardened=false,ready=false;
+        for (size_t i=0;i<nc_test_journal_count;++i) {
+            const nc_test_call *r=&nc_test_journal[i];
+            if (!strcmp(r->name,"bind") && r->arg==53) {NC_ASSERT(i<capget);bound_second=true;}
+            if (!strcmp(r->name,"prctl") && r->arg==PR_CAP_AMBIENT) hardened=true;
+            if (!strcmp(r->name,"signalfd")) {NC_ASSERT(hardened);ready=true;}
+            if (strcmp(r->name,"netlink")) continue;
+            if (r->arg==RTM_NEWROUTE) {NC_ASSERT(i<capget);++created;}
+            if (r->arg==RTM_DELROUTE) {NC_ASSERT(i>capget);++deleted;}
+        }
+        NC_ASSERT(bound_second && created==3 && deleted==created);
+        if (failure) {
+            NC_ASSERT(strstr(log,"error field=drop_caps ") && strstr(log,"reason=capset ") &&
+                !strstr(log,caps_log_prefix) && !ready);
+        } else {
+            NC_ASSERT(ready && strstr(log,"io_diag caps_dropped=1 caps_kept=net_admin,net_bind_service\n") &&
+                nc_test_caps_snapshot().effective==(CAP_BIT(CAP_NET_ADMIN)|CAP_BIT(CAP_NET_BIND_SERVICE)));
+        }
+    }
+}
+/* A late failure consumes the descriptor on Linux. Do not retry close, lose
+ * the failure after a clean SIGTERM, or skip the remaining group cleanup. */
+static void shutdown_close_error_reaches_cli_after_signal(void) {
+    char *args[]={"nc","--config","synthetic","--route","10.10.31.1/32","--router-gateway","172.31.32.1",
+        "--config","synthetic-second"};
+    const char *faults[]={"signal-close","netlink-close","tun-close","udp-close","udp-close"};
+    const char *fields[]={"signal_close","netlink_close","TUN_close","UDP_close","UDP_close"};
+    for (unsigned count=1;count<=2;++count) for (unsigned i=0;i<3+count;++i) {
+        nc_test_linux_reset();
+        char config[512],log[CAPS_LOG_CAPACITY];caps_input(config,0);
+        if (count==2) nc_test_second_config_input((nc_span){(const uint8_t *)caps_second,sizeof caps_second-1});
+        nc_test_syscall_fail(faults[i],EIO,i==4 ? 2 : 1);
+        run_caps_cli(args,count==1 ? 7 : 9,1,log);
+        NC_ASSERT(nc_test_calls("signalfd")==1 && !nc_test_parser_live());
+        NC_ASSERT(strstr(log,fields[i]) && !strstr(log,"error field=LinuxIO "));
+        NC_ASSERT((strstr(log,"error field=loop ")!=NULL)==(i==0));
+        unsigned created=0,deleted=0;
+        for (size_t n=0;n<nc_test_journal_count;++n) {
+            const nc_test_call *r=&nc_test_journal[n];
+            if (strcmp(r->name,"netlink")) continue;
+            created+=r->arg==RTM_NEWROUTE;
+            deleted+=r->arg==RTM_DELROUTE;
+        }
+        NC_ASSERT(created==count+1 && deleted==created);
     }
 }
 static void loop_startup_clock_error_has_cli_diagnostic(void) {
@@ -499,6 +799,63 @@ static void udp_rx_reader_cli_accepts_exact_modes_and_rejects_invalid(void) {
         execute(args,n,2); NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read"));
     }
 }
+static void udp_rx_reader_cli_accepts_cheap_sender_writer_queues_and_pins(void) {
+    for (unsigned cheap=0;cheap<2;++cheap) for (unsigned sender=0;sender<2;++sender)
+        for (unsigned writers=0;writers<=2;++writers) for (unsigned queues=0;queues<2;++queues)
+            for (unsigned order=0;order<2;++order) {
+        if (!writers && queues) continue;
+        nc_test_linux_reset();
+        char *args[72]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1","--udp-connect","--cpu-pin","owner=3"};int n=11;
+        if (!order) {args[n++]="--udp-rx-reader";args[n++]="thread";}
+        args[n++]="--cpu-pin";args[n++]=order ? "rx=2" : "rx=1";
+        args[n++]="--udp-syscall";args[n++]=cheap ? "cheap" : "default";
+        args[n++]="--udp-service-diag";args[n++]="off";
+#if defined(__arm__) || defined(__aarch64__)
+        args[n++]="--clock-source";args[n++]="counter";
+#endif
+        if (sender) {
+            args[n++]="--udp-sender";args[n++]="thread";
+            args[n++]="--udp-gso";args[n++]="on";
+            args[n++]="--cpu-pin";args[n++]="sender=0";
+        }
+        if (writers) {
+            args[n++]="--tun-writer";args[n++]="thread";
+            args[n++]="--cpu-pin";args[n++]="writer=0";
+            if (writers==2) {
+                args[n++]="--tun-writers";args[n++]="2";
+                args[n++]="--cpu-pin";args[n++]="writer2=2";
+            }
+            if (queues) {
+                args[n++]="--tun-writer-resume";args[n++]="8";
+                args[n++]="--tun-writer-overflow";args[n++]="inline";
+                args[n++]="--tun-writer-idle-inline";args[n++]="1500";
+                args[n++]="--tun-writer-path";args[n++]="packet";
+            }
+        }
+        if (order) {args[n++]="--udp-rx-reader";args[n++]="thread";}
+        bool accepted=true;
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        accepted=!writers && !sender;
+#elif defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG)
+        accepted=writers!=2;
+#endif
+        nc_netplan p={0};char *message=NULL;size_t len=0;FILE *err=open_memstream(&message,&len);NC_ASSERT(err);
+        NC_ASSERT(nc_test_cli_plan(n,args,err,&p)==(accepted ? 0 : 2));
+        NC_ASSERT(!fclose(err) && !nc_test_journal_count);
+        if (accepted) {
+            NC_ASSERT(!len && p.udp_rx_reader==NC_UDP_RX_THREAD && p.udp_syscall_cheap==(cheap!=0));
+            NC_ASSERT(p.udp_connect && p.cpu_affinity && p.cpu_owner==3 && p.cpu_rx_set && p.cpu_rx==(order ? 2u : 1u));
+            NC_ASSERT(p.udp_sender_mode==(sender ? NC_UDP_SENDER_THREAD : NC_UDP_SENDER_INLINE));
+            NC_ASSERT(p.udp_gso==(sender!=0) && p.tun_writer_mode==(writers ? NC_TUN_WRITER_THREAD : NC_TUN_WRITER_INLINE));
+            if (queues) NC_ASSERT(p.tun_writer_path==NC_TUN_WRITER_PATH_PACKET && p.tun_writer_resume==8 &&
+                p.tun_writer_idle_inline==1500 && p.tun_writer_overflow==NC_TUN_OVERFLOW_INLINE);
+            nc_settings settings;nc_test_settings(&settings);NC_ASSERT(nc_netplan_validate(&settings,&p)==NC_OK);
+        }
+        free(message);nc_test_config_input(nc_test_ini_awg31);execute(args,n,accepted ? 0 : 2);
+        NC_ASSERT(nc_test_calls("open")== (accepted ? 1u : 0u) && !nc_test_affinity_snapshot(NULL,0));
+    }
+}
 static void tun_writer_cli_accepts_exact_modes_and_rejects_invalid(void) {
     const char *good[][7]={
         {NULL},{"--tun-writer","inline"},{"--tun-writer","thread"},{"--tun-writer","udp-thread"},
@@ -528,8 +885,6 @@ static void tun_writer_cli_accepts_exact_modes_and_rejects_invalid(void) {
         {"--tun-writer","inline","--tun-writer","udp-thread"},
         {"--tun-writer","udp-thread","--tun-writer","thread"},
         {"--tun-writer=udp-thread"},{"--tun-writer","UDP-THREAD"},
-        {"--tun-writer","thread","--udp-rx-reader","thread"},
-        {"--udp-rx-reader","thread","--tun-writer","thread"},
         {"--tun-writer","thread","--udp-flow-audit","10.22.33.44:5060"},
         {"--udp-flow-audit","10.22.33.44:5060","--tun-writer","thread"},
         {"--tun-writer","udp-thread","--udp-rx-reader","thread"},
@@ -670,7 +1025,7 @@ static void rps_cli_passes_both_masks_to_startup_and_final_diagnostics(void) {
         }
     }
     NC_ASSERT(opens[0]==2 && opens[1]==2 && writes[0]==1 && writes[1]==1);
-    const char *diag=strstr(log,"io_diag io_drops=");NC_ASSERT(diag);
+    const char *diag=strstr(log,"io_diag affinity_writer2_cpu=");NC_ASSERT(diag); /* second summary row */
     const char *reported=strstr(diag," tun_rps_mask=2 udp_rps_mask=a ");
     NC_ASSERT(reported && reported<strchr(diag,'\n'));
     NC_ASSERT(!strstr(log,"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
@@ -932,6 +1287,382 @@ static void cpu_affinity_cli_requires_worker_modes_in_netplan(void) {
         NC_ASSERT(nc_test_calls("open")==1);
     }
 }
+static void cpu_pin_cli_rejects_invalid_values_and_duplicate_roles_before_config(void) {
+    const char *bad[]={"","owner=","owner=01","owner=64","owner=999","owner=-1","owner=+1",
+        "owner= 1","owner=1 "," owner=1","owner =1","owner=1\n","owner=1\t","owner=1x",
+        "owner=0,writer=1","owner=0,","owner=0=1",",owner=0","Owner=0","other=0",
+        "owner","writer=01","writer2=64","sender=","rx=64"};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--cpu-pin",(char *)bad[i]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"cpu_affinity","selector",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    const char *roles[]={"owner=0","writer=1","writer2=2","sender=3","rx=0"};
+    for (unsigned i=0;i<sizeof roles/sizeof roles[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--cpu-pin",(char *)roles[i],
+            "--cpu-pin",(char *)roles[i]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"cpu_affinity","selector",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    nc_test_linux_reset();char *missing[]={"nc","--config","synthetic","--cpu-pin"};
+    config_diagnostic(missing,sizeof missing/sizeof missing[0],NC_INVALID,"cpu_affinity","required",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+}
+static void cpu_pin_cli_rejects_mixed_selectors_in_both_orders_before_config(void) {
+    const char *selectors[]={"owner=0","auto","auto-pack","auto-owner","auto-owner-excl"};
+    for (unsigned i=0;i<sizeof selectors/sizeof selectors[0];++i) for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic",
+            order ? "--cpu-pin" : "--cpu-affinity",order ? "owner=1" : (char *)selectors[i],
+            order ? "--cpu-affinity" : "--cpu-pin",order ? (char *)selectors[i] : "owner=1"};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"cpu_affinity",order ? "duplicate" : "selector",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic",
+            order ? "--cpu-pin" : "--cpu-sender",order ? "owner=1" : "0",
+            order ? "--cpu-sender" : "--cpu-pin",order ? "0" : "owner=1"};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"cpu_affinity","selector",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void cpu_pin_cli_matches_explicit_plan_and_accepts_role_order_and_bounds(void) {
+    const char *selectors[]={"owner=63","owner=0,rx=63","owner=3,writer=0,sender=0",
+        "owner=3,writer=0,writer2=0,sender=0"};
+    const char *tails[][16]={
+        {"--cpu-pin","owner=63"},
+        {"--cpu-pin","rx=63","--udp-rx-reader","thread","--cpu-pin","owner=0"},
+        {"--cpu-pin","sender=0","--cpu-pin","writer=0","--cpu-pin","owner=3",
+            "--tun-writer","thread","--udp-sender","thread"},
+        {"--cpu-pin","writer2=0","--cpu-pin","sender=0","--cpu-pin","owner=3",
+            "--cpu-pin","writer=0","--tun-writer","thread","--udp-sender","thread","--tun-writers","2"}
+    };
+    for (unsigned i=0;i<sizeof selectors/sizeof selectors[0];++i) {
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        if (i>=2) continue;
+#elif defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG)
+        if (i==3) continue;
+#endif
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        char *pins[32]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1"};int pin_count=8;
+        char *explicit_args[32]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1","--cpu-affinity",(char *)selectors[i]};int explicit_count=10;
+        for (unsigned j=0;j<16 && tails[i][j];j+=2) {
+            pins[pin_count++]=(char *)tails[i][j];pins[pin_count++]=(char *)tails[i][j+1];
+            if (strcmp(tails[i][j],"--cpu-pin")) {
+                explicit_args[explicit_count++]=(char *)tails[i][j];
+                explicit_args[explicit_count++]=(char *)tails[i][j+1];
+            }
+        }
+        nc_netplan pin_plan={0},explicit_plan={0};char *err=NULL;size_t len=0;
+        FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+        NC_ASSERT(!nc_test_cli_plan(pin_count,pins,e,&pin_plan));
+        NC_ASSERT(!nc_test_cli_plan(explicit_count,explicit_args,e,&explicit_plan));
+        NC_ASSERT(!fclose(e) && !len && !nc_test_journal_count);free(err);
+        NC_ASSERT(pin_plan.cpu_affinity && !pin_plan.cpu_affinity_auto && !pin_plan.cpu_affinity_pack);
+        NC_ASSERT(pin_plan.cpu_affinity==explicit_plan.cpu_affinity && pin_plan.cpu_owner==explicit_plan.cpu_owner);
+        NC_ASSERT(pin_plan.cpu_writer_set==explicit_plan.cpu_writer_set && pin_plan.cpu_writer==explicit_plan.cpu_writer);
+        NC_ASSERT(pin_plan.cpu_writer2_set==explicit_plan.cpu_writer2_set && pin_plan.cpu_writer2==explicit_plan.cpu_writer2);
+        NC_ASSERT(pin_plan.cpu_sender_set==explicit_plan.cpu_sender_set && pin_plan.cpu_sender==explicit_plan.cpu_sender);
+        NC_ASSERT(pin_plan.cpu_rx_set==explicit_plan.cpu_rx_set && pin_plan.cpu_rx==explicit_plan.cpu_rx);
+        NC_ASSERT(pin_plan.tun_writer_mode==explicit_plan.tun_writer_mode && pin_plan.tun_writers==explicit_plan.tun_writers &&
+            pin_plan.udp_sender_mode==explicit_plan.udp_sender_mode && pin_plan.udp_rx_reader==explicit_plan.udp_rx_reader);
+        nc_settings settings;nc_test_settings(&settings);
+        NC_ASSERT(nc_netplan_validate(&settings,&pin_plan)==NC_OK && nc_netplan_validate(&settings,&explicit_plan)==NC_OK);
+        execute(pins,pin_count,0);NC_ASSERT(nc_test_calls("open")==1 && !nc_test_affinity_snapshot(NULL,0));
+    }
+}
+static void cpu_pin_cli_requires_owner_and_every_active_worker(void) {
+    const char *ownerless[]={"writer=0","writer2=0","sender=0","rx=0"};
+    for (unsigned i=0;i<sizeof ownerless/sizeof ownerless[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--cpu-pin",(char *)ownerless[i]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"cpu_affinity","selector",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    const char *tails[][8]={
+        {"--tun-writer","thread"}, {"--udp-rx-reader","thread"}, {"--udp-sender","thread"},
+        {"--tun-writer","thread","--tun-writers","2","--cpu-pin","writer=0"},
+        {"--cpu-pin","writer=0"}, {"--cpu-pin","rx=0"}
+    };
+    for (unsigned i=0;i<sizeof tails/sizeof tails[0];++i) {
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        char *args[24]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1","--cpu-pin","owner=3"};int n=10;
+        for (unsigned j=0;j<8 && tails[i][j];++j) args[n++]=(char *)tails[i][j];
+        execute(args,n,2);
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        NC_ASSERT(nc_test_calls("open")==((i==0 || i==2 || i==3) ? 0u : 1u));
+#elif defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG)
+        NC_ASSERT(nc_test_calls("open")== (i==3 ? 0u : 1u));
+#else
+        NC_ASSERT(nc_test_calls("open")==1);
+#endif
+        NC_ASSERT(!nc_test_calls("socket") && !nc_test_affinity_snapshot(NULL,0));
+    }
+    nc_test_linux_reset();char *writer2[]={"nc","--config","synthetic","--cpu-pin","owner=3",
+        "--cpu-pin","writer2=0","--tun-writer","thread"};
+    config_diagnostic(writer2,sizeof writer2/sizeof writer2[0],NC_INVALID,"cpu_affinity","writer2_requires_two_writers",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+}
+static void thread_nice_cli_accepts_roles_bounds_and_affinity_modes(void) {
+    const char *tails[][14]={
+        {"--thread-nice","owner=0"},
+        {"--thread-nice","owner=19"},
+        {"--thread-nice","writer=0","--tun-writer","thread"},
+        {"--tun-writer","udp-thread","--thread-nice","writer=19"},
+        {"--thread-nice","writer=5","--tun-writer","udp-hybrid"},
+        {"--tun-writer","udp-adaptive","--thread-nice","writer=10"},
+        {"--thread-nice","writer=5","--tun-writer","udp-packet8"},
+        {"--thread-nice","writer2=0","--tun-writer","thread","--tun-writers","2"},
+        {"--tun-writers","2","--tun-writer","thread","--thread-nice","writer2=19"},
+        {"--thread-nice","sender=0","--udp-sender","thread"},
+        {"--udp-sender","thread","--thread-nice","sender=19"},
+        {"--thread-nice","sender=19,writer2=0,writer=10,owner=5","--tun-writer","thread",
+            "--tun-writers","2","--udp-sender","thread"},
+        {"--thread-nice","owner=5,writer=5,writer2=5,sender=5","--tun-writer","thread",
+            "--tun-writers","2","--udp-sender","thread","--cpu-affinity","auto","--udp-connect"},
+        {"--cpu-affinity","owner=0,writer=1,writer2=2,sender=3","--tun-writer","thread",
+            "--tun-writers","2","--udp-sender","thread","--thread-nice","owner=0,writer=0,writer2=19,sender=19"},
+        {"--thread-nice","writer=5","--tun-writer","thread","--thread-nice","writer2=5",
+            "--tun-writers","2","--thread-nice","owner=1,sender=2","--udp-sender","thread"},
+        {"--thread-nice","owner=-10"},
+        {"--thread-nice","owner=-1"},
+        {"--thread-nice","owner=-5","--cpu-affinity","auto-owner","--udp-connect"},
+        {"--thread-nice","owner=-5","--cpu-affinity","auto-owner-excl","--udp-connect"},
+        {"--thread-nice","writer=-10","--tun-writer","thread"},
+        {"--thread-nice","writer=-1","--tun-writer","udp-thread"},
+        {"--thread-nice","writer2=-10","--tun-writer","thread","--tun-writers","2"},
+        {"--thread-nice","writer2=-1","--tun-writer","thread","--tun-writers","2"},
+        {"--thread-nice","sender=-10","--udp-sender","thread"},
+        {"--thread-nice","sender=-1","--udp-sender","thread"},
+        {"--thread-nice","owner=-5","--thread-nice","writer=-10,writer2=-1,sender=19",
+            "--tun-writer","thread","--tun-writers","2","--udp-sender","thread"}
+    };
+    for (unsigned i=0;i<sizeof tails/sizeof tails[0];++i) {
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        if (i>=2) continue;
+#elif defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG)
+        if (i==7 || i==8 || i>=11) continue;
+#endif
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        char *args[24]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1"};int n=8;
+        for (unsigned j=0;j<14 && tails[i][j];++j) args[n++]=(char *)tails[i][j];
+        execute(args,n,0);
+        NC_ASSERT(nc_test_calls("open")==1 && nc_test_affinity_snapshot(NULL,0)==0);
+    }
+}
+static void thread_nice_cli_rejects_malformed_selectors_before_config(void) {
+    const char *bad[]={"","owner","owner=","writer=","writer2=","sender=",
+        "other=5","rx=5","Owner=5","owner=20","writer=20","writer2=20","sender=20",
+        "owner=-11","writer=-11","writer2=-11","sender=-11","owner=--1","owner=-",
+        "owner=-01","owner=-0","owner=-00","owner=+1","writer=+1","writer2=+1","sender=+1","owner=01",
+        "owner=- 1","owner=\t-1","owner=-1 ","owner=-1\n","owner=-9999999999999999999999",
+        "owner= 1","owner=1 ","owner=1x","owner=1\n","owner=9999999999999999999999",
+        "owner=1,owner=2","writer=1,writer=2","writer2=1,writer2=2","sender=1,sender=2",
+        "owner=1,",",owner=1","owner=1,,writer=2","owner=1,unknown=2","owner=1,writer="};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0]+4;++i) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--thread-nice",NULL,"--thread-nice","owner=0"};
+        int n=5;const char *reason="selector";
+        size_t count=sizeof bad/sizeof bad[0];
+        if (i<count) args[4]=(char *)bad[i];
+        else if (i==count) {n=4;reason="required";}
+        /* The flag repeats, but a role may not repeat across flags. */
+        else if (i==count+1) {args[4]="owner=0";n=7;}
+        else if (i==count+2) {args[4]="writer=1,owner=3";n=7;}
+        else {args[4]="writer=1";n=6;reason="required";}
+        config_diagnostic(args,n,NC_INVALID,"thread_nice",reason,NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+}
+static void thread_nice_cli_requires_existing_workers_before_config(void) {
+    const char *bad[][8]={
+        {"--thread-nice","writer=5"},
+        {"--thread-nice","writer=5","--tun-writer","inline"},
+        {"--tun-writer","inline","--thread-nice","writer=5"},
+        {"--thread-nice","writer2=5"},
+        {"--thread-nice","writer2=5","--tun-writer","thread"},
+        {"--tun-writer","thread","--tun-writers","1","--thread-nice","writer2=5"},
+        {"--thread-nice","sender=5"},
+        {"--thread-nice","sender=5","--udp-sender","inline"},
+        {"--udp-sender","inline","--thread-nice","sender=5"}
+    };
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[12]={"nc","--config","synthetic"};int n=3;
+        for (unsigned j=0;j<8 && bad[i][j];++j) args[n++]=(char *)bad[i][j];
+        const char *reason=i<3 ? "writer_requires_thread" : i<6 ? "writer2_requires_two_writers" : "sender_requires_thread";
+        config_diagnostic(args,n,NC_INVALID,"thread_nice",reason,NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+}
+static void thread_sched_cli_accepts_roles_lists_and_repeated_flags(void) {
+    const char *tails[][20]={
+        {"--thread-sched","writer=idle","--tun-writer","thread"},
+        {"--tun-writer","udp-thread","--thread-sched","writer=idle"},
+        {"--thread-sched","writer=idle","--tun-writer","udp-hybrid"},
+        {"--tun-writer","udp-adaptive","--thread-sched","writer=idle"},
+        {"--thread-sched","writer=idle","--tun-writer","udp-packet8"},
+        {"--thread-sched","writer2=idle","--tun-writer","thread","--tun-writers","2"},
+        {"--udp-sender","thread","--thread-sched","sender=idle"},
+        {"--thread-sched","rx=idle","--udp-rx-reader","thread"},
+        {"--thread-sched","rx=idle,sender=idle,writer2=idle,writer=idle","--tun-writer","thread",
+            "--tun-writers","2","--udp-sender","thread","--udp-rx-reader","thread"},
+        {"--thread-sched","writer=idle","--thread-sched","writer2=idle","--thread-sched","sender=idle,rx=idle",
+            "--tun-writers","2","--tun-writer","thread","--udp-sender","thread","--udp-rx-reader","thread"},
+        {"--thread-nice","owner=-5,sender=5","--thread-sched","writer=idle","--tun-writer","thread",
+            "--udp-sender","thread","--udp-connect","--cpu-affinity","auto"},
+        {"--cpu-pin","owner=3","--cpu-pin","writer=0","--tun-writer","thread","--thread-sched","writer=idle"}
+    };
+    const unsigned masks[]={1,1,1,1,1,2,4,8,15,15,1,1};
+    for (unsigned i=0;i<sizeof tails/sizeof tails[0];++i) {
+#if defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG) || defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        if (i==5 || i==8 || i==9) continue;
+#endif
+        nc_test_linux_reset();
+        char *args[28]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1"};int n=8;
+        for (unsigned j=0;j<20 && tails[i][j];++j) args[n++]=(char *)tails[i][j];
+        FILE *err=tmpfile();NC_ASSERT(err);nc_netplan plan;
+        NC_ASSERT(!nc_test_cli_plan(n,args,err,&plan) && !fclose(err));
+        unsigned mask=(unsigned)plan.sched_writer_idle | (unsigned)plan.sched_writer2_idle<<1 |
+            (unsigned)plan.sched_sender_idle<<2 | (unsigned)plan.sched_rx_idle<<3;
+        NC_ASSERT(mask==masks[i] && !nc_test_journal_count);
+#if !defined(NC_CPU_ATTRIBUTION_DIAG) && !defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        nc_test_config_input(nc_test_ini_awg31);execute(args,n,0);
+        NC_ASSERT(nc_test_calls("open")==1);
+#endif
+    }
+}
+static void thread_sched_cli_rejects_bad_selectors_before_config(void) {
+    const char *bad[]={"","writer","writer=","writer2=","sender=","rx=","owner=idle","Owner=idle",
+        "other=idle","writer=other","writer2=5","sender=Idle","rx=IDLE","writer= idle","writer=idle ",
+        "writer=idle\n","writer=idle=idle",",writer=idle","writer=idle,","writer=idle,,rx=idle",
+        "writer=idle,writer=idle","writer2=idle,writer2=idle","sender=idle,sender=idle","rx=idle,rx=idle",
+        "writer=idle,unknown=idle","writer=idle,rx="};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0]+1;++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--thread-sched",NULL};
+        bool missing=i==sizeof bad/sizeof bad[0];
+        if (!missing) args[4]=(char *)bad[i];
+        config_diagnostic(args,missing ? 4 : 5,NC_INVALID,"thread_sched",missing ? "required" : "selector",NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+    const char *roles[]={"writer=idle","writer2=idle","sender=idle","rx=idle"};
+    for (unsigned i=0;i<4;++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--thread-sched",(char *)roles[i],
+            "--thread-sched",(char *)roles[i]};
+        config_diagnostic(args,7,NC_INVALID,"thread_sched","selector",NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+    nc_test_linux_reset();char *overlap[]={"nc","--config","synthetic","--thread-sched","writer=idle,rx=idle",
+        "--thread-sched","sender=idle,rx=idle"};
+    config_diagnostic(overlap,7,NC_INVALID,"thread_sched","selector",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+}
+static void thread_sched_cli_requires_workers_and_rejects_nice_overlap(void) {
+    const char *bad[][8]={
+        {"--thread-sched","writer=idle"},
+        {"--thread-sched","writer=idle","--tun-writer","inline"},
+        {"--tun-writer","inline","--thread-sched","writer=idle"},
+        {"--thread-sched","writer2=idle"},
+        {"--thread-sched","writer2=idle","--tun-writer","thread"},
+        {"--tun-writer","thread","--tun-writers","1","--thread-sched","writer2=idle"},
+        {"--thread-sched","sender=idle"},
+        {"--thread-sched","sender=idle","--udp-sender","inline"},
+        {"--udp-sender","inline","--thread-sched","sender=idle"},
+        {"--thread-sched","rx=idle"},
+        {"--thread-sched","rx=idle","--udp-rx-reader","inline"},
+        {"--udp-rx-reader","inline","--thread-sched","rx=idle"}
+    };
+    const char *reasons[]={"writer_requires_thread","writer2_requires_two_writers","sender_requires_thread","rx_requires_thread"};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[12]={"nc","--config","synthetic"};int n=3;
+        for (unsigned j=0;j<8 && bad[i][j];++j) args[n++]=(char *)bad[i][j];
+        config_diagnostic(args,n,NC_INVALID,"thread_sched",reasons[i/3],NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+    const char *idle[]={"writer=idle","writer2=idle","sender=idle"};
+    const char *nice[]={"writer=5","writer2=-1","sender=0"};
+    for (unsigned role=0;role<3;++role) for (unsigned order=0;order<2;++order) {
+#if defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG) || defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        if (role==1) continue;
+#endif
+        nc_test_linux_reset();char *args[16]={"nc","--config","synthetic","--tun-writer","thread","--udp-sender","thread"};int n=7;
+        if (role==1) {args[n++]="--tun-writers";args[n++]="2";}
+        args[n++]=order ? "--thread-nice" : "--thread-sched";args[n++]=(char *)(order ? nice[role] : idle[role]);
+        args[n++]=order ? "--thread-sched" : "--thread-nice";args[n++]=(char *)(order ? idle[role] : nice[role]);
+        config_diagnostic(args,n,NC_INVALID,"thread_sched","nice_conflict",NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+}
+static void diag_idle_burner_cli_accepts_bounds_affinity_and_flag_order(void) {
+    nc_test_linux_reset();
+    char *defaults[]={"nc","--config","synthetic"};nc_netplan plan;
+    FILE *err=tmpfile();NC_ASSERT(err);
+    NC_ASSERT(!nc_test_cli_plan(sizeof defaults/sizeof defaults[0],defaults,err,&plan));
+    NC_ASSERT(!plan.diag_idle_burner && !plan.diag_idle_burner_cpu && !fclose(err));
+    const char *placements[][4]={
+        {"--cpu-pin","owner=3"},
+        {"--cpu-affinity","owner=0"},
+        {"--cpu-affinity","auto","--udp-connect"},
+        {"--cpu-affinity","auto-pack","--udp-connect"},
+        {"--cpu-affinity","auto-owner","--udp-connect"},
+        {"--cpu-affinity","auto-owner-excl","--udp-connect"}
+    };
+    for (unsigned placement=0;placement<sizeof placements/sizeof placements[0];++placement)
+        for (unsigned order=0;order<2;++order) {
+            nc_test_linux_reset();
+            char *args[16]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+                "--router-gateway","172.31.32.1"};int n=8;
+            if (!order) {args[n++]="--diag-idle-burner";args[n++]="0";}
+            for (unsigned j=0;j<4 && placements[placement][j];++j)
+                args[n++]=(char *)placements[placement][j];
+            if (order) {args[n++]="--diag-idle-burner";args[n++]="63";}
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+            config_diagnostic(args,n,NC_INVALID,"diag_idle_burner","diagnostic_unavailable",NULL);
+            NC_ASSERT(!nc_test_journal_count);
+#else
+            err=tmpfile();NC_ASSERT(err);
+            NC_ASSERT(!nc_test_cli_plan(n,args,err,&plan) && !fclose(err));
+            NC_ASSERT(plan.diag_idle_burner && plan.diag_idle_burner_cpu==(order ? 63u : 0u));
+            NC_ASSERT(!nc_test_journal_count);
+            nc_test_config_input(nc_test_ini_awg31);execute(args,n,0);
+            NC_ASSERT(nc_test_calls("open")==1 && !nc_test_affinity_snapshot(NULL,0));
+            NC_ASSERT(!nc_test_calls("pthread_create") && !nc_test_sched_snapshot(NULL,0));
+#endif
+        }
+}
+static void diag_idle_burner_cli_rejects_invalid_missing_and_repeated_values(void) {
+    const char *bad[]={"","64","65","9999999999999999999999","00","01","063",
+        "-1","+1","1x"," 1","1 ","1\n","1\t","0,1","CPU=1"};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0]+1;++i) {
+        nc_test_linux_reset();
+        bool missing=i==sizeof bad/sizeof bad[0];
+        char *args[]={"nc","--config","synthetic","--diag-idle-burner",missing ? NULL : (char *)bad[i]};
+        config_diagnostic(args,missing ? 4 : 5,NC_INVALID,"diag_idle_burner",missing ? "required" : "range",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    for (unsigned cpu=0;cpu<2;++cpu) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--diag-idle-burner",cpu ? "63" : "0",
+            "--diag-idle-burner","1"};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"diag_idle_burner","duplicate",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void diag_idle_burner_cli_requires_affinity_and_rejects_probe(void) {
+    nc_test_linux_reset();
+    char *missing[]={"nc","--config","synthetic","--diag-idle-burner","1"};
+    config_diagnostic(missing,sizeof missing/sizeof missing[0],NC_INVALID,"diag_idle_burner","affinity_required",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic",order ? "--check-connect" : "--diag-idle-burner",
+            order ? "--diag-idle-burner" : "0",order ? "0" : "--check-connect"};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"check_connect","incompatible_option",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
 static void udp_connect_cli_accepts_supported_readers_and_writers(void) {
     const char *tails[][10]={
         {"--udp-connect"},
@@ -961,13 +1692,14 @@ static void udp_connect_cli_accepts_supported_readers_and_writers(void) {
 }
 static void cpu_affinity_auto_cli_accepts_all_supported_writer_modes(void) {
     const char *modes[]={NULL,"inline","thread","udp-thread","udp-hybrid","udp-adaptive"};
-    for (unsigned i=0;i<sizeof modes/sizeof modes[0];++i) {
+    const char *selectors[]={"auto","auto-pack"};
+    for (unsigned selector=0;selector<2;++selector) for (unsigned i=0;i<sizeof modes/sizeof modes[0];++i) {
 #if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
         if (i>=2) continue;
 #endif
         nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
         char *args[16]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
-            "--router-gateway","172.31.32.1","--cpu-affinity","auto","--udp-connect",
+            "--router-gateway","172.31.32.1","--cpu-affinity",(char *)selectors[selector],"--udp-connect",
             "--udp-rx-reader","inline","--tun-writer",(char *)modes[i]};
         execute(args,i ? 15 : 13,0);
         NC_ASSERT(nc_test_calls("open")==1 && !nc_test_calls("connect") && nc_test_affinity_snapshot(NULL,0)==0);
@@ -977,6 +1709,56 @@ static void cpu_affinity_auto_cli_accepts_all_supported_writer_modes(void) {
     char *args[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
         "--router-gateway","172.31.32.1","--udp-connect","--cpu-affinity","auto"};
     execute(args,sizeof args/sizeof args[0],0);
+}
+static void cpu_affinity_pack_cli_accepts_nice_and_inline_sender_tuning(void) {
+    for (unsigned writers=0;writers<=2;++writers) {
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        continue;
+#elif defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG)
+        if (writers==2) continue;
+#endif
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        char *args[36]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1","--cpu-affinity","auto-pack","--udp-connect",
+            "--udp-sender","thread","--udp-sender-inline","8","--udp-syscall","cheap",
+            "--thread-nice","owner=5","--thread-nice","sender=5"};int n=21;
+        if (writers) {
+            args[n++]="--tun-writer";args[n++]="thread";
+            args[n++]="--thread-nice";args[n++]="writer=5";
+        }
+        if (writers==2) {
+            args[n++]="--tun-writers";args[n++]="2";
+            args[n++]="--thread-nice";args[n++]="writer2=5";
+        }
+        execute(args,n,0);NC_ASSERT(nc_test_calls("open")==1 && !nc_test_affinity_snapshot(NULL,0));
+    }
+}
+static void cpu_affinity_pack_cli_rejects_conflicts_and_malformed_before_config(void) {
+    const char *bad[][12]={
+        {"--cpu-affinity","auto-pack"},
+        {"--cpu-affinity","auto-pack","--udp-connect","--udp-rx-reader","thread"},
+        {"--udp-rx-reader","thread","--udp-connect","--cpu-affinity","auto-pack"},
+        {"--cpu-affinity","auto-pack,owner=1","--udp-connect"},
+        {"--cpu-affinity","owner=1,auto-pack","--udp-connect"},
+        {"--cpu-affinity","auto-pack,writer=1","--udp-connect"},
+        {"--cpu-affinity","auto-pack,rx=1","--udp-connect"},
+        {"--cpu-affinity","AUTO-PACK","--udp-connect"},
+        {"--cpu-affinity","auto-pack ","--udp-connect"},
+        {"--cpu-affinity"," auto-pack","--udp-connect"},
+        {"--cpu-affinity","auto-pack","--cpu-affinity","auto-pack","--udp-connect"},
+        {"--cpu-affinity","auto-pack","--cpu-affinity","auto","--udp-connect"},
+        {"--cpu-affinity","auto","--cpu-affinity","auto-pack","--udp-connect"},
+        {"--cpu-affinity","auto-pack","--cpu-affinity","owner=1","--udp-connect"},
+        {"--cpu-affinity","owner=1","--cpu-affinity","auto-pack","--udp-connect"},
+        {"--cpu-affinity","auto-pack","--cpu-sender","2","--udp-connect","--udp-sender","thread"},
+        {"--cpu-sender","2","--cpu-affinity","auto-pack","--udp-connect","--udp-sender","thread"},
+        {"--cpu-affinity","auto-pack","--udp-connect","--tun-writer","udp-packet8"}
+    };
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[16]={"nc","--config","synthetic"};int n=3;
+        for (unsigned j=0;j<12 && bad[i][j];++j) args[n++]=(char *)bad[i][j];
+        execute(args,n,2);NC_ASSERT(!nc_test_journal_count && !nc_test_affinity_snapshot(NULL,0));
+    }
 }
 static void connected_auto_cli_rejects_malformed_or_incompatible_before_config(void) {
     const char *bad[][10]={
@@ -1002,6 +1784,73 @@ static void connected_auto_cli_rejects_malformed_or_incompatible_before_config(v
         nc_test_linux_reset();char *args[16]={"nc","--config","synthetic"};int n=3;
         for (unsigned j=0;j<10 && bad[i][j];++j) args[n++]=(char *)bad[i][j];
         execute(args,n,2);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count &&
+                  nc_test_affinity_snapshot(NULL,0)==0);
+    }
+}
+static void cpu_affinity_owner_cli_accepts_writer_modes_and_tuning(void) {
+    const char *selectors[]={"auto-owner","auto-owner-excl"};
+    const char *modes[]={NULL,"inline","thread","udp-thread","udp-hybrid","udp-adaptive"};
+    for (unsigned selector=0;selector<2;++selector) {
+        for (unsigned mode=0;mode<sizeof modes/sizeof modes[0];++mode) {
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+            if (mode>=2) continue;
+#endif
+            nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+            char *args[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+                "--router-gateway","172.31.32.1","--cpu-affinity",(char *)selectors[selector],
+                "--udp-connect","--udp-rx-reader","inline","--thread-nice","owner=5",
+                "--tun-writer",(char *)modes[mode]};
+            execute(args,mode ? 17 : 15,0);
+            NC_ASSERT(nc_test_calls("open")==1 && !nc_test_calls("connect") &&
+                      nc_test_affinity_snapshot(NULL,0)==0);
+        }
+        /* Both selectors also admit a pair of writers, nice values for every
+         * live role, and the owner's inline send allowance. */
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        char *args[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1","--tun-writer","thread","--tun-writers","2",
+            "--udp-sender","thread","--udp-sender-inline","2","--udp-connect","--udp-syscall","cheap",
+            "--thread-nice","owner=5,writer=5,writer2=5,sender=5","--cpu-affinity",(char *)selectors[selector]};
+#if defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG) || defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        execute(args,sizeof args/sizeof args[0],2);NC_ASSERT(!nc_test_calls("open"));
+#else
+        execute(args,sizeof args/sizeof args[0],0);NC_ASSERT(nc_test_calls("open")==1);
+#endif
+        NC_ASSERT(!nc_test_calls("connect") && nc_test_affinity_snapshot(NULL,0)==0);
+    }
+}
+static void cpu_affinity_owner_cli_rejects_conflicts_before_config(void) {
+    const char *selectors[]={"auto-owner","auto-owner-excl"};
+    const char *bad[][12]={
+        {"--cpu-affinity","SELECTOR"},
+        {"--cpu-affinity","SELECTOR","--udp-connect","--udp-rx-reader","thread"},
+        {"--udp-rx-reader","thread","--udp-connect","--cpu-affinity","SELECTOR"},
+        {"--cpu-affinity","SELECTOR","--cpu-affinity","SELECTOR","--udp-connect"},
+        {"--cpu-affinity","SELECTOR","--cpu-affinity","auto","--udp-connect"},
+        {"--cpu-affinity","auto","--cpu-affinity","SELECTOR","--udp-connect"},
+        {"--cpu-affinity","SELECTOR","--cpu-affinity","owner=1","--udp-connect"},
+        {"--cpu-affinity","owner=1","--cpu-affinity","SELECTOR","--udp-connect"},
+        {"--cpu-affinity","SELECTOR","--cpu-sender","2","--udp-connect","--udp-sender","thread"},
+        {"--cpu-sender","2","--cpu-affinity","SELECTOR","--udp-connect","--udp-sender","thread"},
+        {"--cpu-affinity","SELECTOR","--udp-connect","--tun-writer","udp-packet8"}
+    };
+    for (unsigned selector=0;selector<2;++selector) for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[16]={"nc","--config","synthetic"};int n=3;
+        for (unsigned j=0;j<12 && bad[i][j];++j)
+            args[n++]=(char *)(!strcmp(bad[i][j],"SELECTOR") ? selectors[selector] : bad[i][j]);
+        execute(args,n,2);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count &&
+                  nc_test_affinity_snapshot(NULL,0)==0);
+    }
+    const char *malformed[]={"auto-owner,owner=1","owner=1,auto-owner","auto-owner,writer=1",
+        "auto-owner,writer2=1","auto-owner,sender=1","auto-owner,rx=1","AUTO-OWNER","auto-owner "," auto-owner",
+        "auto-owner-excl,owner=1","owner=1,auto-owner-excl","auto-owner-excl,writer=1",
+        "auto-owner-excl,writer2=1","auto-owner-excl,sender=1","auto-owner-excl,rx=1",
+        "AUTO-OWNER-EXCL","auto-owner-excl "," auto-owner-excl","auto-owner-excl-extra"};
+    for (unsigned i=0;i<sizeof malformed/sizeof malformed[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--cpu-affinity",(char *)malformed[i],"--udp-connect"};
+        execute(args,sizeof args/sizeof args[0],2);
         NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count &&
                   nc_test_affinity_snapshot(NULL,0)==0);
     }
@@ -1079,7 +1928,9 @@ static void udp_sender_cli_accepts_explicit_modes_gso_and_cpu_selectors(void) {
         {"--udp-sender","thread","--cpu-affinity","owner=0,sender=63"},
         {"--cpu-sender","2","--udp-sender","thread","--cpu-affinity","owner=0"},
         {"--cpu-affinity","owner=0","--cpu-sender","1","--udp-sender","thread"},
-        {"--tun-writer","udp-thread","--cpu-affinity","owner=0,writer=1,sender=2","--udp-sender","thread"}
+        {"--tun-writer","udp-thread","--cpu-affinity","owner=0,writer=1,sender=2","--udp-sender","thread"},
+        {"--udp-sender","thread","--udp-rx-reader","thread"},
+        {"--udp-rx-reader","thread","--udp-sender","thread"}
     };
     for (unsigned i=0;i<sizeof tails/sizeof tails[0];++i) {
         nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
@@ -1095,6 +1946,72 @@ static void udp_sender_cli_accepts_explicit_modes_gso_and_cpu_selectors(void) {
         NC_ASSERT(nc_test_affinity_snapshot(NULL,0)==0);
     }
 }
+static void udp_sender_inline_cli_accepts_range_and_any_flag_order(void) {
+    const char *values[]={"0","1","2","3","4","5","6","7","8","00","08"};
+    for (unsigned value=0;value<sizeof values/sizeof values[0];++value)
+        for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        char *args[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1",
+            order ? "--udp-sender" : "--udp-sender-inline",order ? "thread" : (char *)values[value],
+            "--udp-connect","--udp-syscall","cheap",
+            order ? "--udp-sender-inline" : "--udp-sender",order ? (char *)values[value] : "thread"};
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        execute(args,sizeof args/sizeof args[0],2);NC_ASSERT(!nc_test_calls("open"));
+#else
+        execute(args,sizeof args/sizeof args[0],0);NC_ASSERT(nc_test_calls("open")==1);
+#endif
+    }
+}
+static void udp_sender_inline_cli_rejects_malformed_before_config(void) {
+    const char *values[]={"","9","10","4294967296","99999999999999999999999999",
+        "-1","+1","1 "," 1","1x","1.0","0x1","1\n"};
+    for (unsigned i=0;i<sizeof values/sizeof values[0];++i) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--udp-sender","thread","--udp-connect",
+            "--udp-syscall","cheap","--udp-sender-inline",(char *)values[i]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"udp_sender_inline","range",values[i]);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+    nc_test_linux_reset();
+    char *missing[]={"nc","--config","synthetic","--udp-sender-inline"};
+    config_diagnostic(missing,sizeof missing/sizeof missing[0],NC_INVALID,"udp_sender_inline","required",NULL);
+    NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    nc_test_linux_reset();
+    char *equals[]={"nc","--config","synthetic","--udp-sender-inline=2"};
+    execute(equals,sizeof equals/sizeof equals[0],2);
+    NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    const char *duplicates[][2]={{"0","0"},{"0","8"},{"2","2"},{"8","1"}};
+    for (unsigned i=0;i<sizeof duplicates/sizeof duplicates[0];++i) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--udp-sender","thread","--udp-connect",
+            "--udp-syscall","cheap","--udp-sender-inline",(char *)duplicates[i][0],
+            "--udp-sender-inline",(char *)duplicates[i][1]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"udp_sender_inline","duplicate",NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+}
+static void udp_sender_inline_cli_requires_all_dependencies_even_for_zero(void) {
+    const char *values[]={"0","2","8"};
+    for (unsigned value=0;value<sizeof values/sizeof values[0];++value)
+        for (unsigned mask=0;mask<7;++mask) {
+        nc_test_linux_reset();char *args[12]={"nc","--config","synthetic",
+            "--udp-sender-inline",(char *)values[value]};int n=5;
+        if (mask&1) {args[n++]="--udp-sender";args[n++]="thread";}
+        if (mask&2) args[n++]="--udp-connect";
+        if (mask&4) {args[n++]="--udp-syscall";args[n++]="cheap";}
+        config_diagnostic(args,n,NC_INVALID,"udp_sender_inline","requires_sender_thread_connected_cheap",NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+    const char *bad[][5]={{"--udp-sender","inline","--udp-connect","--udp-syscall","cheap"},
+        {"--udp-sender","thread","--udp-connect","--udp-syscall","default"}};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[10]={"nc","--config","synthetic","--udp-sender-inline","0"};
+        for (unsigned j=0;j<5;++j) args[5+j]=(char *)bad[i][j];
+        config_diagnostic(args,10,NC_INVALID,"udp_sender_inline","requires_sender_thread_connected_cheap",NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+}
 static void udp_sender_cli_rejects_invalid_flags_before_config_io(void) {
     const char *bad[][12]={
         {"--udp-sender"},{"--udp-sender",""},{"--udp-sender","THREAD"},{"--udp-sender","thread "},
@@ -1106,8 +2023,6 @@ static void udp_sender_cli_rejects_invalid_flags_before_config_io(void) {
         {"--udp-sender","thread","--udp-gso","on","--udp-gso","on"},
         {"--udp-sender","thread","--tun-writer","udp-packet8"},
         {"--tun-writer","udp-packet8","--udp-sender","thread"},
-        {"--udp-sender","thread","--udp-rx-reader","thread"},
-        {"--udp-rx-reader","thread","--udp-sender","thread"},
         {"--udp-sender","thread","--udp-flow-audit","10.22.33.44:5060"},
         {"--udp-flow-audit","10.22.33.44:5060","--udp-sender","thread"},
         {"--udp-sender","thread","--tun-writer","udp-thread","--matched-window",
@@ -1132,6 +2047,36 @@ static void udp_sender_cli_rejects_invalid_flags_before_config_io(void) {
         NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
     }
 }
+static void udp_rx_ring_cli_bounds_and_dependencies(void) {
+    const char *values[]={"256","512","1024","2048","4096"};
+    for (unsigned i=0;i<sizeof values/sizeof values[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--udp-connect","--udp-syscall","cheap","--udp-rx-ring",(char *)values[i]};
+        char *message=NULL;size_t length=0;FILE *err=open_memstream(&message,&length);NC_ASSERT(err);
+        nc_netplan p;NC_ASSERT(nc_test_cli_plan(8,args,err,&p)==0 && p.udp_rx_ring_frames==(256u<<i));
+        NC_ASSERT(!fclose(err) && !length && !nc_test_journal_count);free(message);
+    }
+    const char *bad[][10]={
+        {"--udp-rx-ring"},{"--udp-rx-ring",""},{"--udp-rx-ring","0"},{"--udp-rx-ring","128"},
+        {"--udp-rx-ring","257"},{"--udp-rx-ring","8192"},{"--udp-rx-ring","-256"},
+        {"--udp-rx-ring","+256"},{"--udp-rx-ring","0256"},{"--udp-rx-ring","256x"},
+        {"--udp-rx-ring","256","--udp-rx-ring","256"},
+        {"--udp-rx-ring","256"},
+        {"--udp-connect","--udp-rx-ring","256"},
+        {"--udp-syscall","cheap","--udp-rx-ring","256"},
+        {"--udp-connect","--udp-syscall","cheap","--udp-rx-reader","thread","--udp-rx-ring","256"},
+        {"--udp-connect","--udp-syscall","cheap","--tun-writer","udp-packet8","--udp-rx-ring","256"},
+        {"--udp-connect","--udp-syscall","mmsg","--udp-rx-ring","256"}
+    };
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[16]={"nc","--config","synthetic"};int n=3;
+        for (unsigned j=0;j<10 && bad[i][j];++j)args[n++]=(char *)bad[i][j];
+        char *message=NULL;size_t length=0;FILE *err=open_memstream(&message,&length);NC_ASSERT(err);
+        nc_netplan p;NC_ASSERT(nc_test_cli_plan(n,args,err,&p)==2);NC_ASSERT(!fclose(err));
+        const char *reason=i==0 ? "reason=required" : i<10 ? "reason=range" : i==10 ? "reason=duplicate" :
+            "reason=requires_connected_cheap_inline_without_packet8";
+        NC_ASSERT(strstr(message,"field=udp_rx_ring") && strstr(message,reason) && !nc_test_journal_count);free(message);
+    }
+}
 static void cheap_syscall_and_clock_cli_validate_before_config(void) {
     const char *bad[][10]={
         {"--udp-syscall"}, {"--udp-syscall",""}, {"--udp-syscall","Cheap"},
@@ -1140,8 +2085,10 @@ static void cheap_syscall_and_clock_cli_validate_before_config(void) {
         {"--udp-syscall","default","--udp-syscall","cheap","--udp-connect"},
         {"--udp-connect","--udp-syscall","cheap","--udp-syscall","default"},
         {"--udp-syscall","cheap"},
-        {"--udp-syscall","cheap","--udp-connect","--udp-rx-reader","thread"},
-        {"--udp-rx-reader","thread","--udp-connect","--udp-syscall","cheap"},
+        {"--udp-syscall","mmsg"},
+        {"--udp-syscall","mmsg","--udp-connect","--udp-rx-layout","split2k"},
+        {"--udp-syscall","mmsg","--udp-connect","--tun-writer","udp-packet8"},
+        {"--udp-syscall","mmsg","--udp-connect","--udp-flow-audit","10.10.31.1:5201"},
         {"--udp-syscall","cheap","--udp-connect","--udp-rx-layout","split2k"},
         {"--udp-rx-layout","split2k","--udp-connect","--udp-syscall","cheap"},
         {"--udp-syscall","cheap","--udp-connect","--tun-writer","udp-packet8"},
@@ -1152,7 +2099,7 @@ static void cheap_syscall_and_clock_cli_validate_before_config(void) {
         {"--clock-source","vdso"}, {"--clock-source","syscall "},
         {"--clock-source","syscall","--clock-source","syscall"},
         {"--clock-source","syscall","--clock-source","counter"},
-#ifdef __arm__
+#if defined(__arm__) || defined(__aarch64__)
         {"--clock-source","counter","--clock-source","counter"},
         {"--clock-source","counter","--clock-source","syscall"},
 #endif
@@ -1163,7 +2110,7 @@ static void cheap_syscall_and_clock_cli_validate_before_config(void) {
         execute(args,n,2);
         NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
     }
-#ifndef __arm__
+#if !defined(__arm__) && !defined(__aarch64__)
     nc_test_linux_reset();
     char *args[]={"nc","--config","synthetic","--clock-source","counter"};
     char *out=NULL,*err=NULL;size_t olen=0,elen=0;
@@ -1185,7 +2132,11 @@ static void cheap_syscall_and_clock_cli_accept_modes_and_sender_combination(void
         {"--udp-syscall","cheap","--tun-writer","thread","--udp-sender","thread","--udp-gso","on",
          "--udp-service-diag","off","--loop-wait","epoll","--udp-connect","--cpu-affinity","auto",
          "--clock-source","syscall"},
-#ifdef __arm__
+        {"--udp-syscall","cheap","--udp-connect","--udp-rx-reader","thread"},
+        {"--udp-rx-reader","thread","--udp-connect","--udp-syscall","cheap"},
+        {"--udp-connect","--udp-syscall","mmsg"},
+        {"--udp-syscall","mmsg","--udp-connect","--udp-rx-reader","thread"},
+#if defined(__arm__) || defined(__aarch64__)
         {"--clock-source","counter"},
 #endif
     };
@@ -1214,7 +2165,7 @@ static void cheap_syscall_final_diag_preserves_numeric_format(void) {
         NC_ASSERT(fflush(stderr)==0 && fflush(capture)==0 && dup2(fileno(saved),STDERR_FILENO)>=0 && fclose(saved)==0);
         char log[65536];rewind(capture);size_t n=fread(log,1,sizeof log-1,capture);log[n]=0;
         NC_ASSERT(!ferror(capture) && feof(capture) && fclose(capture)==0 && fclose(out)==0 && result==0);
-        const char *diag=strstr(log,"io_diag io_drops=");NC_ASSERT(diag);
+        const char *diag=strstr(log,"io_diag udp_gso_enabled=");NC_ASSERT(diag); /* third summary row */
         const char *fields=strstr(diag,cheap ? " udp_syscall_cheap=1 clock_counter=0 clock_counter_hz=0 clock_counter_fallbacks=0" :
             " udp_syscall_cheap=0 clock_counter=0 clock_counter_hz=0 clock_counter_fallbacks=0");
         NC_ASSERT(fields && fields<strchr(diag,'\n') && !strstr(fields+1," udp_syscall_cheap="));
@@ -1231,6 +2182,678 @@ static void udp_sender_manual_affinity_requires_explicit_sender_cpu(void) {
 #else
     NC_ASSERT(nc_test_calls("open")==1);
 #endif
+}
+static void tun_writer_path_cli_defaults_and_explicit_tun(void) {
+    for (unsigned explicit=0;explicit<2;++explicit) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--tun-writer-path","tun"};
+        nc_netplan p={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+        NC_ASSERT(nc_test_cli_plan(explicit ? 5 : 3,args,e,&p)==0);
+        NC_ASSERT(!fclose(e) && !len && !nc_test_journal_count);
+        NC_ASSERT(p.tun_writer_path==NC_TUN_WRITER_PATH_TUN && p.tun_writer_mode==NC_TUN_WRITER_INLINE);
+        free(err);
+    }
+}
+static void tun_writer_gso_tcp_cli_accepts_values_and_orders(void) {
+    const char *values[]={"4","8","16"};const unsigned expected[]={4,8,16};
+    for (unsigned value=0;value<3;++value) for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic",
+            order ? "--tun-writer" : "--tun-writer-gso-tcp",order ? "thread" : (char *)values[value],
+            "--tun-writer-path","packet",
+            order ? "--tun-writer-gso-tcp" : "--tun-writer",order ? (char *)values[value] : "thread"};
+        nc_netplan p={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+        NC_ASSERT(nc_test_cli_plan(9,args,e,&p)==0);
+        NC_ASSERT(!fclose(e) && !len && !nc_test_journal_count);free(err);
+        NC_ASSERT(p.tun_writer_gso_tcp==expected[value] && p.tun_writer_path==NC_TUN_WRITER_PATH_PACKET &&
+            p.tun_writer_mode==NC_TUN_WRITER_THREAD && !p.tun_writer_gso_psh);
+    }
+}
+static void tun_writer_gso_psh_cli_accepts_values_and_orders(void) {
+    const char *values[]={"4","8","16"};const unsigned expected[]={4,8,16};
+    for (unsigned value=0;value<3;++value) for (unsigned order=0;order<2;++order)
+        for (unsigned flows=0;flows<2;++flows) {
+        nc_test_linux_reset();char *args[13]={"nc","--config","synthetic"};int n=3;
+        if (!order) args[n++]="--tun-writer-gso-psh";
+        args[n++]="--tun-writer-gso-tcp";args[n++]=(char *)values[value];
+        args[n++]="--tun-writer";args[n++]="thread";
+        args[n++]="--tun-writer-path";args[n++]="packet";
+        if (flows) {args[n++]="--tun-writer-gso-flows";args[n++]="4";}
+        if (order) args[n++]="--tun-writer-gso-psh";
+        nc_netplan p={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+        NC_ASSERT(!nc_test_cli_plan(n,args,e,&p) && !fclose(e) && !len && !nc_test_journal_count);free(err);
+        NC_ASSERT(p.tun_writer_gso_psh && p.tun_writer_gso_tcp==expected[value] &&
+            p.tun_writer_mode==NC_TUN_WRITER_THREAD && p.tun_writer_path==NC_TUN_WRITER_PATH_PACKET &&
+            p.tun_writer_gso_flows==(flows ? 4u : 0u));
+    }
+}
+static void tun_writer_gso_psh_cli_rejects_before_config(void) {
+    nc_test_linux_reset();char *dependency[]={"nc","--config","synthetic","--tun-writer-gso-psh"};
+    config_diagnostic(dependency,4,NC_INVALID,"tun_writer_gso_psh","gso_tcp_required",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    nc_test_linux_reset();char *duplicate[]={"nc","--config","synthetic","--tun-writer-gso-psh","--tun-writer-gso-psh"};
+    config_diagnostic(duplicate,5,NC_INVALID,"tun_writer_gso_psh","duplicate",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    nc_test_linux_reset();char *value[]={"nc","--config","synthetic","--tun-writer-gso-psh","1"};
+    config_diagnostic(value,5,NC_INVALID,"argv","option",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    nc_test_linux_reset();char *equals[]={"nc","--config","synthetic","--tun-writer-gso-psh=1"};
+    config_diagnostic(equals,4,NC_INVALID,"argv","option",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+}
+static void tun_writer_gso_psh_netplan_requires_tcp_before_io(void) {
+    nc_settings s;nc_test_settings(&s);
+    nc_netplan p={.tun_routes={{4,{10,10,31,1},32}},.route_count=1,
+        .router_gateway4={4,{172,31,32,1}},.tun_writer_mode=NC_TUN_WRITER_THREAD,
+        .tun_writer_path=NC_TUN_WRITER_PATH_PACKET};
+    NC_ASSERT(!p.tun_writer_gso_psh);
+    p.tun_writer_gso_psh=true;nc_test_linux_reset();nc_linux *io=NULL;
+    NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID && nc_linux_open(&s,&p,&io)==NC_INVALID);
+    NC_ASSERT(!io && !nc_test_journal_count);
+    p.tun_writer_gso_tcp=8;
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+    NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+#else
+    NC_ASSERT(nc_netplan_validate(&s,&p)==NC_OK);
+#endif
+}
+static void tun_writer_gso_options_cli_values_and_dependencies(void) {
+    const char *options[]={"--tun-writer-gso-flows","--tun-writer-gso-busy"};
+    const char *fields[]={"tun_writer_gso_flows","tun_writer_gso_busy"};
+    for (unsigned option=0;option<2;++option) {
+        const char *bad[]={"","0","-1","+1","01","100","9 ","x"};
+        for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+            nc_test_linux_reset();char *args[]={"nc","--config","synthetic",(char *)options[option],(char *)bad[i]};
+            config_diagnostic(args,5,NC_INVALID,fields[option],"range",NULL);
+        }
+        nc_test_linux_reset();char *missing[]={"nc","--config","synthetic",(char *)options[option]};
+        config_diagnostic(missing,4,NC_INVALID,fields[option],"required",NULL);
+        nc_test_linux_reset();char *duplicate[]={"nc","--config","synthetic",(char *)options[option],"1",(char *)options[option],"1"};
+        config_diagnostic(duplicate,7,NC_INVALID,fields[option],"duplicate",NULL);
+        nc_test_linux_reset();char *dependency[]={"nc","--config","synthetic",(char *)options[option],"1"};
+        config_diagnostic(dependency,5,NC_INVALID,fields[option],"gso_tcp_required",NULL);
+    }
+    nc_test_linux_reset();char *no_clock[]={"nc","--config","synthetic","--tun-writer","thread",
+        "--tun-writer-path","packet","--tun-writer-gso-tcp","8","--tun-writer-gso-busy","60"};
+    config_diagnostic(no_clock,11,NC_INVALID,"tun_writer_gso_busy","counter_required",NULL);
+    nc_test_linux_reset();char *no_path[]={"nc","--config","synthetic","--tun-packet-nohook"};
+    config_diagnostic(no_path,4,NC_INVALID,"tun_packet_nohook","packet_required",NULL);
+    nc_test_linux_reset();char *repeat[]={"nc","--config","synthetic","--tun-packet-nohook","--tun-packet-nohook"};
+    config_diagnostic(repeat,5,NC_INVALID,"tun_packet_nohook","duplicate",NULL);
+    for (unsigned flows=1;flows<=8;++flows) for (unsigned reverse=0;reverse<2;++reverse) {
+        char count[2]={(char)('0'+flows),0};
+        char *args[]={"nc","--config","synthetic","--tun-writer","thread","--tun-writer-path","packet",
+            reverse ? "--tun-writer-gso-flows" : "--tun-writer-gso-tcp",reverse ? count : "8",
+            reverse ? "--tun-writer-gso-tcp" : "--tun-writer-gso-flows",reverse ? "8" : count,
+            "--tun-packet-nohook","--clock-source","counter","--tun-writer-gso-busy",flows==1 ? "1" : "99"};
+        nc_test_linux_reset();nc_netplan plan={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+#if defined(__arm__) || defined(__aarch64__)
+        const int argc=16;
+#else
+        const int argc=12;
+#endif
+        NC_ASSERT(!nc_test_cli_plan(argc,args,e,&plan) && !fclose(e) && !len && !nc_test_journal_count);free(err);
+        NC_ASSERT(plan.tun_writer_gso_flows==flows && plan.tun_writer_gso_tcp==8 && plan.tun_packet_nohook);
+#if defined(__arm__) || defined(__aarch64__)
+        NC_ASSERT(plan.tun_writer_gso_busy==(flows==1 ? 1u : 99u) && plan.clock_counter);
+#else
+        NC_ASSERT(!plan.tun_writer_gso_busy && !plan.clock_counter);
+        config_diagnostic(args,16,NC_INVALID,"clock_source","unsupported",NULL);
+#endif
+    }
+    nc_test_linux_reset();char *nine[]={"nc","--config","synthetic","--tun-writer-gso-flows","9"};
+    config_diagnostic(nine,5,NC_INVALID,"tun_writer_gso_flows","range",NULL);
+    nc_test_linux_reset();char *plain[]={"nc","--config","synthetic","--tun-writer","thread","--tun-writer-path","packet","--tun-packet-nohook"};
+    nc_netplan plan={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+    NC_ASSERT(!nc_test_cli_plan(8,plain,e,&plan) && !fclose(e) && !len && plan.tun_packet_nohook && !plan.tun_writer_gso_tcp && !plan.tun_writer_tx_ring);free(err);
+    nc_test_linux_reset();char *txr_no_path[]={"nc","--config","synthetic","--tun-writer-tx-ring"};
+    config_diagnostic(txr_no_path,4,NC_INVALID,"tun_writer_tx_ring","packet_required",NULL);
+    nc_test_linux_reset();char *txr_repeat[]={"nc","--config","synthetic","--tun-writer-tx-ring","--tun-writer-tx-ring"};
+    config_diagnostic(txr_repeat,5,NC_INVALID,"tun_writer_tx_ring","duplicate",NULL);
+    nc_test_linux_reset();char *txr_ok[]={"nc","--config","synthetic","--tun-writer","thread","--tun-writer-path","packet","--tun-writer-tx-ring"};
+    plan=(nc_netplan){0};err=NULL;len=0;e=open_memstream(&err,&len);NC_ASSERT(e);
+    NC_ASSERT(!nc_test_cli_plan(8,txr_ok,e,&plan) && !fclose(e) && !len && plan.tun_writer_tx_ring && plan.tun_writer_path==NC_TUN_WRITER_PATH_PACKET);free(err);
+    nc_test_linux_reset();char *rxgso_dup[]={"nc","--config","synthetic","--tun-rx-gso","--tun-rx-gso"};
+    config_diagnostic(rxgso_dup,5,NC_INVALID,"tun_rx_gso","duplicate",NULL);
+    nc_test_linux_reset();char *rxgso_off[]={"nc","--config","synthetic","--tun-writer","udp-thread","--tun-offload","tcp","--tun-rx-gso"};
+    config_diagnostic(rxgso_off,8,NC_INVALID,"tun_rx_gso","incompatible_offload",NULL);
+    nc_test_linux_reset();char *rxgso_p8[]={"nc","--config","synthetic","--tun-writer","udp-packet8","--tun-rx-gso"};
+    config_diagnostic(rxgso_p8,6,NC_INVALID,"tun_rx_gso","incompatible_writer",NULL);
+    nc_test_linux_reset();char *rxgso_ok[]={"nc","--config","synthetic","--tun-writer","thread","--tun-writer-path","packet","--tun-writer-tx-ring","--tun-rx-gso"};
+    plan=(nc_netplan){0};err=NULL;len=0;e=open_memstream(&err,&len);NC_ASSERT(e);
+    NC_ASSERT(!nc_test_cli_plan(9,rxgso_ok,e,&plan) && !fclose(e) && !len && plan.tun_rx_gso && plan.tun_writer_tx_ring);free(err);
+}
+static void tun_writer_gso_drop_cli_values_defaults_and_dependencies(void) {
+    const char *values[]={"50","300","1000","5000"};
+    const unsigned expected[]={50,300,1000,5000};
+    for (unsigned value=0;value<4;++value) for (unsigned reverse=0;reverse<2;++reverse) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--tun-writer","thread","--tun-writer-path","packet",
+            reverse ? "--tun-writer-gso-drop-ms" : "--tun-writer-gso-tcp",reverse ? (char *)values[value] : "8",
+            reverse ? "--tun-writer-gso-tcp" : "--tun-writer-gso-drop-ms",reverse ? "8" : (char *)values[value]};
+        nc_netplan plan={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+        NC_ASSERT(!nc_test_cli_plan(11,args,e,&plan) && !fclose(e) && !len && !nc_test_journal_count);
+        NC_ASSERT(plan.tun_writer_gso_drop_ms==expected[value] && plan.tun_writer_gso_tcp==8 &&
+            !plan.tun_writer_gso_busy && !plan.clock_counter);free(err);
+    }
+    nc_test_linux_reset();char *plain[]={"nc","--config","synthetic","--tun-writer","thread",
+        "--tun-writer-path","packet","--tun-writer-gso-tcp","8"};
+    nc_netplan plan={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+    NC_ASSERT(!nc_test_cli_plan(9,plain,e,&plan) && !fclose(e) && !len && !plan.tun_writer_gso_drop_ms);
+    NC_ASSERT(!nc_test_journal_count);free(err);
+    const char *bad[]={"","0","49","5001","-50","+50","050","50 ","x","4294967296","99999999999999999999"};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--tun-writer-gso-drop-ms",(char *)bad[i]};
+        config_diagnostic(args,5,NC_INVALID,"tun_writer_gso_drop_ms","range",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    nc_test_linux_reset();char *missing[]={"nc","--config","synthetic","--tun-writer-gso-drop-ms"};
+    config_diagnostic(missing,4,NC_INVALID,"tun_writer_gso_drop_ms","required",NULL);
+    nc_test_linux_reset();char *duplicate[]={"nc","--config","synthetic","--tun-writer-gso-drop-ms","50",
+        "--tun-writer-gso-drop-ms","300"};
+    config_diagnostic(duplicate,7,NC_INVALID,"tun_writer_gso_drop_ms","duplicate",NULL);
+    nc_test_linux_reset();char *dependency[]={"nc","--config","synthetic","--tun-writer-gso-drop-ms","300"};
+    config_diagnostic(dependency,5,NC_INVALID,"tun_writer_gso_drop_ms","gso_tcp_required",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+#if defined(__arm__) || defined(__aarch64__)
+    nc_test_linux_reset();char *both[]={"nc","--config","synthetic","--tun-writer","thread",
+        "--tun-writer-path","packet","--tun-writer-gso-tcp","8","--tun-writer-gso-busy","50",
+        "--clock-source","counter","--tun-writer-gso-drop-ms","300"};
+    err=NULL;len=0;e=open_memstream(&err,&len);NC_ASSERT(e);
+    NC_ASSERT(!nc_test_cli_plan(15,both,e,&plan) && !fclose(e) && !len && !nc_test_journal_count);
+    NC_ASSERT(plan.tun_writer_gso_drop_ms==300 && plan.tun_writer_gso_busy==50 && plan.clock_counter);free(err);
+#endif
+}
+static void tun_writer_gso_tcp_cli_rejects_before_config(void) {
+    const char *bad[]={"","0","1","2","3","5","7","9","15","17","32","04","8 ","-4","+4","tcp"};
+    for (unsigned value=0;value<sizeof bad/sizeof bad[0];++value) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--tun-writer-gso-tcp",(char *)bad[value]};
+        config_diagnostic(args,5,NC_INVALID,"tun_writer_gso_tcp","range",NULL);
+        NC_ASSERT(!nc_test_calls("open"));
+    }
+    nc_test_linux_reset();char *missing[]={"nc","--config","synthetic","--tun-writer-gso-tcp"};
+    config_diagnostic(missing,4,NC_INVALID,"tun_writer_gso_tcp","required",NULL);
+    nc_test_linux_reset();char *duplicate[]={"nc","--config","synthetic","--tun-writer-gso-tcp","8","--tun-writer-gso-tcp","16"};
+    config_diagnostic(duplicate,7,NC_INVALID,"tun_writer_gso_tcp","duplicate",NULL);
+    for (unsigned order=0;order<2;++order) for (unsigned variant=0;variant<3;++variant) {
+        nc_test_linux_reset();char *args[12]={"nc","--config","synthetic"};int n=3;
+        if (!order) {args[n++]="--tun-writer-gso-tcp";args[n++]="8";}
+        if (variant!=0) {args[n++]="--tun-writer";args[n++]="thread";}
+        if (variant!=1) {args[n++]="--tun-writer-path";args[n++]="packet";}
+        if (variant==2) {args[n++]="--tun-offload";args[n++]="tcp";}
+        if (order) {args[n++]="--tun-writer-gso-tcp";args[n++]="8";}
+        config_diagnostic(args,n,NC_INVALID,"tun_writer_gso_tcp",
+            variant==0 ? "thread_required" : variant==1 ? "packet_required" : "incompatible_offload",NULL);
+        NC_ASSERT(!nc_test_calls("open"));
+    }
+}
+static void tun_writer_path_cli_rejects_invalid_before_config(void) {
+    const char *bad[]={"","PACKET","Packet","packet "," tun","raw","0"};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--tun-writer-path",(char *)bad[i]};
+        config_diagnostic(args,5,NC_INVALID,"tun_writer_path","mode",NULL);
+        NC_ASSERT(!nc_test_calls("open"));
+    }
+    nc_test_linux_reset();
+    char *missing[]={"nc","--config","synthetic","--tun-writer-path"};
+    config_diagnostic(missing,4,NC_INVALID,"tun_writer_path","required",NULL);
+    const char *values[]={"tun","packet"};
+    for (unsigned i=0;i<2;++i) {
+        nc_test_linux_reset();
+        char *duplicate[]={"nc","--config","synthetic","--tun-writer-path",(char *)values[i],
+            "--tun-writer-path","tun"};
+        config_diagnostic(duplicate,7,NC_INVALID,"tun_writer_path","duplicate",NULL);
+    }
+    nc_test_linux_reset();
+    char *equals[]={"nc","--config","synthetic","--tun-writer-path=packet"};
+    config_diagnostic(equals,4,NC_INVALID,"argv","option",NULL);
+}
+static void tun_writer_path_cli_checks_dependencies_in_both_orders(void) {
+    const char *modes[]={NULL,"inline","udp-thread","udp-hybrid","udp-adaptive","udp-packet8"};
+    for (unsigned mode=0;mode<sizeof modes/sizeof modes[0];++mode) for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();
+        char *args[10]={"nc","--config","synthetic"};int n=3;
+        if (!order) {args[n++]="--tun-writer-path";args[n++]="packet";}
+        if (modes[mode]) {args[n++]="--tun-writer";args[n++]=(char *)modes[mode];}
+        if (order) {args[n++]="--tun-writer-path";args[n++]="packet";}
+        config_diagnostic(args,n,NC_INVALID,"tun_writer_path","thread_required",NULL);
+        NC_ASSERT(!nc_test_calls("open"));
+    }
+    for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();
+        char *args[12]={"nc","--config","synthetic","--tun-writer","thread"};int n=5;
+        if (!order) {args[n++]="--tun-writer-path";args[n++]="packet";}
+        args[n++]="--tun-offload";args[n++]="tcp";
+        if (order) {args[n++]="--tun-writer-path";args[n++]="packet";}
+        config_diagnostic(args,n,NC_INVALID,"tun_writer_path","incompatible_offload",NULL);
+        NC_ASSERT(!nc_test_calls("open"));
+    }
+}
+static void tun_writer_path_cli_accepts_queue_and_sender_combination(void) {
+    for (unsigned egress=0;egress<2;++egress) for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();
+        char *args[40]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1"};int n=8;
+        /* The S1 stand always runs the client in egress mode. */
+        if (egress) {args[n++]="--router-egress-source";args[n++]="10.10.31.9/32";}
+        if (!order) {args[n++]="--tun-writer-path";args[n++]="packet";}
+        const char *flags[]={"--tun-writer","thread","--tun-writers","2","--tun-writer-resume","8",
+            "--tun-writer-overflow","inline","--tun-writer-idle-inline","1500","--tun-spill-depth","16",
+            "--udp-sender","thread","--udp-gso","on","--udp-connect","--udp-syscall","cheap"};
+        for (unsigned i=0;i<sizeof flags/sizeof flags[0];++i) args[n++]=(char *)flags[i];
+        if (order) {args[n++]="--tun-writer-path";args[n++]="packet";}
+        bool accepted=true;
+#if defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG) || defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        accepted=false;
+#endif
+        nc_netplan p={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+        NC_ASSERT(nc_test_cli_plan(n,args,e,&p)==(accepted ? 0 : 2));
+        NC_ASSERT(!fclose(e) && !nc_test_journal_count);free(err);
+        if (accepted) {
+            NC_ASSERT(p.tun_writer_path==NC_TUN_WRITER_PATH_PACKET && p.tun_writer_mode==NC_TUN_WRITER_THREAD);
+            NC_ASSERT(p.tun_writers==2 && p.tun_writer_resume==8 && p.tun_writer_idle_inline==1500);
+            NC_ASSERT(p.tun_writer_overflow==NC_TUN_OVERFLOW_INLINE && p.tun_spill_depth==16);
+            NC_ASSERT(p.udp_sender_mode==NC_UDP_SENDER_THREAD && p.udp_gso && p.udp_connect && p.udp_syscall_cheap);
+        }
+        /* The synthetic profile is not an egress profile; egress is checked at plan level. */
+        if (!egress) {
+            nc_test_config_input(nc_test_ini_awg31);execute(args,n,accepted ? 0 : 2);
+            NC_ASSERT(nc_test_calls("open")== (accepted ? 1u : 0u));
+        }
+    }
+}
+static void tun_writer_idle_inline_cli_accepts_range_and_any_flag_order(void) {
+    const char *values[]={"0","1","9","10","511","512","1499","1500"};
+    const unsigned expected[]={0,1,9,10,511,512,1499,1500};
+    for (unsigned value=0;value<sizeof values/sizeof values[0];++value)
+        for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1",
+            order ? "--tun-writer" : "--tun-writer-idle-inline",order ? "thread" : (char *)values[value],
+            order ? "--tun-writer-idle-inline" : "--tun-writer",order ? (char *)values[value] : "thread"};
+        bool accepted=true;
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        accepted=false;
+#endif
+        nc_netplan p={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+        NC_ASSERT(nc_test_cli_plan(sizeof args/sizeof args[0],args,e,&p)==(accepted ? 0 : 2));
+        NC_ASSERT(!fclose(e) && !nc_test_journal_count);free(err);
+        if (accepted) NC_ASSERT(p.tun_writer_idle_inline==expected[value] && p.tun_writer_mode==NC_TUN_WRITER_THREAD &&
+            p.tun_writer_idle_inline_proto==NC_TUN_IDLE_INLINE_ANY);
+        nc_test_config_input(nc_test_ini_awg31);execute(args,sizeof args/sizeof args[0],accepted ? 0 : 2);
+        NC_ASSERT(nc_test_calls("open")== (accepted ? 1u : 0u));
+    }
+}
+static void tun_writer_idle_inline_cli_rejects_malformed_before_config(void) {
+    const char *values[]={"","1501","4294967296","99999999999999999999999999",
+        "00","01","0512","01500","-1","+1","1 "," 1","1x","1.0","0x1","1\n"};
+    for (unsigned i=0;i<sizeof values/sizeof values[0];++i) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--tun-writer","thread",
+            "--tun-writer-idle-inline",(char *)values[i]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"tun_writer_idle_inline","range",values[i]);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+    nc_test_linux_reset();
+    char *missing[]={"nc","--config","synthetic","--tun-writer-idle-inline"};
+    config_diagnostic(missing,sizeof missing/sizeof missing[0],NC_INVALID,"tun_writer_idle_inline","required",NULL);
+    NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    nc_test_linux_reset();
+    char *equals[]={"nc","--config","synthetic","--tun-writer-idle-inline=512"};
+    execute(equals,sizeof equals/sizeof equals[0],2);
+    NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    const char *duplicates[][2]={{"0","0"},{"0","1500"},{"512","512"},{"1500","1"}};
+    for (unsigned i=0;i<sizeof duplicates/sizeof duplicates[0];++i) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--tun-writer","thread",
+            "--tun-writer-idle-inline",(char *)duplicates[i][0],
+            "--tun-writer-idle-inline",(char *)duplicates[i][1]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"tun_writer_idle_inline","duplicate",NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+}
+static void tun_writer_idle_inline_cli_requires_plain_thread_even_for_zero(void) {
+    const char *values[]={"0","512","1500"};
+    const char *modes[]={NULL,"inline","udp-thread","udp-hybrid","udp-adaptive","udp-packet8","thread"};
+    for (unsigned value=0;value<sizeof values/sizeof values[0];++value)
+        for (unsigned mode=0;mode<sizeof modes/sizeof modes[0];++mode) for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();char *args[11]={"nc","--config","synthetic"};int n=3;
+        if (!order) {args[n++]="--tun-writer-idle-inline";args[n++]=(char *)values[value];}
+        if (modes[mode]) {args[n++]="--tun-writer";args[n++]=(char *)modes[mode];}
+        if (mode==6) {args[n++]="--tun-offload";args[n++]="tcp";}
+        if (order) {args[n++]="--tun-writer-idle-inline";args[n++]=(char *)values[value];}
+        config_diagnostic(args,n,NC_INVALID,"tun_writer_idle_inline",mode==6 ? "incompatible_offload" : "thread_required",NULL);
+        NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+}
+static void tun_writer_idle_inline_cli_accepts_queue_and_sender_combination(void) {
+    for (unsigned options=0;options<4;++options) {
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        char *args[36]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1","--tun-writer","thread","--tun-writers","2",
+            "--udp-sender","thread","--udp-gso","on","--udp-service-diag","off","--udp-syscall","cheap",
+            "--tun-writer-resume","8","--udp-connect","--cpu-affinity","auto",
+            "--tun-writer-idle-inline","1500"};int n=27;
+        if (options&1) {args[n++]="--tun-writer-overflow";args[n++]="inline";}
+        if (options&2) {args[n++]="--tun-spill-depth";args[n++]="16";}
+#if defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG) || defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        execute(args,n,2);NC_ASSERT(!nc_test_calls("open"));
+#elif defined(NC_TUN_NAPI) && (NC_TUN_NAPI) == 1
+        execute(args,n,2);NC_ASSERT(nc_test_calls("open")==1);
+#else
+        execute(args,n,0);NC_ASSERT(nc_test_calls("open")==1);
+#endif
+    }
+}
+static void tun_writer_idle_inline_proto_cli_accepts_modes_and_any_flag_order(void) {
+    const char *values[]={"any","udp"};
+    const nc_tun_idle_inline_proto expected[]={NC_TUN_IDLE_INLINE_ANY,NC_TUN_IDLE_INLINE_UDP};
+    const unsigned orders[][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    for (unsigned value=0;value<2;++value) for (unsigned order=0;order<6;++order) {
+        nc_test_linux_reset();
+        char *args[14]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1"};int n=8;
+        const char *options[][2]={{"--tun-writer","thread"},{"--tun-writer-idle-inline","1500"},
+            {"--tun-writer-idle-inline-proto",values[value]}};
+        for (unsigned i=0;i<3;++i) {
+            args[n++]=(char *)options[orders[order][i]][0];args[n++]=(char *)options[orders[order][i]][1];
+        }
+        bool accepted=true;
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        accepted=false;
+#endif
+        nc_netplan p={0};char *message=NULL;size_t len=0;FILE *err=open_memstream(&message,&len);NC_ASSERT(err);
+        NC_ASSERT(nc_test_cli_plan(n,args,err,&p)==(accepted ? 0 : 2));
+        NC_ASSERT(!fclose(err) && !nc_test_journal_count);free(message);
+        if (accepted) NC_ASSERT(p.tun_writer_idle_inline==1500 && p.tun_writer_idle_inline_proto==expected[value]);
+        nc_test_config_input(nc_test_ini_awg31);execute(args,n,accepted ? 0 : 2);
+        NC_ASSERT(nc_test_calls("open")== (accepted ? 1u : 0u));
+    }
+}
+static void tun_writer_idle_inline_proto_cli_rejects_malformed_before_config(void) {
+    const char *values[]={"","tcp","UDP","ANY"," udp","udp ","any\n","udp|any","0"};
+    for (unsigned i=0;i<sizeof values/sizeof values[0];++i) {
+        nc_test_linux_reset();
+        char *args[]={"nc","--config","synthetic","--tun-writer-idle-inline-proto",(char *)values[i]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"tun_writer_idle_inline_proto","mode",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    nc_test_linux_reset();char *missing[]={"nc","--config","synthetic","--tun-writer-idle-inline-proto"};
+    config_diagnostic(missing,sizeof missing/sizeof missing[0],NC_INVALID,"tun_writer_idle_inline_proto","required",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    nc_test_linux_reset();char *equals[]={"nc","--config","synthetic","--tun-writer-idle-inline-proto=udp"};
+    config_diagnostic(equals,sizeof equals/sizeof equals[0],NC_INVALID,"argv","option",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    const char *duplicates[][2]={{"any","any"},{"any","udp"},{"udp","any"},{"udp","udp"}};
+    for (unsigned i=0;i<4;++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic",
+            "--tun-writer-idle-inline-proto",(char *)duplicates[i][0],
+            "--tun-writer-idle-inline-proto",(char *)duplicates[i][1]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"tun_writer_idle_inline_proto","duplicate",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void tun_writer_idle_inline_proto_cli_requires_nonzero_idle_in_any_order(void) {
+    const char *values[]={"any","udp"};
+    for (unsigned value=0;value<2;++value) for (unsigned idle=0;idle<2;++idle)
+        for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();char *args[9]={"nc","--config","synthetic","--tun-writer","thread"};int n=5;
+        if (!order) {args[n++]="--tun-writer-idle-inline-proto";args[n++]=(char *)values[value];}
+        if (idle) {args[n++]="--tun-writer-idle-inline";args[n++]="0";}
+        if (order) {args[n++]="--tun-writer-idle-inline-proto";args[n++]=(char *)values[value];}
+        config_diagnostic(args,n,NC_INVALID,"tun_writer_idle_inline_proto","idle_inline_required",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void tun_writer_idle_busy_cli_rejects_malformed_before_config(void) {
+    const char *values[]={"","0","00","01","040","100","4294967296","99999999999999999999999999",
+        "-1","+1","1 "," 1","1x","1.0","0x1","1\n"};
+    for (unsigned i=0;i<sizeof values/sizeof values[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--tun-writer-idle-busy",(char *)values[i]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"tun_writer_idle_busy","range",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    nc_test_linux_reset();char *missing[]={"nc","--config","synthetic","--tun-writer-idle-busy"};
+    config_diagnostic(missing,sizeof missing/sizeof missing[0],NC_INVALID,"tun_writer_idle_busy","required",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    nc_test_linux_reset();char *equals[]={"nc","--config","synthetic","--tun-writer-idle-busy=40"};
+    config_diagnostic(equals,sizeof equals/sizeof equals[0],NC_INVALID,"argv","option",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    const char *duplicates[][2]={{"1","1"},{"40","60"},{"99","1"}};
+    for (unsigned i=0;i<sizeof duplicates/sizeof duplicates[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic",
+            "--tun-writer-idle-busy",(char *)duplicates[i][0],"--tun-writer-idle-busy",(char *)duplicates[i][1]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"tun_writer_idle_busy","duplicate",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void tun_writer_idle_busy_cli_requires_nonzero_idle_and_counter_in_any_order(void) {
+    const char *values[]={"1","9","10","40","60","98","99"};
+    for (unsigned value=0;value<sizeof values/sizeof values[0];++value)
+        for (unsigned idle=0;idle<3;++idle) for (unsigned clock=0;clock<2;++clock)
+            for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();char *args[16]={"nc","--config","synthetic","--tun-writer","thread"};int n=5;
+        if (!order) {args[n++]="--tun-writer-idle-busy";args[n++]=(char *)values[value];}
+        if (idle) {args[n++]="--tun-writer-idle-inline";args[n++]=idle==1 ? "0" : "1500";}
+        if (clock) {args[n++]="--clock-source";args[n++]="syscall";}
+        if (order) {args[n++]="--tun-writer-idle-busy";args[n++]=(char *)values[value];}
+        config_diagnostic(args,n,NC_INVALID,"tun_writer_idle_busy",idle==2 ? "counter_required" : "idle_inline_required",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void tun_writer_idle_busy_cli_preserves_default_and_counter_target_checks(void) {
+    nc_test_linux_reset();char *defaults[]={"nc","--config","synthetic","--tun-writer","thread",
+        "--tun-writer-idle-inline","1500"};
+    nc_netplan p={0};char *message=NULL;size_t len=0;FILE *err=open_memstream(&message,&len);NC_ASSERT(err);
+    bool accepted=true;
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+    accepted=false;
+#endif
+    NC_ASSERT(nc_test_cli_plan(sizeof defaults/sizeof defaults[0],defaults,err,&p)==(accepted ? 0 : 2));
+    NC_ASSERT(!fclose(err) && !nc_test_journal_count);free(message);
+    if (accepted) NC_ASSERT(!p.tun_writer_idle_busy && p.tun_writer_idle_inline==1500 && !p.clock_counter);
+    const char *values[]={"1","40","60","99"};
+    const unsigned expected[]={1,40,60,99};
+    const unsigned orders[][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    for (unsigned value=0;value<sizeof values/sizeof values[0];++value)
+        for (unsigned order=0;order<sizeof orders/sizeof orders[0];++order) {
+        nc_test_linux_reset();char *args[16]={"nc","--config","synthetic","--tun-writer","thread"};int n=5;
+        const char *options[][2]={{"--tun-writer-idle-busy",values[value]},
+            {"--tun-writer-idle-inline","1500"},{"--clock-source","counter"}};
+        for (unsigned i=0;i<3;++i) {
+            args[n++]=(char *)options[orders[order][i]][0];args[n++]=(char *)options[orders[order][i]][1];
+        }
+        message=NULL;len=0;err=open_memstream(&message,&len);NC_ASSERT(err);p=(nc_netplan){0};
+#if defined(__arm__) || defined(__aarch64__)
+        NC_ASSERT(nc_test_cli_plan(n,args,err,&p)==(accepted ? 0 : 2));
+        if (accepted) NC_ASSERT(p.tun_writer_idle_busy==expected[value] && p.tun_writer_idle_inline==1500 && p.clock_counter);
+#else
+        (void)expected;
+        NC_ASSERT(nc_test_cli_plan(n,args,err,&p)==2);
+#endif
+        NC_ASSERT(!fclose(err) && !nc_test_journal_count);
+#if !defined(__arm__) && !defined(__aarch64__)
+        NC_ASSERT(strstr(message,"field=clock_source") && strstr(message,"reason=unsupported"));
+#endif
+        free(message);
+    }
+}
+static void tun_writer_idle_busy_tcp_cli_rejects_malformed_before_config(void) {
+    const char *values[]={"","0","00","01","040","100","4294967296","99999999999999999999999999",
+        "-1","+1","1 "," 1","1x","1.0","0x1","1\n"};
+    for (unsigned i=0;i<sizeof values/sizeof values[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic","--tun-writer-idle-busy-tcp",(char *)values[i]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"tun_writer_idle_busy_tcp","range",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    nc_test_linux_reset();char *missing[]={"nc","--config","synthetic","--tun-writer-idle-busy-tcp"};
+    config_diagnostic(missing,sizeof missing/sizeof missing[0],NC_INVALID,"tun_writer_idle_busy_tcp","required",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    nc_test_linux_reset();char *equals[]={"nc","--config","synthetic","--tun-writer-idle-busy-tcp=40"};
+    config_diagnostic(equals,sizeof equals/sizeof equals[0],NC_INVALID,"argv","option",NULL);
+    NC_ASSERT(!nc_test_journal_count);
+    const char *duplicates[][2]={{"1","1"},{"40","60"},{"99","1"}};
+    for (unsigned i=0;i<sizeof duplicates/sizeof duplicates[0];++i) {
+        nc_test_linux_reset();char *args[]={"nc","--config","synthetic",
+            "--tun-writer-idle-busy-tcp",(char *)duplicates[i][0],"--tun-writer-idle-busy-tcp",(char *)duplicates[i][1]};
+        config_diagnostic(args,sizeof args/sizeof args[0],NC_INVALID,"tun_writer_idle_busy_tcp","duplicate",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void tun_writer_idle_busy_tcp_cli_requires_nonzero_idle_and_counter_in_any_order(void) {
+    const char *values[]={"1","9","10","40","60","98","99"};
+    for (unsigned value=0;value<sizeof values/sizeof values[0];++value)
+        for (unsigned idle=0;idle<3;++idle) for (unsigned clock=0;clock<2;++clock)
+            for (unsigned order=0;order<2;++order) {
+        nc_test_linux_reset();char *args[16]={"nc","--config","synthetic","--tun-writer","thread"};int n=5;
+        if (!order) {args[n++]="--tun-writer-idle-busy-tcp";args[n++]=(char *)values[value];}
+        if (idle) {args[n++]="--tun-writer-idle-inline";args[n++]=idle==1 ? "0" : "1500";}
+        if (clock) {args[n++]="--clock-source";args[n++]="syscall";}
+        if (order) {args[n++]="--tun-writer-idle-busy-tcp";args[n++]=(char *)values[value];}
+        config_diagnostic(args,n,NC_INVALID,"tun_writer_idle_busy_tcp",idle==2 ? "counter_required" : "idle_inline_required",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void tun_writer_idle_busy_tcp_cli_preserves_default_and_counter_target_checks(void) {
+    nc_test_linux_reset();char *defaults[]={"nc","--config","synthetic","--tun-writer","thread",
+        "--tun-writer-idle-inline","1500"};
+    nc_netplan p={0};char *message=NULL;size_t len=0;FILE *err=open_memstream(&message,&len);NC_ASSERT(err);
+    bool accepted=true;
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+    accepted=false;
+#endif
+    NC_ASSERT(nc_test_cli_plan(sizeof defaults/sizeof defaults[0],defaults,err,&p)==(accepted ? 0 : 2));
+    NC_ASSERT(!fclose(err) && !nc_test_journal_count);free(message);
+    if (accepted) NC_ASSERT(!p.tun_writer_idle_busy_tcp && p.tun_writer_idle_inline==1500 && !p.clock_counter);
+    const char *values[]={"1","40","55","99"};
+    const unsigned expected[]={1,40,55,99};
+    const unsigned orders[][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    for (unsigned value=0;value<sizeof values/sizeof values[0];++value)
+        for (unsigned order=0;order<sizeof orders/sizeof orders[0];++order)
+            for (unsigned both=0;both<2;++both) for (unsigned proto=0;proto<2;++proto) {
+        nc_test_linux_reset();char *args[16]={"nc","--config","synthetic","--tun-writer","thread"};int n=5;
+        if (both) {args[n++]="--tun-writer-idle-busy";args[n++]="60";}
+        if (proto) {args[n++]="--tun-writer-idle-inline-proto";args[n++]="any";}
+        const char *options[][2]={{"--tun-writer-idle-busy-tcp",values[value]},
+            {"--tun-writer-idle-inline","1500"},{"--clock-source","counter"}};
+        for (unsigned i=0;i<3;++i) {
+            args[n++]=(char *)options[orders[order][i]][0];args[n++]=(char *)options[orders[order][i]][1];
+        }
+        message=NULL;len=0;err=open_memstream(&message,&len);NC_ASSERT(err);p=(nc_netplan){0};
+#if defined(__arm__) || defined(__aarch64__)
+        NC_ASSERT(nc_test_cli_plan(n,args,err,&p)==(accepted ? 0 : 2));
+        if (accepted) NC_ASSERT(p.tun_writer_idle_busy_tcp==expected[value] &&
+            p.tun_writer_idle_busy==(both ? 60u : 0u) && p.tun_writer_idle_inline==1500 &&
+            p.tun_writer_idle_inline_proto==NC_TUN_IDLE_INLINE_ANY && p.clock_counter);
+#else
+        (void)expected;
+        NC_ASSERT(nc_test_cli_plan(n,args,err,&p)==2);
+#endif
+        NC_ASSERT(!fclose(err) && !nc_test_journal_count);
+#if !defined(__arm__) && !defined(__aarch64__)
+        NC_ASSERT(strstr(message,"field=clock_source") && strstr(message,"reason=unsupported"));
+#endif
+        free(message);
+    }
+}
+static void tun_writer_idle_busy_tcp_cli_rejects_udp_proto_in_any_order(void) {
+    const unsigned orders[][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    for (unsigned order=0;order<sizeof orders/sizeof orders[0];++order) {
+        nc_test_linux_reset();char *args[11]={"nc","--config","synthetic","--tun-writer","thread"};int n=5;
+        const char *options[][2]={{"--tun-writer-idle-busy-tcp","40"},
+            {"--tun-writer-idle-inline","1500"},{"--tun-writer-idle-inline-proto","udp"}};
+        for (unsigned i=0;i<3;++i) {
+            args[n++]=(char *)options[orders[order][i]][0];args[n++]=(char *)options[orders[order][i]][1];
+        }
+        config_diagnostic(args,n,NC_INVALID,"tun_writer_idle_busy_tcp","incompatible_proto_udp",NULL);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+}
+static void tun_queue_cli_defaults_and_explicit_plan(void) {
+    const char *tails[][10]={
+        {NULL},
+        {"--tun-writer-overflow","inline","--tun-writer","thread"},
+        {"--tun-writer","thread","--tun-writers","2","--tun-writer-overflow","inline"},
+        {"--tun-spill-depth","1","--tun-writers","2","--tun-writer","thread"},
+        {"--tun-writer","thread","--tun-writers","2","--tun-spill-depth","63"},
+        {"--tun-writer-overflow","inline","--tun-spill-depth","16","--tun-writers","2","--tun-writer","thread"}
+    };
+    for (unsigned i=0;i<sizeof tails/sizeof tails[0];++i) {
+        nc_test_linux_reset();
+        char *args[20]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1"};int n=8;
+        for (unsigned j=0;j<10 && tails[i][j];++j) args[n++]=(char *)tails[i][j];
+        bool accepted=true;
+#if defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        accepted=i==0;
+#elif defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG)
+        accepted=i<2;
+#endif
+        nc_netplan p={0};char *err=NULL;size_t len=0;FILE *e=open_memstream(&err,&len);NC_ASSERT(e);
+        NC_ASSERT(nc_test_cli_plan(n,args,e,&p)==(accepted ? 0 : 2));
+        NC_ASSERT(!fclose(e) && !nc_test_journal_count);free(err);
+        if (accepted) {
+            NC_ASSERT(!p.tun_writer_idle_inline);
+            NC_ASSERT(p.tun_writer_overflow==((i==1 || i==2 || i==5) ? NC_TUN_OVERFLOW_INLINE : NC_TUN_OVERFLOW_WAIT));
+            NC_ASSERT(p.tun_spill_depth==(i==3 ? 1u : i==4 ? 63u : i==5 ? 16u : 0u));
+        }
+        nc_test_config_input(nc_test_ini_awg31);execute(args,n,accepted ? 0 : 2);
+        NC_ASSERT(nc_test_calls("open")== (accepted ? 1u : 0u));
+    }
+}
+static void tun_queue_cli_rejects_invalid_before_config(void) {
+    const char *bad[][10]={
+        {"--tun-writer-overflow"},{"--tun-writer-overflow",""},{"--tun-writer-overflow","wait"},
+        {"--tun-writer-overflow","INLINE"},{"--tun-writer-overflow","inline "},
+        {"--tun-writer-overflow=inline"},
+        {"--tun-writer-overflow","inline","--tun-writer-overflow","inline"},
+        {"--tun-writer-overflow","inline"},
+        {"--tun-writer","inline","--tun-writer-overflow","inline"},
+        {"--tun-writer-overflow","inline","--tun-writer","inline"},
+        {"--tun-writer","udp-thread","--tun-writer-overflow","inline"},
+        {"--tun-writer-overflow","inline","--tun-writer","udp-hybrid"},
+        {"--tun-writer","udp-adaptive","--tun-writer-overflow","inline"},
+        {"--tun-writer-overflow","inline","--tun-writer","udp-packet8"},
+        {"--tun-writer","thread","--tun-writer-overflow","inline","--tun-offload","tcp"},
+        {"--tun-offload","tcp","--tun-writer-overflow","inline","--tun-writer","thread"},
+        {"--tun-spill-depth"},{"--tun-spill-depth",""},{"--tun-spill-depth","0"},
+        {"--tun-spill-depth","64"},{"--tun-spill-depth","4294967296"},
+        {"--tun-spill-depth","01"},{"--tun-spill-depth","032"},{"--tun-spill-depth","-1"},
+        {"--tun-spill-depth","+1"},{"--tun-spill-depth","1 "},{"--tun-spill-depth"," 1"},
+        {"--tun-spill-depth","1x"},{"--tun-spill-depth","1.0"},{"--tun-spill-depth=8"},
+        {"--tun-spill-depth","8","--tun-spill-depth","8"},
+        {"--tun-writer","thread","--tun-writers","2","--tun-spill-depth","8","--tun-spill-depth","16"},
+        {"--tun-spill-depth","32"},
+        {"--tun-writer","thread","--tun-spill-depth","8"},
+        {"--tun-spill-depth","16","--tun-writer","thread","--tun-writers","1"},
+        {"--tun-writers","2","--tun-spill-depth","8","--tun-writer","udp-thread"},
+        {"--tun-writer","thread","--tun-writers","2","--tun-spill-depth","8","--tun-offload","tcp"}
+    };
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();char *args[14]={"nc","--config","synthetic"};int n=3;
+        for (unsigned j=0;j<10 && bad[i][j];++j) args[n++]=(char *)bad[i][j];
+        execute(args,n,2);NC_ASSERT(!nc_test_calls("open") && !nc_test_calls("read") && !nc_test_journal_count);
+    }
+}
+static void tun_queue_cli_accepts_sender_cheap_auto_combination(void) {
+    const char *depths[]={"1","8","16","32","63"};
+    for (unsigned i=0;i<sizeof depths/sizeof depths[0];++i) {
+        nc_test_linux_reset();nc_test_config_input(nc_test_ini_awg31);
+        char *args[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+            "--router-gateway","172.31.32.1","--tun-writer","thread","--tun-writers","2",
+            "--udp-sender","thread","--udp-gso","on","--udp-service-diag","off","--udp-syscall","cheap",
+            "--tun-writer-resume","8","--udp-connect","--cpu-affinity","auto",
+            "--tun-writer-overflow","inline","--tun-spill-depth",(char *)depths[i]};
+#if defined(NC_PIPELINE_PROFILE) || defined(NC_MATCHED_WINDOW_DIAG) || defined(NC_CPU_ATTRIBUTION_DIAG) || defined(NC_SYSCALL_ATTRIBUTION_DIAG)
+        execute(args,sizeof args/sizeof args[0],2);NC_ASSERT(!nc_test_calls("open"));
+#elif defined(NC_TUN_NAPI) && (NC_TUN_NAPI) == 1
+        execute(args,sizeof args/sizeof args[0],2);NC_ASSERT(nc_test_calls("open")==1);
+#else
+        execute(args,sizeof args/sizeof args[0],0);NC_ASSERT(nc_test_calls("open")==1);
+#endif
+    }
 }
 static void tun_writer_resume_cli_accepts_bounds_and_writer_modes(void) {
     const char *values[]={"1","8","32"};
@@ -1285,7 +2908,7 @@ static void tun_writer_resume_cli_accepts_sender_cheap_auto_combination(void) {
             "--router-gateway","172.31.32.1","--tun-writer","thread","--tun-writer-resume",(char *)values[i],
             "--udp-sender","thread","--udp-gso","on","--udp-service-diag","off","--udp-syscall","cheap",
             "--clock-source",
-#ifdef __arm__
+#if defined(__arm__) || defined(__aarch64__)
             "counter",
 #else
             "syscall",
@@ -1356,7 +2979,7 @@ static void tun_writers_cli_accepts_sender_cheap_auto_combination(void) {
         "--router-gateway","172.31.32.1","--tun-writers","2","--tun-writer","thread",
         "--udp-sender","thread","--udp-gso","on","--udp-service-diag","off","--udp-syscall","cheap",
         "--clock-source",
-#ifdef __arm__
+#if defined(__arm__) || defined(__aarch64__)
         "counter",
 #else
         "syscall",
@@ -1461,7 +3084,287 @@ static void status_interval_cli_rejects_invalid_before_config(void) {
         NC_ASSERT(!nc_test_journal_count);
     }
 }
+static void wave2_tun_writer_and_zero_copy_cli_bounds_and_dependencies(void) {
+    /* Valid combinations populate exact netplan fields without config/network I/O. */
+    const char *caps[]={"64","128","256"};
+    const unsigned cap_vals[]={64u,128u,256u};
+    for (unsigned i=0;i<3;++i) {
+        nc_test_linux_reset();
+        nc_netplan plan={0};
+        char *err=NULL; size_t elen=0;
+        FILE *e=open_memstream(&err,&elen); NC_ASSERT(e);
+        char *args[]={"nc","--config","synthetic","--tun-writer","thread",
+            "--tun-writer-capacity",(char *)caps[i],"--tun-writer-kick-coalesce",
+            "--tun-writer-resume","8","--tun-writers","2",
+            "--rx-decrypt-workers","2","--rx-decrypt-zero-copy"};
+        NC_ASSERT(nc_test_cli_plan(sizeof args/sizeof *args,args,e,&plan)==0);
+        fclose(e); free(err);
+        NC_ASSERT(plan.tun_writer_capacity==cap_vals[i] && plan.tun_writer_kick_coalesce &&
+            plan.rx_decrypt_zero_copy && plan.tun_writer_resume==8 && plan.tun_writers==2 &&
+            plan.rx_decrypt_workers==2);
+    }
+    /* Reject invalid values, duplicates, missing args and missing dependencies before config I/O. */
+    const char *bad[][12]={
+        {"--tun-writer","thread","--tun-writer-capacity"},
+        {"--tun-writer","thread","--tun-writer-capacity","0"},
+        {"--tun-writer","thread","--tun-writer-capacity","32"},
+        {"--tun-writer","thread","--tun-writer-capacity","100"},
+        {"--tun-writer","thread","--tun-writer-capacity","512"},
+        {"--tun-writer","thread","--tun-writer-capacity","128","--tun-writer-capacity","256"},
+        {"--tun-writer-capacity","128"},
+        {"--tun-writer","inline","--tun-writer-capacity","128"},
+        {"--tun-writer-kick-coalesce"},
+        {"--tun-writer","inline","--tun-writer-kick-coalesce"},
+        {"--tun-writer","thread","--tun-writer-kick-coalesce","--tun-writer-kick-coalesce"},
+        {"--rx-decrypt-zero-copy"},
+        {"--tun-writer","thread","--rx-decrypt-zero-copy"},
+        {"--rx-decrypt-workers","1","--rx-decrypt-zero-copy"},
+        {"--tun-writer","udp-thread","--rx-decrypt-workers","1","--rx-decrypt-zero-copy"},
+        {"--tun-writer","thread","--rx-decrypt-workers","1","--rx-decrypt-zero-copy","--rx-decrypt-zero-copy"},
+    };
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();
+        char *args[16]={"nc","--config","synthetic"}; int n=3;
+        for (unsigned j=0;j<12 && bad[i][j];++j) args[n++]=(char *)bad[i][j];
+        execute(args,n,2);
+        NC_ASSERT(!nc_test_journal_count);
+    }
+    /* Netplan validation also enforces the same invariants directly. */
+    nc_settings s; nc_test_settings(&s);
+    nc_netplan base={.route_count=1,.tun_routes={{4,{10,10,31,1},32}},
+        .router_gateway4={4,{172,31,32,1}},.tun_writer_mode=NC_TUN_WRITER_THREAD,
+        .rx_decrypt_workers=1,.tun_writer_capacity=256,.tun_writer_kick_coalesce=true,
+        .rx_decrypt_zero_copy=true};
+    NC_ASSERT(nc_netplan_validate(&s,&base)==NC_OK);
+    nc_netplan p=base; p.tun_writer_capacity=96; NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+    p=base; p.tun_writer_mode=NC_TUN_WRITER_INLINE; NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+    p=base; p.rx_decrypt_workers=0; NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+    p=base; p.tun_writer_mode=NC_TUN_WRITER_UDP_THREAD; NC_ASSERT(nc_netplan_validate(&s,&p)==NC_INVALID);
+}
+static nc_status cli_dns_target(const char *host,uint8_t out[4]) {
+    if (!strcmp(host,"vpn.example.invalid")) {
+        out[0]=203; out[1]=0; out[2]=113; out[3]=44;
+        return NC_OK;
+    }
+    if (!strcmp(host,"collide.example.invalid")) {
+        out[0]=10; out[1]=10; out[2]=31; out[3]=1;
+        return NC_OK;
+    }
+    return NC_SYS;
+}
+static unsigned cli_dns_calls;
+static nc_status cli_dns_counting(const char *host,uint8_t out[4]) {
+    ++cli_dns_calls;
+    return cli_dns_target(host,out);
+}
+static void antiblock_cli_parses_flags_validates_bounds_and_rejects_conflicts(void) {
+    nc_netplan plan;
+    char *ok[]={"nc","--config","synthetic","--route","10.10.31.1/32","--router-gateway","172.31.32.1",
+        "--port-rotate-interval","30","--port-rotate-mb","1","--port-rotate-soft",
+        "--fallback-config","synthetic-second","--fallback-after","5"};
+    char *err_buf=NULL; size_t err_len=0; FILE *e=open_memstream(&err_buf,&err_len); NC_ASSERT(e);
+    NC_ASSERT(nc_test_cli_plan((int)(sizeof ok/sizeof *ok),ok,e,&plan)==0);
+    fclose(e); NC_ASSERT(!err_len); free(err_buf);
+    NC_ASSERT(plan.port_rotate_interval_s==30 && plan.port_rotate_mb==1 && plan.port_rotate_soft &&
+              plan.fallback_after_s==5);
+
+    /* Default fallback_after=30 when --fallback-config is given without --fallback-after. */
+    char *def[]={"nc","--config","synthetic","--route","10.10.31.1/32","--router-gateway","172.31.32.1",
+        "--fallback-config","synthetic-second"};
+    err_buf=NULL; err_len=0; e=open_memstream(&err_buf,&err_len); NC_ASSERT(e);
+    NC_ASSERT(nc_test_cli_plan((int)(sizeof def/sizeof *def),def,e,&plan)==0);
+    fclose(e); NC_ASSERT(!err_len); free(err_buf);
+    NC_ASSERT(plan.fallback_after_s==30);
+
+    const char *bad[][12]={
+        {"--port-rotate-interval"},
+        {"--port-rotate-interval","29"},
+        {"--port-rotate-interval","86401"},
+        {"--port-rotate-interval","30","--port-rotate-interval","60"},
+        {"--port-rotate-mb"},
+        {"--port-rotate-mb","0"},
+        {"--port-rotate-mb","1048577"},
+        {"--port-rotate-mb","10","--port-rotate-mb","20"},
+        {"--port-rotate-soft"},
+        {"--port-rotate-interval","60","--port-rotate-soft","--port-rotate-soft"},
+        {"--fallback-config"},
+        {"--fallback-config","-"},
+        {"--fallback-after","30"},
+        {"--fallback-config","synthetic-second","--fallback-after","4"},
+        {"--fallback-config","synthetic-second","--fallback-after","601"},
+        {"--fallback-config","synthetic-second","--fallback-after","10","--fallback-after","20"},
+        {"--fallback-config","synthetic-second","--check-config","--print-plan"},
+        {"--fallback-config","synthetic-second","--check-connect"},
+        {"--port-rotate-interval","60","--check-connect"},
+        {"--config","synthetic-second","--fallback-config","synthetic-third"},
+    };
+    for (size_t i=0;i<sizeof bad/sizeof bad[0];++i) {
+        nc_test_linux_reset();
+        char *args[16]={"nc","--config","synthetic"}; int count=3;
+        for (size_t j=0;j<12 && bad[i][j];++j) args[count++]=(char *)bad[i][j];
+        execute(args,count,2);
+    }
+    /* Reject 8th --fallback-config (limit is 7). */
+    nc_test_linux_reset();
+    char *too_many[]={"nc","--config","synthetic",
+        "--fallback-config","f1","--fallback-config","f2","--fallback-config","f3",
+        "--fallback-config","f4","--fallback-config","f5","--fallback-config","f6",
+        "--fallback-config","f7","--fallback-config","f8"};
+    execute(too_many,(int)(sizeof too_many/sizeof *too_many),2);
+}
+static void dns_endpoint_offline_check_config_print_plan_and_startup_failure(void) {
+    static const char dns_cfg[]="[Interface]\nPrivateKey=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.31.3/32\nMTU=1280\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=vpn.example.invalid:51820-51900\n";
+    static const char bad_dns_cfg[]="[Interface]\nPrivateKey=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.31.3/32\nMTU=1280\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=missing.example.invalid:51820\n";
+    static const char collide_cfg[]="[Interface]\nPrivateKey=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.31.3/32\nMTU=1280\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=collide.example.invalid:51820\n";
+
+    /* Pure offline --check-config performs zero DNS lookups. */
+    nc_test_linux_reset(); cli_dns_calls=0; nc_test_set_dns_resolver(cli_dns_counting);
+    nc_test_config_input((nc_span){(const uint8_t *)dns_cfg,sizeof dns_cfg-1});
+    char *chk[]={"nc","--config","synthetic","--check-config","--route","10.10.31.1/32",
+        "--router-gateway","172.31.32.1","--port-rotate-interval","60","--port-rotate-soft"};
+    execute(chk,(int)(sizeof chk/sizeof *chk),0);
+    NC_ASSERT(cli_dns_calls==0);
+
+    /* --check-config --print-plan resolves hostname to numeric IPv4:lo. */
+    nc_test_linux_reset(); cli_dns_calls=0;
+    nc_test_config_input((nc_span){(const uint8_t *)dns_cfg,sizeof dns_cfg-1});
+    char *pp[]={"nc","--config","synthetic","--check-config","--print-plan"};
+    plan_output(pp,5,0,"config_plan address=10.10.31.3/32 endpoint=203.0.113.44:51820 mtu=1280 allowed_default=1\n");
+    NC_ASSERT(cli_dns_calls==1);
+
+    /* --print-plan reports explicit dns_resolve failure. */
+    nc_test_linux_reset(); cli_dns_calls=0;
+    nc_test_config_input((nc_span){(const uint8_t *)bad_dns_cfg,sizeof bad_dns_cfg-1});
+    config_diagnostic(pp,5,NC_SYS,"Endpoint","dns_resolve","missing.example.invalid");
+    NC_ASSERT(cli_dns_calls==1);
+
+    /* Runtime startup resolves DNS, picks port in range, and rejects failure/collision before TUN/netlink. */
+    nc_test_linux_reset(); cli_dns_calls=0;
+    nc_test_config_input((nc_span){(const uint8_t *)bad_dns_cfg,sizeof bad_dns_cfg-1});
+    char *run[]={"nc","--config","synthetic","--route","10.10.31.1/32","--router-gateway","172.31.32.1"};
+    config_diagnostic(run,7,NC_SYS,"Endpoint","dns_resolve","missing.example.invalid");
+    NC_ASSERT(cli_dns_calls==1);
+
+    nc_test_linux_reset(); cli_dns_calls=0;
+    nc_test_config_input((nc_span){(const uint8_t *)collide_cfg,sizeof collide_cfg-1});
+    config_diagnostic(run,7,NC_INVALID,"netplan","routed_plan","collide.example.invalid");
+    NC_ASSERT(cli_dns_calls==1);
+
+    nc_test_linux_reset(); cli_dns_calls=0; nc_test_poll_script(0,NULL);
+    nc_test_config_input((nc_span){(const uint8_t *)dns_cfg,sizeof dns_cfg-1});
+    char *run_conn[]={"nc","--config","synthetic","--route","10.10.31.1/32",
+        "--router-gateway","172.31.32.1","--udp-connect"};
+    char *out=NULL,*err=NULL; size_t olen=0,elen=0;
+    FILE *o=open_memstream(&out,&olen),*e=open_memstream(&err,&elen); NC_ASSERT(o && e);
+    NC_ASSERT(nc_cli_execute(8,run_conn,o,e)==0);
+    fclose(o); fclose(e);
+    bool connected=false;
+    for (size_t i=0;i<nc_test_journal_count;++i) {
+        if (!strcmp(nc_test_journal[i].name,"connect")) {
+            connected=true;
+            NC_ASSERT(nc_test_journal[i].endpoint.ipv4[0]==203 && nc_test_journal[i].endpoint.ipv4[3]==44);
+            NC_ASSERT(nc_test_journal[i].endpoint.port>=51820 && nc_test_journal[i].endpoint.port<=51900);
+        }
+    }
+    NC_ASSERT(connected && cli_dns_calls==1 && !nc_test_open_fds());
+    free(out); free(err);
+    nc_test_set_dns_resolver(NULL);
+}
+static void fallback_cli_loads_multiple_configs_and_keeps_privileged_bind_cap(void) {
+    static const char p0[]="[Interface]\nPrivateKey=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.31.3/32\nMTU=1280\nS1=10\nH1=100\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=203.0.113.10:51820\n";
+    static const char p1[]="[Interface]\nPrivateKey=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.31.3/32\nMTU=1280\nListenPort=443\nS1=20\nH1=200\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=203.0.113.11:443\n";
+    static const char p2[]="[Interface]\nPrivateKey=AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.31.3/32\nMTU=1280\nS1=30\nH1=300\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=203.0.113.12:8440-8450\n";
+    static const char p_bad_key[]="[Interface]\nPrivateKey=AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "Address=10.10.31.3/32\nMTU=1280\n"
+        "[Peer]\nPublicKey=3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=\n"
+        "AllowedIPs=0.0.0.0/0\nEndpoint=203.0.113.11:443\n";
+
+    nc_test_linux_reset();
+    nc_test_config_input((nc_span){(const uint8_t *)p0,sizeof p0-1});
+    nc_test_second_config_input((nc_span){(const uint8_t *)p1,sizeof p1-1});
+    nc_test_third_config_input((nc_span){(const uint8_t *)p2,sizeof p2-1});
+    char *chk[]={"nc","--config","synthetic","--fallback-config","synthetic-second",
+        "--fallback-config","synthetic-third","--fallback-after","15",
+        "--port-rotate-interval","60","--check-config",
+        "--route","10.10.31.1/32","--router-gateway","172.31.32.1"};
+    execute(chk,(int)(sizeof chk/sizeof *chk),0);
+
+    /* Reject identity mismatch across fallback chain. */
+    nc_test_linux_reset();
+    nc_test_config_input((nc_span){(const uint8_t *)p0,sizeof p0-1});
+    nc_test_second_config_input((nc_span){(const uint8_t *)p_bad_key,sizeof p_bad_key-1});
+    char *chk_bad[]={"nc","--config","synthetic","--fallback-config","synthetic-second",
+        "--check-config","--route","10.10.31.1/32","--router-gateway","172.31.32.1"};
+    config_diagnostic(chk_bad,(int)(sizeof chk_bad/sizeof *chk_bad),NC_INVALID,"netplan","routed_plan",NULL);
+
+    /* --drop-caps preserves CAP_NET_BIND_SERVICE when a fallback uses privileged ListenPort=443. */
+    nc_test_linux_reset(); nc_test_poll_script(0,NULL);
+    nc_test_caps_config(caps_initial,false);
+    nc_test_config_input((nc_span){(const uint8_t *)p0,sizeof p0-1});
+    nc_test_second_config_input((nc_span){(const uint8_t *)p1,sizeof p1-1});
+    char *drop[]={"nc","--config","synthetic","--fallback-config","synthetic-second",
+        "--drop-caps","--route","10.10.31.1/32","--router-gateway","172.31.32.1"};
+    char *out=NULL,*err=NULL; size_t olen=0,elen=0;
+    FILE *o=open_memstream(&out,&olen),*e=open_memstream(&err,&elen); NC_ASSERT(o && e);
+    NC_ASSERT(nc_cli_execute((int)(sizeof drop/sizeof *drop),drop,o,e)==0);
+    fclose(o); fclose(e);
+    NC_ASSERT(strstr(err,"io_diag caps_dropped=1 caps_kept=net_admin,net_bind_service\n"));
+    nc_test_caps_state snap=nc_test_caps_snapshot();
+    NC_ASSERT((snap.effective & CAP_BIT(CAP_NET_BIND_SERVICE))!=0);
+    NC_ASSERT((snap.effective & CAP_BIT(CAP_NET_RAW))==0);
+    NC_ASSERT(!nc_test_open_fds());
+    free(out); free(err);
+}
 const nc_test_case nc_cli_tests[]={
+    {"cli","antiblock_cli_parses_flags_validates_bounds_and_rejects_conflicts",antiblock_cli_parses_flags_validates_bounds_and_rejects_conflicts},
+    {"cli","dns_endpoint_offline_check_config_print_plan_and_startup_failure",dns_endpoint_offline_check_config_print_plan_and_startup_failure},
+    {"cli","fallback_cli_loads_multiple_configs_and_keeps_privileged_bind_cap",fallback_cli_loads_multiple_configs_and_keeps_privileged_bind_cap},
+    {"cli","wave2_tun_writer_and_zero_copy_cli_bounds_and_dependencies",wave2_tun_writer_and_zero_copy_cli_bounds_and_dependencies},
+    {"cli","drop_caps_filters_all_sets_before_poll",drop_caps_filters_all_sets_before_poll},
+    {"cli","drop_caps_accounts_for_direct_tx_restart_priority",drop_caps_accounts_for_direct_tx_restart_priority},
+    {"cli","drop_caps_respects_initial_caps_and_port_threshold",drop_caps_respects_initial_caps_and_port_threshold},
+    {"cli","drop_caps_aborts_on_every_step_failure",drop_caps_aborts_on_every_step_failure},
+    {"cli","drop_caps_preserves_udp_rebind_and_egress_cleanup",drop_caps_preserves_udp_rebind_and_egress_cleanup},
+    {"cli","drop_caps_is_opt_in_and_preserves_the_legacy_journal",drop_caps_is_opt_in_and_preserves_the_legacy_journal},
+    {"cli","drop_caps_covers_the_whole_tunnel_group",drop_caps_covers_the_whole_tunnel_group},
+    {"cli","udp_rx_reader_cli_accepts_cheap_sender_writer_queues_and_pins",udp_rx_reader_cli_accepts_cheap_sender_writer_queues_and_pins},
+    {"cli","udp_rx_ring_cli_bounds_and_dependencies",udp_rx_ring_cli_bounds_and_dependencies},
+    {"cli","tun_writer_path_cli_defaults_and_explicit_tun",tun_writer_path_cli_defaults_and_explicit_tun},
+    {"cli","tun_writer_gso_tcp_cli_accepts_values_and_orders",tun_writer_gso_tcp_cli_accepts_values_and_orders},
+    {"cli","tun_writer_gso_tcp_cli_rejects_before_config",tun_writer_gso_tcp_cli_rejects_before_config},
+    {"cli","tun_writer_gso_psh_cli_accepts_values_and_orders",tun_writer_gso_psh_cli_accepts_values_and_orders},
+    {"cli","tun_writer_gso_psh_cli_rejects_before_config",tun_writer_gso_psh_cli_rejects_before_config},
+    {"cli","tun_writer_gso_psh_netplan_requires_tcp_before_io",tun_writer_gso_psh_netplan_requires_tcp_before_io},
+    {"cli","tun_writer_gso_options_cli_values_and_dependencies",tun_writer_gso_options_cli_values_and_dependencies},
+    {"cli","tun_writer_gso_drop_cli_values_defaults_and_dependencies",tun_writer_gso_drop_cli_values_defaults_and_dependencies},
+    {"cli","tun_writer_path_cli_rejects_invalid_before_config",tun_writer_path_cli_rejects_invalid_before_config},
+    {"cli","tun_writer_path_cli_checks_dependencies_in_both_orders",tun_writer_path_cli_checks_dependencies_in_both_orders},
+    {"cli","tun_writer_path_cli_accepts_queue_and_sender_combination",tun_writer_path_cli_accepts_queue_and_sender_combination},
+    {"cli","cpu_pin_cli_rejects_invalid_values_and_duplicate_roles_before_config",cpu_pin_cli_rejects_invalid_values_and_duplicate_roles_before_config},
+    {"cli","cpu_pin_cli_rejects_mixed_selectors_in_both_orders_before_config",cpu_pin_cli_rejects_mixed_selectors_in_both_orders_before_config},
+    {"cli","cpu_pin_cli_matches_explicit_plan_and_accepts_role_order_and_bounds",cpu_pin_cli_matches_explicit_plan_and_accepts_role_order_and_bounds},
+    {"cli","cpu_pin_cli_requires_owner_and_every_active_worker",cpu_pin_cli_requires_owner_and_every_active_worker},
+    {"cli","cpu_affinity_pack_cli_accepts_nice_and_inline_sender_tuning",cpu_affinity_pack_cli_accepts_nice_and_inline_sender_tuning},
+    {"cli","cpu_affinity_pack_cli_rejects_conflicts_and_malformed_before_config",cpu_affinity_pack_cli_rejects_conflicts_and_malformed_before_config},
+    {"cli","crypto_startup_line_matches_runtime_target",crypto_startup_line_matches_runtime_target},
     {"cli","print_plan_reports_exact_public_values_and_real_default_mtu",print_plan_reports_exact_public_values_and_real_default_mtu},
     {"cli","print_plan_all_formats_and_transports_have_no_network_or_write_io",print_plan_all_formats_and_transports_have_no_network_or_write_io},
     {"cli","print_plan_rejects_multiple_addresses_and_ipv6_without_netplan",print_plan_rejects_multiple_addresses_and_ipv6_without_netplan},
@@ -1483,6 +3386,23 @@ const nc_test_case nc_cli_tests[]={
     {"cli","tun_writers_cli_accepts_sender_cheap_auto_combination",tun_writers_cli_accepts_sender_cheap_auto_combination},
     {"cli","writer2_affinity_cli_requires_two_writers_and_bounded_cpu",writer2_affinity_cli_requires_two_writers_and_bounded_cpu},
     {"cli","tun_writer_resume_cli_accepts_bounds_and_writer_modes",tun_writer_resume_cli_accepts_bounds_and_writer_modes},
+    {"cli","tun_queue_cli_defaults_and_explicit_plan",tun_queue_cli_defaults_and_explicit_plan},
+    {"cli","tun_writer_idle_inline_cli_accepts_range_and_any_flag_order",tun_writer_idle_inline_cli_accepts_range_and_any_flag_order},
+    {"cli","tun_writer_idle_inline_cli_rejects_malformed_before_config",tun_writer_idle_inline_cli_rejects_malformed_before_config},
+    {"cli","tun_writer_idle_inline_cli_requires_plain_thread_even_for_zero",tun_writer_idle_inline_cli_requires_plain_thread_even_for_zero},
+    {"cli","tun_writer_idle_inline_cli_accepts_queue_and_sender_combination",tun_writer_idle_inline_cli_accepts_queue_and_sender_combination},
+    {"cli","tun_writer_idle_inline_proto_cli_accepts_modes_and_any_flag_order",tun_writer_idle_inline_proto_cli_accepts_modes_and_any_flag_order},
+    {"cli","tun_writer_idle_inline_proto_cli_rejects_malformed_before_config",tun_writer_idle_inline_proto_cli_rejects_malformed_before_config},
+    {"cli","tun_writer_idle_inline_proto_cli_requires_nonzero_idle_in_any_order",tun_writer_idle_inline_proto_cli_requires_nonzero_idle_in_any_order},
+    {"cli","tun_writer_idle_busy_cli_rejects_malformed_before_config",tun_writer_idle_busy_cli_rejects_malformed_before_config},
+    {"cli","tun_writer_idle_busy_cli_requires_nonzero_idle_and_counter_in_any_order",tun_writer_idle_busy_cli_requires_nonzero_idle_and_counter_in_any_order},
+    {"cli","tun_writer_idle_busy_cli_preserves_default_and_counter_target_checks",tun_writer_idle_busy_cli_preserves_default_and_counter_target_checks},
+    {"cli","tun_writer_idle_busy_tcp_cli_rejects_malformed_before_config",tun_writer_idle_busy_tcp_cli_rejects_malformed_before_config},
+    {"cli","tun_writer_idle_busy_tcp_cli_requires_nonzero_idle_and_counter_in_any_order",tun_writer_idle_busy_tcp_cli_requires_nonzero_idle_and_counter_in_any_order},
+    {"cli","tun_writer_idle_busy_tcp_cli_preserves_default_and_counter_target_checks",tun_writer_idle_busy_tcp_cli_preserves_default_and_counter_target_checks},
+    {"cli","tun_writer_idle_busy_tcp_cli_rejects_udp_proto_in_any_order",tun_writer_idle_busy_tcp_cli_rejects_udp_proto_in_any_order},
+    {"cli","tun_queue_cli_rejects_invalid_before_config",tun_queue_cli_rejects_invalid_before_config},
+    {"cli","tun_queue_cli_accepts_sender_cheap_auto_combination",tun_queue_cli_accepts_sender_cheap_auto_combination},
     {"cli","tun_writer_resume_cli_rejects_invalid_before_config",tun_writer_resume_cli_rejects_invalid_before_config},
     {"cli","tun_writer_resume_cli_accepts_sender_cheap_auto_combination",tun_writer_resume_cli_accepts_sender_cheap_auto_combination},
     {"cli","cheap_syscall_and_clock_cli_validate_before_config",cheap_syscall_and_clock_cli_validate_before_config},
@@ -1496,6 +3416,9 @@ const nc_test_case nc_cli_tests[]={
     {"cli","rps_cli_rejects_invalid_masks_before_config",rps_cli_rejects_invalid_masks_before_config},
     {"cli","rps_cli_rejects_missing_masks_and_duplicate_flags",rps_cli_rejects_missing_masks_and_duplicate_flags},
     {"cli","udp_sender_cli_accepts_explicit_modes_gso_and_cpu_selectors",udp_sender_cli_accepts_explicit_modes_gso_and_cpu_selectors},
+    {"cli","udp_sender_inline_cli_accepts_range_and_any_flag_order",udp_sender_inline_cli_accepts_range_and_any_flag_order},
+    {"cli","udp_sender_inline_cli_rejects_malformed_before_config",udp_sender_inline_cli_rejects_malformed_before_config},
+    {"cli","udp_sender_inline_cli_requires_all_dependencies_even_for_zero",udp_sender_inline_cli_requires_all_dependencies_even_for_zero},
     {"cli","udp_sender_cli_rejects_invalid_flags_before_config_io",udp_sender_cli_rejects_invalid_flags_before_config_io},
     {"cli","udp_sender_manual_affinity_requires_explicit_sender_cpu",udp_sender_manual_affinity_requires_explicit_sender_cpu},
     {"cli","tun_txqueuelen_cli_accepts_decimal_bounds_without_network_io",tun_txqueuelen_cli_accepts_decimal_bounds_without_network_io},
@@ -1503,9 +3426,20 @@ const nc_test_case nc_cli_tests[]={
     {"cli","udp_connect_cli_accepts_supported_readers_and_writers",udp_connect_cli_accepts_supported_readers_and_writers},
     {"cli","cpu_affinity_auto_cli_accepts_all_supported_writer_modes",cpu_affinity_auto_cli_accepts_all_supported_writer_modes},
     {"cli","connected_auto_cli_rejects_malformed_or_incompatible_before_config",connected_auto_cli_rejects_malformed_or_incompatible_before_config},
+    {"cli","cpu_affinity_owner_cli_accepts_writer_modes_and_tuning",cpu_affinity_owner_cli_accepts_writer_modes_and_tuning},
+    {"cli","cpu_affinity_owner_cli_rejects_conflicts_before_config",cpu_affinity_owner_cli_rejects_conflicts_before_config},
     {"cli","cpu_affinity_cli_accepts_bounded_owner_and_existing_workers",cpu_affinity_cli_accepts_bounded_owner_and_existing_workers},
     {"cli","cpu_affinity_cli_rejects_malformed_values_before_config",cpu_affinity_cli_rejects_malformed_values_before_config},
     {"cli","cpu_affinity_cli_requires_worker_modes_in_netplan",cpu_affinity_cli_requires_worker_modes_in_netplan},
+    {"cli","thread_nice_cli_accepts_roles_bounds_and_affinity_modes",thread_nice_cli_accepts_roles_bounds_and_affinity_modes},
+    {"cli","thread_nice_cli_rejects_malformed_selectors_before_config",thread_nice_cli_rejects_malformed_selectors_before_config},
+    {"cli","thread_nice_cli_requires_existing_workers_before_config",thread_nice_cli_requires_existing_workers_before_config},
+    {"cli","thread_sched_cli_accepts_roles_lists_and_repeated_flags",thread_sched_cli_accepts_roles_lists_and_repeated_flags},
+    {"cli","thread_sched_cli_rejects_bad_selectors_before_config",thread_sched_cli_rejects_bad_selectors_before_config},
+    {"cli","thread_sched_cli_requires_workers_and_rejects_nice_overlap",thread_sched_cli_requires_workers_and_rejects_nice_overlap},
+    {"cli","diag_idle_burner_cli_accepts_bounds_affinity_and_flag_order",diag_idle_burner_cli_accepts_bounds_affinity_and_flag_order},
+    {"cli","diag_idle_burner_cli_rejects_invalid_missing_and_repeated_values",diag_idle_burner_cli_rejects_invalid_missing_and_repeated_values},
+    {"cli","diag_idle_burner_cli_requires_affinity_and_rejects_probe",diag_idle_burner_cli_requires_affinity_and_rejects_probe},
     {"cli","router_egress_ignores_the_address_prefix",router_egress_ignores_the_address_prefix},
     {"cli","router_egress_requires_exact_ipv4_source_and_single_profile",router_egress_requires_exact_ipv4_source_and_single_profile},
     {"cli","multi_profile_preflight",multi_profile_preflight},
@@ -1529,6 +3463,7 @@ const nc_test_case nc_cli_tests[]={
     {"cli","stdin_delivery_does_not_open_config_or_network",stdin_delivery_does_not_open_config_or_network},
     {"cli","crypto_and_engine_failure_precede_linux_mutation",crypto_and_engine_failure_precede_linux_mutation},
     {"cli","shutdown_mask_covers_startup_and_route_cleanup",shutdown_mask_covers_startup_and_route_cleanup},
+    {"cli","shutdown_close_error_reaches_cli_after_signal",shutdown_close_error_reaches_cli_after_signal},
     {"cli","loop_startup_clock_error_has_cli_diagnostic",loop_startup_clock_error_has_cli_diagnostic},
 };
 const size_t nc_cli_test_count=sizeof nc_cli_tests/sizeof nc_cli_tests[0];

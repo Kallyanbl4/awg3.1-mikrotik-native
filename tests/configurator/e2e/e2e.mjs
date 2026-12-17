@@ -93,7 +93,7 @@ test('the content security policy stops a request from the page', async () => {
 });
 
 for (const [name, text, expected] of [
-  ['a host name in Endpoint', config.replace('203.0.113.10:51820', 'vpn.example.com:51820'), /IP/],
+  ['an IPv6 address in Endpoint', config.replace('203.0.113.10:51820', '[2001:db8::1]:51820'), /IPv6/],
   ['PostUp', config.replace('[Peer]', 'PostUp = iptables -F\n[Peer]'), /PostUp/],
   ['a broken key', config.replace(publicKey, 'not-a-key'), /PublicKey/],
 ]) test(`${name} is refused and hides the commands`, async () => {
@@ -115,7 +115,7 @@ test('an empty config is stopped by the browser before any processing', async ()
 });
 
 test('an error message never repeats a key', async () => {
-  await generate(config.replace('203.0.113.10:51820', 'vpn.example.com:51820'));
+  await generate(config.replace('203.0.113.10:51820', '[2001:db8::1]:51820'));
   assert.equal((await page.textContent('#error')).includes(privateKey), false);
 });
 

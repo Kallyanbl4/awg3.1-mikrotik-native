@@ -5,6 +5,8 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
 
 static nc_crypto *create(void) {
     nc_crypto *c = NULL;
@@ -56,6 +58,44 @@ static void hp_kats(nc_crypto *c) {
 }
 static void test_go_hp_counter0(void) {
     nc_crypto *c = create(); hp_kats(c); destroy(c);
+}
+static void test_changing_iv_against_fresh_context(void) {
+    nc_crypto *c = create();
+    EVP_CIPHER *cipher = EVP_CIPHER_fetch(NULL, "CHACHA20", "provider=default");
+    NC_ASSERT(cipher != NULL);
+    const size_t sizes[] = {0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256};
+    const nc_span keys[] = {nc_fixture_chacha20_rfc8439_input_key, nc_fixture_hp_kind_1_input_key};
+    uint8_t input[256], expected[256], buf[258], nonce[12], iv[16], final[16];
+    for (size_t j = 0; j < sizeof input; ++j) input[j] = (uint8_t)j;
+    for (unsigned i = 0; i < 4096; ++i) {
+        size_t size = sizes[i % (sizeof sizes / sizeof sizes[0])];
+        nc_span key = keys[(i / 97) % 2];
+        uint32_t counter = i % 3 == 0 ? 0 : i % 3 == 1 ? 1 : UINT32_MAX - 3;
+        nc_store_le32(nonce, i ^ UINT32_C(0x81927364));
+        nc_store_le64(nonce + 4, (uint64_t)i << 32 | (4095u - i));
+        nc_store_le32(iv, counter); memcpy(iv + 4, nonce, sizeof nonce);
+        /* A fresh keyed context with Final is independent of the adapter's
+         * cached key and unfinished partial block from the previous packet. */
+        EVP_CIPHER_CTX *reference = EVP_CIPHER_CTX_new();
+        NC_ASSERT(reference != NULL);
+        int len = 0;
+        NC_ASSERT(EVP_EncryptInit_ex2(reference, cipher, key.data, iv, NULL) == 1);
+        if (size) NC_ASSERT(EVP_EncryptUpdate(reference, expected, &len, input, (int)size) == 1 && len == (int)size);
+        NC_ASSERT(EVP_EncryptFinal_ex(reference, final, &len) == 1 && !len);
+        EVP_CIPHER_CTX_free(reference);
+        memset(buf, 0xa5, sizeof buf);
+        if (i & 1) memcpy(buf + 1, input, size);
+        nc_span plain = {i & 1 ? buf + 1 : input, size};
+        if (!size) plain.data = NULL;
+        nc_buf out = {buf + 1, size, SIZE_MAX};
+        NC_ASSERT(nc_chacha_xor(c, key.data, nonce, counter, plain, &out) == NC_OK);
+        NC_ASSERT(out.len == size && !memcmp(out.data, expected, size));
+        NC_ASSERT(buf[0] == 0xa5 && buf[size + 1] == 0xa5);
+        if (i % 127 == 0) hp_kats(c);
+    }
+    EVP_CIPHER_free(cipher);
+    hp_kats(c);
+    destroy(c);
 }
 static void test_limits_overlap_overflow(void) {
     nc_crypto *c = create();
@@ -119,17 +159,26 @@ static void test_faults_and_10000_reuse(void) {
         nc_buf out = {buf + 1,64,99};
         nc_test_crypto_fault(c, NC_CRYPTO, i);
         hp_kats(other);
+        if (i <= 2) ERR_raise(ERR_LIB_EVP, i & 1 ? ERR_R_MALLOC_FAILURE : ERR_R_INTERNAL_ERROR);
         nc_status status = nc_chacha_xor(c, nc_fixture_chacha20_rfc8439_input_key.data,
             nc_fixture_chacha20_rfc8439_input_nonce.data, 1, nc_fixture_chacha20_rfc8439_input_plaintext, &out);
         nc_test_crypto_fault(c, NC_OK, 0);
         NC_ASSERT(nc_test_crypto_live() == live);
         if (status == NC_OK) break;
         NC_ASSERT(status == NC_CRYPTO && !out.len);
+        NC_ASSERT(ERR_peek_error() == 0);
         bytes_are(buf + 1, 64, 0);
         NC_ASSERT(buf[0] == 0xa5 && buf[65] == 0xa5);
         ++failed; hp_kats(c);
     }
-    NC_ASSERT(failed == 3);
+    NC_ASSERT(failed == 2); /* Init, Update; stream Final produces no bytes. */
+    nc_buf empty_out = {NULL,0,99};
+    nc_test_crypto_fault(c, NC_CRYPTO, 1);
+    ERR_raise(ERR_LIB_EVP, ERR_R_INTERNAL_ERROR);
+    NC_ASSERT(nc_chacha_xor(c, nc_fixture_hp_kind_4_input_key.data,
+        nc_fixture_hp_kind_4_input_prefix.data, 0, (nc_span){NULL,0}, &empty_out) == NC_CRYPTO);
+    NC_ASSERT(!empty_out.len && ERR_peek_error() == 0);
+    nc_test_crypto_fault(c, NC_OK, 0); hp_kats(c);
     nc_test_crypto_fault(c, NC_NOMEM, 1); hp_kats(c); nc_test_crypto_fault(c, NC_OK, 0);
     nc_crypto_counts before = nc_test_crypto_counts();
     for (unsigned i = 0; i < 10000; ++i) { hp_kats(c); NC_ASSERT(nc_test_crypto_live() == live); }
@@ -141,10 +190,49 @@ static void test_faults_and_10000_reuse(void) {
     printf("HP: %u fault boundaries wiped/recovered; 10000 x 4 KATs x 4 operations; acquisitions=0 fetches=0 contexts=0 OpenSSL-malloc/realloc=0 live=%zu\n", failed, live);
     nc_crypto_free(other); destroy(c);
 }
+
+static void test_key_reuse_and_switch(void) {
+    nc_crypto *c = create();
+    nc_crypto_counts before = nc_test_crypto_counts();
+    const nc_span key = nc_fixture_chacha20_rfc8439_input_key;
+    const nc_span nonce = nc_fixture_chacha20_rfc8439_input_nonce;
+    const nc_span plain = nc_fixture_chacha20_rfc8439_input_plaintext;
+    const nc_span wire = nc_fixture_chacha20_rfc8439_expected_ciphertext;
+    kat(c, key, nonce, 1, plain, wire);
+    NC_ASSERT(nc_test_crypto_counts().key_installs == before.key_installs + 1);
+    for (unsigned i = 0; i < 1000; ++i) kat(c, key, nonce, 1, plain, wire);
+    NC_ASSERT(nc_test_crypto_counts().key_installs == before.key_installs + 1);
+    NC_ASSERT(!nc_equal(key, nc_fixture_hp_kind_1_input_key));
+    hp_kats(c);
+    nc_crypto_counts changed = nc_test_crypto_counts();
+    NC_ASSERT(changed.key_installs > before.key_installs + 1);
+    kat(c, key, nonce, 1, plain, wire);
+    NC_ASSERT(nc_test_crypto_counts().key_installs == changed.key_installs + 1);
+    destroy(c); /* The owner-free observer verifies every byte, including key. */
+}
+
+static void test_preflight_error_queue(void) {
+    nc_crypto *c = create();
+    uint8_t bytes[65];
+    nc_buf out = {bytes,sizeof bytes,99};
+    const uint8_t *key = nc_fixture_chacha20_rfc8439_input_key.data;
+    const uint8_t *nonce = nc_fixture_chacha20_rfc8439_input_nonce.data;
+    ERR_raise(ERR_LIB_EVP, ERR_R_MALLOC_FAILURE);
+    NC_ASSERT(nc_chacha_xor(c, key, nonce, UINT32_MAX, (nc_span){bytes,65}, &out) == NC_LIMIT);
+    NC_ASSERT(!out.len && ERR_peek_error() == 0);
+    ERR_raise(ERR_LIB_EVP, ERR_R_INTERNAL_ERROR);
+    NC_ASSERT(nc_chacha_xor(c, NULL, nonce, 0, (nc_span){bytes,16}, &out) == NC_INVALID);
+    NC_ASSERT(!out.len && ERR_peek_error() == 0);
+    hp_kats(c);
+    destroy(c);
+}
 const nc_test_case nc_header_stream_tests[] = {
     {"header-stream", "rfc_counter1", test_rfc_counter1},
     {"header-stream", "go_hp_counter0", test_go_hp_counter0},
+    {"header-stream", "changing_iv_against_fresh_context", test_changing_iv_against_fresh_context},
     {"header-stream", "limits_overlap_overflow", test_limits_overlap_overflow},
     {"header-stream", "faults_and_10000_reuse", test_faults_and_10000_reuse},
+    {"header-stream", "key_reuse_and_switch", test_key_reuse_and_switch},
+    {"header-stream", "preflight_error_queue", test_preflight_error_queue},
 };
 const size_t nc_header_stream_test_count = sizeof nc_header_stream_tests / sizeof nc_header_stream_tests[0];

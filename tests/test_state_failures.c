@@ -25,9 +25,11 @@ static void accepted_large_tx(nc_crypto *c,nc_engine *e,nc_time now,bool outboun
 static void malformed_receive_clears_all_public_output(void) {
     nc_crypto *c=NULL; nc_settings s; NC_ASSERT(nc_crypto_new(&c)==NC_OK);
     nc_engine *e=nc_test_empty(c,&s,(nc_time){0,1,0}); uint8_t bytes[32]={0};
-    nc_buf ip={bytes,sizeof bytes,32}; nc_rx_result r={true,true,true};
+    nc_buf ip={bytes,sizeof bytes,32}; nc_rx_result r={.accept_endpoint=true,
+        .handshake_complete=true,.keepalive=true,.transport=true,.counter=42,.epoch=42};
     NC_ASSERT(nc_engine_receive(e,(nc_span){bytes,3},nc_test_source,(nc_time){0,1,0},&ip,&r)==NC_DROP);
     NC_ASSERT(!ip.len && !r.accept_endpoint && !r.handshake_complete && !r.keepalive);
+    NC_ASSERT(!r.transport && !r.counter && !r.epoch);
     nc_engine_free(e); nc_crypto_free(c);
 }
 /* Breaks if forged full64 counters, AEAD-valid invalid IP, or failed accept
@@ -41,11 +43,15 @@ static void forged_and_invalid_ip_snapshot_then_legitimate_once(void) {
     nc_wg *sender=fixture_sender(c,&f); uint8_t bytes[1600],bad[1600],p[24],delivered[1600];
     nc_buf wire={bytes,sizeof bytes,0},ip={delivered,sizeof delivered,0}; nc_rx_result r;
     nc_endpoint forged={{203,0,113,99},4567}; nc_test_ip4(p,false);
+    /* Caller storage can be an unpublished TUN slot. No failed receive may
+     * expose tentative plaintext there, even when AEAD already succeeded. */
+    memset(delivered,0xa5,sizeof delivered);
     sender->current->send_counter=UINT64_C(4294967300);
     NC_ASSERT(nc_wg_seal(sender,4,(nc_span){p,24},f.now,180000,&wire)==NC_OK);
     memcpy(bad,bytes,wire.len); bad[wire.len-1]^=1;
     NC_ASSERT(nc_test_engine_same_state(a,b));
     NC_ASSERT(nc_engine_receive(b,(nc_span){bad,wire.len},forged,f.now,&ip,&r)==NC_AUTH && !ip.len);
+    for (size_t i=0;i<sizeof delivered;++i) NC_ASSERT(delivered[i]==0xa5);
     NC_ASSERT(!r.accept_endpoint && !r.keepalive && !r.handshake_complete && nc_test_engine_same_state(a,b));
     for (unsigned which=0;which<4;++which) {
         nc_test_ip4(p,false);
@@ -55,15 +61,18 @@ static void forged_and_invalid_ip_snapshot_then_legitimate_once(void) {
         if (which==3) p[0]=0;
         NC_ASSERT(nc_wg_seal(sender,4,(nc_span){p,24},f.now,180000,&wire)==NC_OK);
         NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},forged,f.now,&ip,&r)==NC_DROP && !ip.len && !r.accept_endpoint);
+        for (size_t i=0;i<sizeof delivered;++i) NC_ASSERT(delivered[i]==0xa5);
         NC_ASSERT(nc_test_engine_same_state(a,b));
     }
     nc_test_ip4(p,false);
     NC_ASSERT(nc_wg_seal(sender,4,(nc_span){p,24},f.now,180000,&wire)==NC_OK);
     nc_test_crypto_fault(c,NC_CRYPTO,1);
     NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},forged,f.now,&ip,&r)==NC_CRYPTO && !ip.len && !r.accept_endpoint);
+    for (size_t i=0;i<sizeof delivered;++i) NC_ASSERT(delivered[i]==0xa5);
     nc_test_crypto_fault(c,NC_CRYPTO,0); NC_ASSERT(nc_test_engine_same_state(a,b));
     ip.cap=23;
     NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},forged,f.now,&ip,&r)==NC_LIMIT && !ip.len && !r.accept_endpoint && nc_test_engine_same_state(a,b));
+    for (size_t i=0;i<sizeof delivered;++i) NC_ASSERT(delivered[i]==0xa5);
     ip.cap=sizeof delivered;
     memset(delivered,0xa5,sizeof delivered); nc_test_wg_accept_fault(true);
     NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},forged,f.now,&ip,&r)==NC_INVALID && !ip.len && !r.accept_endpoint);
@@ -73,6 +82,9 @@ static void forged_and_invalid_ip_snapshot_then_legitimate_once(void) {
     NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},nc_test_source,f.now,&ip,&r)==NC_OK && ip.len==24 && r.accept_endpoint);
     NC_ASSERT(!memcmp(ip.data,p,24) && !b->wg->rx.active && !b->wg->rx.len);
     NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,wire.len},forged,f.now,&ip,&r)==NC_REPLAY && !ip.len && !r.accept_endpoint);
+    /* Resetting len is not permission to erase a caller's previous result. */
+    NC_ASSERT(!memcmp(delivered,p,24));
+    for (size_t i=24;i<sizeof delivered;++i) NC_ASSERT(delivered[i]==0xa5);
     nc_engine_free(a); nc_engine_free(b); nc_wg_free(sender); nc_crypto_free(c);
 }
 static void owner_calloc_failures_and_final_generation_ticket(void) {

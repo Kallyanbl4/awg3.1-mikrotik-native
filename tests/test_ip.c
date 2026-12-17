@@ -221,6 +221,160 @@ static void test_ipv6_and_defensive_short_spans_stay_inline(void) {
     p[0] = 0x70; NC_ASSERT(!nc_ip_is_ipv4_udp((nc_span){p,28}));
 }
 
+static void test_tcp_classification_handles_options_extensions_and_fragments(void) {
+    nc_settings s=settings6();uint8_t p[128],before[128];size_t n;
+    const unsigned fragments[]={0,0x4000,0x2000,1,0x2001,0x1fff};
+    for(unsigned ihl=5;ihl<=15;++ihl)for(unsigned f=0;f<sizeof fragments/sizeof fragments[0];++f) {
+        size_t len=ihl*4;
+        ipv4(p,len,ihl,false);memset(p+20,1,len-20);be16(p+6,fragments[f]);
+        for(unsigned proto=0;proto<2;++proto) {
+            p[9]=proto ? 17 : 6;memcpy(before,p,len);
+            NC_ASSERT(nc_ip_validate((nc_span){p,len},&s,false,&n)==NC_OK && n==len);
+            NC_ASSERT(nc_ip_is_tcp((nc_span){p,n})==!proto && !memcmp(before,p,len));
+        }
+    }
+    const uint8_t protocols[]={6,17,59,50};
+    for(unsigned chain=0;chain<2;++chain)for(unsigned proto=0;proto<sizeof protocols;++proto) {
+        size_t len=chain ? 84 : 40;
+        ipv6(p,len,false);
+        if(chain) { /* Hop-by-hop -> routing -> destination -> AH -> fragment. */
+            p[6]=0;p[40]=43;p[48]=60;p[56]=51;p[64]=44;p[65]=1;p[76]=protocols[proto];
+        } else p[6]=protocols[proto];
+        memcpy(before,p,len);
+        NC_ASSERT(nc_ip_validate((nc_span){p,len},&s,false,&n)==NC_OK && n==len);
+        NC_ASSERT(nc_ip_is_tcp((nc_span){p,n})==(proto==0) && !memcmp(before,p,len));
+    }
+    /* Fragment next-header remains usable even without upper-layer bytes.
+     * A non-first fragment cannot supply a following extension header. */
+    for(unsigned offset=0;offset<2;++offset)for(unsigned proto=0;proto<2;++proto) {
+        ipv6(p,48,false);p[6]=44;p[40]=proto ? 17 : 6;be16(p+42,offset ? 8 : 1);
+        NC_ASSERT(nc_ip_validate((nc_span){p,48},&s,false,&n)==NC_OK &&
+            nc_ip_is_tcp((nc_span){p,n})==!proto);
+    }
+    ipv6(p,56,false);p[6]=44;p[40]=60;be16(p+42,8);p[48]=6;
+    NC_ASSERT(nc_ip_validate((nc_span){p,56},&s,false,&n)==NC_OK && !nc_ip_is_tcp((nc_span){p,n}));
+    be16(p+42,0);
+    NC_ASSERT(nc_ip_validate((nc_span){p,56},&s,false,&n)==NC_OK && nc_ip_is_tcp((nc_span){p,n}));
+    ipv4(p,20,5,false);p[9]=6;
+    for(size_t len=0;len<20;++len)NC_ASSERT(!nc_ip_is_tcp((nc_span){p,len}));
+    ipv6(p,48,false);p[6]=6;
+    for(size_t len=0;len<40;++len)NC_ASSERT(!nc_ip_is_tcp((nc_span){p,len}));
+    p[6]=60;p[40]=6;p[41]=1;NC_ASSERT(!nc_ip_is_tcp((nc_span){p,48}));
+    p[41]=0;NC_ASSERT(!nc_ip_is_tcp((nc_span){p,47}));
+    p[6]=51;NC_ASSERT(!nc_ip_is_tcp((nc_span){p,48}));
+    NC_ASSERT(!nc_ip_is_tcp((nc_span){NULL,0}) && !nc_ip_is_tcp((nc_span){NULL,40}));
+    p[0]=0x70;NC_ASSERT(!nc_ip_is_tcp((nc_span){p,48}));
+}
+
+static void test_tcp_payload_ipv4_and_tcp_options(void) {
+    nc_settings s;nc_test_settings(&s);uint8_t p[128],before[128];size_t n;
+    const uint8_t flags[]={0x10,0x02,0x01,0x04}; /* ACK, SYN, FIN, RST. */
+    for(unsigned ihl=5;ihl<=15;++ihl)for(unsigned offset=5;offset<=15;++offset)
+        for(unsigned data=0;data<2;++data)for(unsigned flag=0;flag<sizeof flags;++flag) {
+            size_t at=ihl*4,len=at+offset*4+data;
+            ipv4(p,len,ihl,false);p[9]=6;memset(p+20,1,at-20);
+            p[at+12]=(uint8_t)(offset<<4);p[at+13]=flags[flag];
+            memset(p+at+20,1,offset*4-20);memcpy(before,p,len);
+            NC_ASSERT(nc_ip_validate((nc_span){p,len},&s,false,&n)==NC_OK && n==len);
+            NC_ASSERT(nc_ip_tcp_has_payload((nc_span){p,n})==(data!=0) && !memcmp(before,p,len));
+        }
+    ipv4(p,41,5,false);p[32]=0x50;
+    NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,41})); /* UDP. */
+}
+static void test_tcp_payload_ipv6_options_and_extensions(void) {
+    nc_settings s=settings6();uint8_t p[192],before[192];size_t n;
+    const uint8_t flags[]={0x10,0x02,0x01,0x04};
+    for(unsigned offset=5;offset<=15;++offset)for(unsigned data=0;data<2;++data)
+        for(unsigned flag=0;flag<sizeof flags;++flag) {
+            size_t len=40+offset*4+data;ipv6(p,len,false);p[6]=6;
+            p[52]=(uint8_t)(offset<<4);p[53]=flags[flag];
+            memset(p+60,1,offset*4-20);memcpy(before,p,len);
+            NC_ASSERT(nc_ip_validate((nc_span){p,len},&s,false,&n)==NC_OK && n==len);
+            NC_ASSERT(nc_ip_tcp_has_payload((nc_span){p,n})==(data!=0) && !memcmp(before,p,len));
+        }
+    const uint8_t extensions[]={0,43,60,44,51};
+    for(unsigned extension=0;extension<sizeof extensions;++extension)
+        for(unsigned data=0;data<2;++data) {
+            size_t at=extensions[extension]==51 ? 52 : 48,len=at+24+data;
+            ipv6(p,len,false);p[6]=extensions[extension];p[40]=6;
+            if(extensions[extension]==51)p[41]=1;
+            p[at+12]=0x60;memcpy(before,p,len);
+            NC_ASSERT(nc_ip_validate((nc_span){p,len},&s,false,&n)==NC_OK && n==len);
+            NC_ASSERT(nc_ip_tcp_has_payload((nc_span){p,n})==(data!=0) && !memcmp(before,p,len));
+        }
+    for(unsigned data=0;data<2;++data) {
+        size_t len=84+20+data;ipv6(p,len,false);
+        /* Hop-by-hop -> routing -> destination -> AH -> atomic fragment -> TCP. */
+        p[6]=0;p[40]=43;p[48]=60;p[56]=51;p[64]=44;p[65]=1;p[76]=6;p[96]=0x50;
+        memcpy(before,p,len);
+        NC_ASSERT(nc_ip_validate((nc_span){p,len},&s,false,&n)==NC_OK && n==len);
+        NC_ASSERT(nc_ip_tcp_has_payload((nc_span){p,n})==(data!=0) && !memcmp(before,p,len));
+    }
+    const uint8_t protocols[]={17,50,59};
+    for(unsigned proto=0;proto<sizeof protocols;++proto) {
+        ipv6(p,61,false);p[6]=protocols[proto];p[52]=0x50;
+        NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,61}));
+    }
+}
+static void test_tcp_payload_fragments_stay_opaque(void) {
+    nc_settings s=settings6();uint8_t p[80];size_t n;
+    const unsigned fragments4[]={0,0x4000,0x2000,1,0x2001,0x1fff};
+    for(unsigned f=0;f<sizeof fragments4/sizeof fragments4[0];++f) {
+        ipv4(p,41,5,false);p[9]=6;p[32]=0x50;be16(p+6,fragments4[f]);
+        NC_ASSERT(nc_ip_validate((nc_span){p,41},&s,false,&n)==NC_OK);
+        NC_ASSERT(nc_ip_tcp_has_payload((nc_span){p,n})==(f<2));
+    }
+    const unsigned fragments6[]={0,1,8,9,0xfff8};
+    for(unsigned f=0;f<sizeof fragments6/sizeof fragments6[0];++f) {
+        ipv6(p,69,false);p[6]=44;p[40]=6;be16(p+42,fragments6[f]);p[60]=0x50;
+        NC_ASSERT(nc_ip_validate((nc_span){p,69},&s,false,&n)==NC_OK);
+        NC_ASSERT(nc_ip_tcp_has_payload((nc_span){p,n})==(f==0));
+        /* Non-first bytes must not be interpreted as destination/TCP headers. */
+        ipv6(p,77,false);p[6]=44;p[40]=60;be16(p+42,fragments6[f]);p[48]=6;p[68]=0x50;
+        NC_ASSERT(nc_ip_validate((nc_span){p,77},&s,false,&n)==NC_OK);
+        NC_ASSERT(nc_ip_tcp_has_payload((nc_span){p,n})==(f==0));
+    }
+}
+static void test_tcp_payload_rejects_short_lengths_and_offsets(void) {
+    uint8_t p[128];
+    ipv4(p,41,5,false);p[9]=6;p[32]=0x50;
+    for(size_t len=0;len<41;++len)NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,len}));
+    for(size_t len=20;len<40;++len) {
+        be16(p+2,len);NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,len}));
+    }
+    be16(p+2,40);NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,41}));
+    be16(p+2,41);
+    for(unsigned ihl=0;ihl<5;++ihl) {
+        p[0]=(uint8_t)(0x40|ihl);NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,41}));
+    }
+    p[0]=0x4f;NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,41}));
+    for(unsigned family=4;family<=6;family+=2) {
+        size_t at=family==4 ? 20 : 40,len=at+21;
+        if(family==4){ipv4(p,len,5,false);p[9]=6;}else{ipv6(p,len,false);p[6]=6;}
+        for(unsigned offset=0;offset<16;++offset) {
+            p[at+12]=(uint8_t)(offset<<4);
+            NC_ASSERT(nc_ip_tcp_has_payload((nc_span){p,len})==(offset==5));
+        }
+    }
+    ipv6(p,61,false);p[6]=6;p[52]=0x50;
+    for(size_t len=0;len<61;++len)NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,len}));
+    for(size_t len=40;len<60;++len) {
+        be16(p+4,len-40);NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,len}));
+    }
+    be16(p+4,20);NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,61}));
+    const uint8_t extensions[]={0,43,60,44,51};
+    for(unsigned extension=0;extension<sizeof extensions;++extension) {
+        ipv6(p,47,false);p[6]=extensions[extension];p[40]=6;
+        NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,47}));
+        ipv6(p,69,false);p[6]=extensions[extension];p[40]=6;p[41]=10;p[60]=0x50;
+        if(extensions[extension]!=44)NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,69}));
+    }
+    ipv6(p,69,false);p[6]=51;p[40]=6;p[60]=0x50; /* AH length 8 is invalid. */
+    NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,69}));
+    NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){NULL,0}) && !nc_ip_tcp_has_payload((nc_span){NULL,61}));
+    p[0]=0x70;NC_ASSERT(!nc_ip_tcp_has_payload((nc_span){p,69}));
+}
+
 
 /* Independent byte-oriented checksum oracle: no production parser/checksum
  * helper is reused to construct or segment the expected GSO wire image. */
@@ -386,6 +540,13 @@ static void gso_refuse_mutation(unsigned family,enum gso_mutation change) {
         if (change==GSO_BAD_IP) ip[10]^=1;
         NC_ASSERT(nc_tun_tcp_batch(gso_output,sizeof gso_output,packets,lengths,2,&out)==1);
         gso_zero_single(p[index],lengths[index]);
+        if (family==4) {
+            nc_tun_packet_gso batch,before;uint8_t slots[sizeof p];
+            const uint8_t mac[6]={2,0,0,0,0,1};memcpy(slots,p,sizeof p);
+            memset(&batch,0xa5,sizeof batch);memcpy(&before,&batch,sizeof batch);
+            NC_ASSERT(nc_tun_packet_tcp_batch(&batch,mac,mac,packets,lengths,2,8,NULL)==1);
+            NC_ASSERT(!memcmp(&batch,&before,sizeof batch) && !memcmp(p,slots,sizeof p));
+        }
     }
 }
 #define GSO_FORBID(name,mutation) static void name(void) { gso_refuse_mutation(4,mutation);gso_refuse_mutation(6,mutation); }
@@ -549,7 +710,131 @@ static void gso_real_candidate_requires_both_segment_checksums(void) {
         }
     }
 }
+static void gso_word_checksum_matches_byte_reference(void) {
+    uint8_t bytes[1027];uint32_t random=0x7812ab3fu;
+    for (unsigned trial=0;trial<4096;++trial) {
+        for (size_t i=0;i<sizeof bytes;++i) {
+            random=random*1664525u+1013904223u;bytes[i]=(uint8_t)(random>>24);
+        }
+        size_t offset=trial%4,length=trial<1024 ? trial : (random%1024);
+        uint32_t initial=random,expected=initial;
+        for (size_t i=0;i<length;++i) expected+=(uint32_t)bytes[offset+i]<<(i%2 ? 0 : 8);
+        NC_ASSERT(nc_tun_tcp_test_checksum_sum(bytes+offset,length,initial)==expected);
+    }
+}
+static void packet_gso_singletons_skip_checksum_calls(void) {
+    uint8_t p[2][128];const uint8_t *packets[]={p[0],p[1]};size_t lengths[2];
+    const uint8_t mac[6]={2,1,2,3,4,5};nc_tun_packet_gso batch;
+    for (unsigned reason=0;reason<7;++reason) {
+        for (unsigned i=0;i<2;++i) lengths[i]=gso_packet(p[i],4,23,100+i*23,1+i,false,true);
+        size_t count=2;
+        if (reason==0) count=1;
+        if (reason==1) p[1][20]^=1;
+        if (reason==2) p[1][27]^=1;
+        if (reason==3) p[0][33]|=8;
+        if (reason==4) p[1][33]|=2;
+        if (reason==5) lengths[1]=gso_packet(p[1],4,24,123,2,false,true);
+        if (reason==6) p[1][9]=17;
+        size_t before=nc_tun_tcp_test_checksum_calls();
+        NC_ASSERT(nc_tun_packet_tcp_batch(&batch,mac,mac,packets,lengths,count,8,NULL)==1);
+        NC_ASSERT(nc_tun_tcp_test_checksum_calls()==before);
+    }
+}
+static const uint8_t packet_gso_dst[6]={2,1,2,3,4,5},packet_gso_src[6]={2,6,7,8,9,10};
+static uint16_t packet_gso_be16(const uint8_t *p) { return (uint16_t)((unsigned)p[0]*256+p[1]); }
+static void packet_gso_exact_iovec_header_and_checksums(void) {
+    uint8_t p[3][256],before[sizeof p],expected[80];
+    const uint8_t *packets[]={p[0],p[1],p[2]};size_t lengths[3];
+    memset(p,0xa5,sizeof p);
+    const uint32_t sequence=UINT32_MAX-20;const size_t header=52,total=header+37;
+    for(unsigned i=0;i<3;++i)lengths[i]=gso_packet(p[i],4,i==2?7:15,sequence+i*15,100+i,i==2,true);
+    memcpy(before,p,sizeof p);nc_tun_packet_gso batch;nc_tun_packet_gso_stats stats={0};
+    NC_ASSERT(nc_tun_packet_tcp_batch(&batch,packet_gso_dst,packet_gso_src,packets,lengths,3,8,&stats)==3);
+    NC_ASSERT(batch.segments==3 && batch.bytes==sizeof(struct virtio_net_hdr)+14+total);
+    const uint8_t virtio[]={VIRTIO_NET_HDR_F_NEEDS_CSUM,VIRTIO_NET_HDR_GSO_TCPV4,66,0,15,0,34,0,16,0};
+    NC_ASSERT(sizeof virtio==sizeof batch.vnet && !memcmp(&batch.vnet,virtio,sizeof virtio));
+    NC_ASSERT(batch.vectors[0].iov_base==&batch.vnet && batch.vectors[0].iov_len==sizeof batch.vnet);
+    NC_ASSERT(batch.vectors[1].iov_base==batch.ethernet && batch.vectors[1].iov_len==14);
+    NC_ASSERT(!memcmp(batch.ethernet,packet_gso_dst,6) && !memcmp(batch.ethernet+6,packet_gso_src,6) &&
+        batch.ethernet[12]==8 && !batch.ethernet[13]);
+    NC_ASSERT(batch.vectors[2].iov_base==batch.header && batch.vectors[2].iov_len==header);
+    memcpy(expected,p[0],header);--expected[8];be16(expected+2,total);expected[10]=expected[11]=0;
+    be16(expected+10,(uint16_t)~gso_fold(gso_sum(expected,20,0)));expected[33]=0x18;
+    be16(expected+36,gso_pseudo(expected,20,total-20));
+    NC_ASSERT(!memcmp(batch.header,expected,header));
+    NC_ASSERT(batch.header[8]==56 && packet_gso_be16(batch.header+2)==total &&
+        gso_fold(gso_sum(batch.header,20,0))==65535 &&
+        packet_gso_be16(batch.header+36)==gso_pseudo(batch.header,20,total-20));
+    size_t vector_bytes=0;
+    for(unsigned i=0;i<6;++i)vector_bytes+=batch.vectors[i].iov_len;
+    NC_ASSERT(vector_bytes==batch.bytes);
+    for(unsigned i=0;i<3;++i) {
+        NC_ASSERT(batch.vectors[3+i].iov_base==p[i]+header && batch.vectors[3+i].iov_len==lengths[i]-header);
+        /* Independent segmentation reconstructs each packet with decremented
+         * TTL, its own seq/length/ID, and full TCP/IP checksums. */
+        uint8_t recovered[256],wanted[256];memcpy(recovered,batch.header,header);
+        memcpy(recovered+header,batch.vectors[3+i].iov_base,batch.vectors[3+i].iov_len);
+        be16(recovered+2,lengths[i]);be16(recovered+4,100+i);gso_u32(recovered+24,sequence+i*15);
+        recovered[33]=i==2?0x18:0x10;gso_checksums(recovered,lengths[i],20);
+        memcpy(wanted,p[i],lengths[i]);--wanted[8];wanted[10]=wanted[11]=0;
+        be16(wanted+10,(uint16_t)~gso_fold(gso_sum(wanted,20,0)));
+        NC_ASSERT(!memcmp(recovered,wanted,lengths[i]));
+    }
+    NC_ASSERT(!memcmp(before,p,sizeof p) && !stats.refuse_csum && !stats.refuse_seq && !stats.refuse_flow && !stats.refuse_size);
+}
+static void packet_gso_limits_are_4_8_16_and_65535(void) {
+    uint8_t p[17][96],before[sizeof p];const uint8_t *packets[17];size_t lengths[17];
+    memset(p,0xa5,sizeof p);
+    for(unsigned i=0;i<17;++i){packets[i]=p[i];lengths[i]=gso_packet(p[i],4,16,100+i*16,i+1,false,false);}
+    memcpy(before,p,sizeof p);
+    for(unsigned limit=4;limit<=16;limit*=2) {
+        nc_tun_packet_gso batch;nc_tun_packet_gso_stats stats={0};
+        NC_ASSERT(nc_tun_packet_tcp_batch(&batch,packet_gso_dst,packet_gso_src,packets,lengths,17,limit,&stats)==limit);
+        NC_ASSERT(batch.segments==limit && stats.refuse_size==1 && batch.bytes==sizeof batch.vnet+14+40+limit*16);
+        for(unsigned i=0;i<limit;++i)NC_ASSERT(batch.vectors[3+i].iov_base==p[i]+40 && batch.vectors[3+i].iov_len==16);
+        memset(&stats,0,sizeof stats);
+        NC_ASSERT(nc_tun_packet_tcp_batch(&batch,packet_gso_dst,packet_gso_src,packets,lengths,limit,limit,&stats)==limit);
+        NC_ASSERT(!stats.refuse_size && !memcmp(before,p,sizeof p));
+    }
+    static uint8_t big[2][33000],original[sizeof big];const uint8_t *large[]={big[0],big[1]};size_t large_lengths[2];
+    const size_t chunk=(65536-40)/2;nc_tun_packet_gso batch,untouched;
+    memset(big,0xa5,sizeof big);large_lengths[0]=gso_packet(big[0],4,chunk,100,1,false,false);
+    large_lengths[1]=gso_packet(big[1],4,chunk,100+(uint32_t)chunk,2,false,false);
+    memcpy(original,big,sizeof big);memset(&batch,0xa5,sizeof batch);memcpy(&untouched,&batch,sizeof batch);
+    nc_tun_packet_gso_stats stats={0};
+    NC_ASSERT(nc_tun_packet_tcp_batch(&batch,packet_gso_dst,packet_gso_src,large,large_lengths,2,16,&stats)==1);
+    NC_ASSERT(stats.refuse_size==1 && !memcmp(&batch,&untouched,sizeof batch) && !memcmp(big,original,sizeof big));
+    large_lengths[1]=gso_packet(big[1],4,chunk-1,100+(uint32_t)chunk,2,true,false);memcpy(original,big,sizeof big);
+    memset(&stats,0,sizeof stats);
+    NC_ASSERT(nc_tun_packet_tcp_batch(&batch,packet_gso_dst,packet_gso_src,large,large_lengths,2,16,&stats)==2);
+    NC_ASSERT(packet_gso_be16(batch.header+2)==65535 && batch.bytes==sizeof batch.vnet+14+65535 &&
+        gso_fold(gso_sum(batch.header,20,0))==65535 &&
+        packet_gso_be16(batch.header+36)==gso_pseudo(batch.header,20,65535-20));
+    NC_ASSERT(batch.vectors[3].iov_base==big[0]+40 && batch.vectors[4].iov_base==big[1]+40 &&
+        !memcmp(big,original,sizeof big) && !stats.refuse_size);
+}
+static void packet_gso_refusal_counters_are_distinct(void) {
+    for(unsigned variant=0;variant<5;++variant) {
+        uint8_t p[2][96],before[sizeof p];const uint8_t *packets[]={p[0],p[1]};size_t lengths[2];
+        for(unsigned i=0;i<2;++i)lengths[i]=gso_packet(p[i],4,variant==3&&!i?15:16,100+i*16,i+1,false,false);
+        if(variant==0)p[1][36]^=1;
+        if(variant==1){p[1][27]^=1;gso_checksums(p[1],lengths[1],20);}
+        if(variant==2){p[1][20]^=1;gso_checksums(p[1],lengths[1],20);}
+        if(variant==3){gso_u32(p[1]+24,115);gso_checksums(p[1],lengths[1],20);}
+        if(variant==4)p[0][10]^=1;
+        memcpy(before,p,sizeof p);nc_tun_packet_gso batch;nc_tun_packet_gso_stats stats={0};
+        NC_ASSERT(nc_tun_packet_tcp_batch(&batch,packet_gso_dst,packet_gso_src,packets,lengths,2,8,&stats)==1);
+        NC_ASSERT(stats.refuse_csum==(uint64_t)(variant==0||variant==4) && stats.refuse_seq==(uint64_t)(variant==1) &&
+            stats.refuse_flow==(uint64_t)(variant==2) && stats.refuse_size==(uint64_t)(variant==3));
+        NC_ASSERT(!memcmp(before,p,sizeof p));
+    }
+}
 const nc_test_case nc_ip_tests[] = {
+    {"tun_offload","packet_gso_exact_iovec_header_and_checksums",packet_gso_exact_iovec_header_and_checksums},
+    {"tun_offload","packet_gso_limits_are_4_8_16_and_65535",packet_gso_limits_are_4_8_16_and_65535},
+    {"tun_offload","packet_gso_refusal_counters_are_distinct",packet_gso_refusal_counters_are_distinct},
+    {"tun_offload","gso_word_checksum_matches_byte_reference",gso_word_checksum_matches_byte_reference},
+    {"tun_offload","packet_gso_singletons_skip_checksum_calls",packet_gso_singletons_skip_checksum_calls},
     {"tun_offload","gso_single_tcp_does_not_compute_checksums",gso_single_tcp_does_not_compute_checksums},
     {"tun_offload","gso_udp_does_not_compute_checksums",gso_udp_does_not_compute_checksums},
     {"tun_offload","gso_different_flow_does_not_compute_checksums",gso_different_flow_does_not_compute_checksums},
@@ -597,6 +882,11 @@ const nc_test_case nc_ip_tests[] = {
 
     {"ip","ipv4_udp_writer_classification_preserves_fragments_and_options",test_ipv4_udp_writer_classification_preserves_fragments_and_options},
     {"ip","ipv6_and_defensive_short_spans_stay_inline",test_ipv6_and_defensive_short_spans_stay_inline},
+    {"ip","tcp_classification_handles_options_extensions_and_fragments",test_tcp_classification_handles_options_extensions_and_fragments},
+    {"ip","tcp_payload_ipv4_and_tcp_options",test_tcp_payload_ipv4_and_tcp_options},
+    {"ip","tcp_payload_ipv6_options_and_extensions",test_tcp_payload_ipv6_options_and_extensions},
+    {"ip","tcp_payload_fragments_stay_opaque",test_tcp_payload_fragments_stay_opaque},
+    {"ip","tcp_payload_rejects_short_lengths_and_offsets",test_tcp_payload_rejects_short_lengths_and_offsets},
     {"ip","lengths_options_fragments_preserved",test_lengths_options_fragments_preserved},
     {"ip","malformed_ipv4_and_mtu",test_malformed_ipv4_and_mtu},
     {"ip","directional_cidr_ownership",test_directional_cidr_ownership},

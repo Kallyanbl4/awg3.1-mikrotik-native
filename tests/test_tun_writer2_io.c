@@ -83,15 +83,15 @@ static void tun_writer2_pending_clear_waits_for_second_join(void) {
     sigset_t old;writer2_block_signals(&old);int descriptors[2];writer2_sockets(descriptors);
     NC_ASSERT(!nc_tun_writer_start(io->tun_writer2,descriptors[0]));
     NC_ASSERT(nc_tun_writer_joined(io->tun_writer) && !nc_tun_writer_joined(io->tun_writer2));
-    io->pending=true;io->pending_len=7;memset(io->tx,0x91,7);
-    io->tun_pending_len=24;io->tun_pending_target=NC_TUN_PENDING_QUEUE;memset(io->tun_pending,0x92,24);
+    io->tunnel.pending=true;io->tunnel.pending_len=7;memset(io->tunnel.tx,0x91,7);
+    io->tunnel.tun_pending_len=24;io->tunnel.tun_pending_target=NC_TUN_PENDING_QUEUE;memset(io->tunnel.tun_pending,0x92,24);
     errno=0;nc_linux_pending_clear(io);
-    NC_ASSERT(errno==EBUSY && io->pending && io->pending_len==7 && io->tun_pending_len==24 &&
-        io->tun_pending_target==NC_TUN_PENDING_QUEUE && io->tx[0]==0x91 && io->tun_pending[0]==0x92);
+    NC_ASSERT(errno==EBUSY && io->tunnel.pending && io->tunnel.pending_len==7 && io->tunnel.tun_pending_len==24 &&
+        io->tunnel.tun_pending_target==NC_TUN_PENDING_QUEUE && io->tunnel.tx[0]==0x91 && io->tunnel.tun_pending[0]==0x92);
     NC_ASSERT(!nc_tun_writer_stop(io->tun_writer2));nc_linux_pending_clear(io);
-    NC_ASSERT(!io->pending && !io->pending_len && !io->tun_pending_len && io->tun_pending_target==NC_TUN_PENDING_NONE);
-    for (unsigned i=0;i<7;++i) NC_ASSERT(!io->tx[i]);
-    for (unsigned i=0;i<24;++i) NC_ASSERT(!io->tun_pending[i]);
+    NC_ASSERT(!io->tunnel.pending && !io->tunnel.pending_len && !io->tunnel.tun_pending_len && io->tunnel.tun_pending_target==NC_TUN_PENDING_NONE);
+    for (unsigned i=0;i<7;++i) NC_ASSERT(io->tunnel.tx[i]==0x91);
+    for (unsigned i=0;i<24;++i) NC_ASSERT(!io->tunnel.tun_pending[i]);
     nc_linux_close(io);writer2_close_sockets(descriptors);
     NC_ASSERT(!pthread_sigmask(SIG_SETMASK,&old,NULL));
     NC_ASSERT(!nc_test_open_fds() && writer2_native_fds()==before);
@@ -139,7 +139,7 @@ static void tun_writer2_auto_live_workers_move_with_incoming_cpu_and_rollback(vo
             !nc_tun_writer_start(io->tun_writer2,descriptors[0]));
         if (sender) NC_ASSERT(!nc_udp_sender_start(io->udp_sender,descriptors[0],true,s.endpoint));
         int incoming=0;nc_test_socket_option(SO_INCOMING_CPU,&incoming,sizeof incoming,0);
-        io->udp_rx_messages=1;nc_linux_affinity_auto_check(io,1000);
+        io->tunnel.udp_rx_messages=1;nc_linux_affinity_auto_check(io,&io->tunnel,1000);
         NC_ASSERT(!io->cpu_auto_disabled && io->affinity_auto_moves==1 &&
             io->affinity_owner_cpu==1 && io->affinity_writer_cpu==2 && io->affinity_writer2_cpu==3 &&
             io->affinity_sender_cpu==(sender ? 3 : -1));
@@ -149,10 +149,10 @@ static void tun_writer2_auto_live_workers_move_with_incoming_cpu_and_rollback(vo
         NC_ASSERT(writer_tid>0 && writer2_tid>0 && writer_tid!=writer2_tid);
         if (failure) nc_test_affinity_config(15,0,0,EACCES,0);
         incoming=2;nc_test_socket_option(SO_INCOMING_CPU,&incoming,sizeof incoming,0);
-        ++io->udp_rx_messages;nc_linux_affinity_auto_check(io,6000);
+        ++io->tunnel.udp_rx_messages;nc_linux_affinity_auto_check(io,&io->tunnel,6000);
         NC_ASSERT(io->cpu_auto_collision && io->affinity_auto_moves==1 &&
             nc_test_affinity_snapshot(NULL,0)==first);
-        ++io->udp_rx_messages;nc_linux_affinity_auto_check(io,11000);
+        ++io->tunnel.udp_rx_messages;nc_linux_affinity_auto_check(io,&io->tunnel,11000);
         size_t after=nc_test_affinity_snapshot(notes,32);NC_ASSERT(after<=32);
         if (!failure) {
             /* The syscall fixture also permits CPU1023 to verify that auto

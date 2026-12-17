@@ -13,6 +13,8 @@ typedef struct {
     bool header_protection, random_trailers, disable_cookies;
     uint16_t listen_port, persistent_keepalive, mtu;
     nc_endpoint endpoint;
+    nc_range endpoint_ports;
+    char endpoint_host[256];
     nc_cidr addresses[8], allowed[64];
     size_t address_count, allowed_count;
     uint16_t s[4]; nc_range h[4], cpa, timers[NC_TIMER_COUNT];
@@ -26,6 +28,8 @@ typedef struct {
  * secrets. View lifetime ends at free; free(NULL) is permitted. */
 nc_status nc_config_parse(nc_span text, nc_config **out, nc_config_error *err);
 const nc_settings *nc_config_view(const nc_config *c);
+/* Update resolved IPv4 and/or picked port inside an owned config. */
+nc_status nc_config_set_endpoint(nc_config *c, nc_endpoint endpoint);
 void nc_config_free(nc_config *c);
 /* Strict unsigned decimal scalar or lo-hi, inclusive. Output unchanged on error. */
 nc_status nc_range_parse(nc_span text, uint32_t max, nc_range *out);

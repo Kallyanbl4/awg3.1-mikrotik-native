@@ -8,7 +8,7 @@ def main():
     cc=json.loads(a.cc_json)
     if not isinstance(cc,list) or not cc or not all(isinstance(x,str) and x for x in cc):p.error('compiler argv required')
     root=Path(__file__).resolve().parents[2]
-    flags=['-std=c11','-O1','-Wall','-Wextra','-Werror','-pthread','-DNC_TUN_WRITER_COALESCING=1']
+    flags=['-std=c11','-O1','-Wall','-Wextra','-Werror','-pthread','-I'+str(root/'include'),'-DNC_TUN_WRITER_COALESCING=1']
     if a.ubsan:flags+=['-fsanitize=undefined','-fno-sanitize-recover=all']
     if a.profile:flags+=['-DNC_PIPELINE_PROFILE']
     with tempfile.TemporaryDirectory(prefix='nc31-coalescing-') as d:

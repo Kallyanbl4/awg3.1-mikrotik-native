@@ -375,9 +375,15 @@ static int join_failure(void) {
     CHECK(pair(fds)==0,"joinfail_socketpair");reset_trace(fds[0],RETRY);
     if (create(&writer) || begin(writer,fds[0])) return 1;
     int ready=nc_tun_writer_ready_fd(writer);
+    nc_buf reserve={0};
+    CHECK(!nc_tun_writer_reserve(writer,&reserve) && reserve.cap==MTU && !reserve.len,
+          "joinfail_unpublished_reserve");
+    memset(reserve.data,0xa9,reserve.cap);
     atomic_store(&join_fail_once,true);errno=0;
     CHECK(nc_tun_writer_stop(writer)==-1 && errno==EINVAL &&
           !nc_tun_writer_joined(writer),"failed_join_keeps_owner");
+    for (size_t i=0;i<reserve.cap;++i)
+        CHECK(!reserve.data[i],"failed_join_wipes_unpublished_reserve");
     errno=0;
     CHECK(nc_tun_writer_destroy(writer)==-1 && errno==EBUSY,
           "failed_join_destroy_busy");

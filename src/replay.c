@@ -45,6 +45,15 @@ void nc_replay_commit(nc_replay *r, const nc_replay_update *update) {
     r->last=update->last;
 }
 
+bool nc_replay_is_rejected(const nc_replay *r, uint64_t counter, uint64_t limit) {
+    if (counter>=limit) return true;
+    if (counter>r->last) return false;
+    if (r->last-counter>UINT64_C(8128)) return true;
+    const uint64_t index=(counter>>6)&UINT64_C(127);
+    const uint64_t bit=UINT64_C(1)<<(counter&UINT64_C(63));
+    return (r->ring[index]&bit)!=0;
+}
+
 bool nc_replay_accept(nc_replay *r, uint64_t counter, uint64_t limit) {
     nc_replay_update update;
     if (!nc_replay_prepare(r,counter,limit,&update)) return false;

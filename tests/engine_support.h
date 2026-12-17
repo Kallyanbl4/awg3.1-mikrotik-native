@@ -14,6 +14,7 @@ void nc_test_owner_free(void *p);
 nc_engine *nc_test_established(nc_crypto *c, nc_settings *s, nc_wg_fixture *f);
 void nc_test_pair(nc_crypto *c, nc_settings *sa, nc_settings *sb, nc_engine **a, nc_engine **b, nc_time now);
 void nc_test_exchange(nc_engine *a, nc_engine *b, nc_time now);
+void nc_test_exchange_packet(nc_engine *a, nc_engine *b, nc_time now, nc_span packet, nc_endpoint responder);
 static inline void nc_test_ip4(uint8_t p[24], bool outbound) {
     memset(p,0,24); p[0]=0x45; p[3]=24; p[8]=64; p[9]=17;
     memcpy(p+12,outbound ? "\x0a\x0a\x1f\x03" : "\x0a\x0a\x1f\x01",4);

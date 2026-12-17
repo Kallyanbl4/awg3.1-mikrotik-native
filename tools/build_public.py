@@ -29,7 +29,7 @@ from tools.oracle import load_vectors, render_c_header, fixture_lock
 from tools.release_elf import audit_release_elf
 
 
-SOURCES = ("src/base.c", "src/replay.c", "src/crypto/openssl.c", "src/crypto/cookie_sodium.c", "tests/runner.c", "tests/support.c", "tests/test_base.c",
+SOURCES = ("src/base.c", "src/memset.c", "src/replay.c", "src/crypto/openssl.c", "src/crypto/cookie_sodium.c", "tests/runner.c", "tests/support.c", "tests/test_base.c", "tests/test_wipe.c",
            "tests/test_crypto_base.c", "tests/crypto_faults.c", "tests/test_aead.c",
            "tests/test_cookie_aead.c", "tests/test_header_stream.c", "tests/test_replay.c",
            "src/wg/core.c", "src/wg/adapter.c", "src/wg/cookie.c", "tests/wg_support.c", "tests/test_noise.c", "tests/test_wg_cookie.c",
@@ -39,11 +39,20 @@ SOURCES = ("src/base.c", "src/replay.c", "src/crypto/openssl.c", "src/crypto/coo
            "src/ip.c", "src/codec/padding.c", "tests/test_ip.c", "tests/test_padding.c",
            "src/engine.c", "src/scheduler.c", "src/queue.c", "src/stats.c",
            "tests/engine_support.c", "tests/test_engine.c", "tests/test_scheduler.c", "tests/test_queue.c", "tests/test_state_failures.c",
-           "src/linux/io.c", "src/linux/check_connect.c", "src/linux/rx_worker.c", "src/linux/tun_writer.c", "src/linux/udp_sender.c", "src/linux/packet8.c", "src/linux/packet8_path.c", "src/linux/pipeline_profile.c", "src/linux/matched_window.c", "src/linux/netlink.c", "src/linux/loop.c", "src/linux/loop_wait.c", "src/linux/supervisor.c", "src/main.c",
-           "tests/linux_syscalls.c", "tests/test_check_connect.c", "tests/test_loop_wait.c", "tests/test_io.c", "tests/test_tun_writer2_io.c", "tests/test_clock_counter.c", "tests/test_udp_sender.c", "tests/test_packet8.c", "tests/test_packet8_path.c", "tests/test_netplan.c", "tests/test_cli.c", "tests/test_supervisor.c")
+           "src/linux/io.c", "src/linux/check_connect.c", "src/linux/rx_worker.c", "src/linux/rx_decrypt.c", "src/linux/tx_encrypt.c", "src/linux/tun_writer.c", "src/linux/udp_sender.c", "src/linux/packet8.c", "src/linux/packet8_path.c", "src/linux/pipeline_profile.c", "src/linux/matched_window.c", "src/linux/netlink.c", "src/linux/loop.c", "src/linux/loop_wait.c", "src/linux/supervisor.c", "src/main.c",
+           "tests/linux_syscalls.c", "tests/test_thread_cpu.c", "tests/test_check_connect.c", "tests/test_loop_wait.c", "tests/test_io.c", "tests/test_tun_writer2_io.c", "tests/test_clock_counter.c", "tests/test_udp_sender.c", "tests/test_packet8.c", "tests/test_packet8_path.c", "tests/test_netplan.c", "tests/test_cli.c", "tests/test_supervisor.c",
+           "src/linux/tcp_diag.c", "tests/test_tcp_writer_diag.c", "tests/test_tcp_order_diag.c", "tests/test_tcp_diag_flags.c", "tests/test_tcp_diag_output.c",
+           "tests/test_multi_config.c", "tests/test_multi_io.c", "tests/test_multi_loop.c", "tests/test_multi_report.c",
+           "src/linux/rx_reorder.c", "tests/test_rx_reorder.c", "tests/test_rx_reorder_flags.c", "tests/test_rx_reorder_io.c", "tests/test_rx_reorder_reservation_io.c",
+           "tests/test_rx_decrypt.c", "tests/test_tx_encrypt.c")
 
 
 FIXTURE_HEADER = "build/tests/fixtures.h"
+
+
+ARMV7_CFLAGS = ["-march=armv7-a", "-mfpu=vfpv3-d16",
+                "-mcpu=generic+v7a+vfp3d16-neon-d32"]
+ARMV7_OPENSSL_FLAGS = ["-D__ARM_MAX_ARCH__=7"]
 
 
 RELEASE_OPENSSL_PREFIX = "/usr"
@@ -159,6 +168,8 @@ def build_libraries(records: dict, profile: str, work: Path, env: dict, log: Pat
     target = build["profiles"][profile]
     libdir = private_dir(work / "libs")
     flags = list(build["cflags"])
+    if profile == "armv7":
+        flags.extend(ARMV7_CFLAGS)
     if release_hardened:
         # OpenSSL and libsodium embed source paths in assertion/error strings.
         # Normalize a disposable build root while preserving the source cache.
@@ -172,6 +183,8 @@ def build_libraries(records: dict, profile: str, work: Path, env: dict, log: Pat
              "profile": profile, "build": build, "flags": flags,
              "sodium_build": records["libsodium"]["build"],
              "sources": {name: records[name]["archive_sha256"] for name in ("openssl", "libsodium")}}
+    if profile == "armv7":
+        stamp["openssl_configure_flags"] = list(ARMV7_OPENSSL_FLAGS)
     if release_hardened:
         stamp.update(release_test_rand_removed=True,
                      release_patch_source_sha256=UPSTREAM_DEFAULT_PROVIDER_SHA256,
@@ -215,7 +228,7 @@ def build_libraries(records: dict, profile: str, work: Path, env: dict, log: Pat
             run_command(["perl", "Configure", target["configure"], *build["options"],
                          "--prefix=" + (RELEASE_OPENSSL_PREFIX if release_hardened else str(prefix)),
                          *(["--openssldir=" + RELEASE_OPENSSL_DIR] if release_hardened else []),
-                         *flags], log, cwd=source, env=environment)
+                         *flags, *(ARMV7_OPENSSL_FLAGS if profile == "armv7" else [])], log, cwd=source, env=environment)
             run_command(["make", "-j4", "build_libs"], log, cwd=source, env=environment)
             # No libssl or tools are exported to the test link path.
             shutil.copyfile(source / "libcrypto.a", prefix / "libcrypto.a")

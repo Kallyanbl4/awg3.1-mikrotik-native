@@ -3,17 +3,67 @@
 #include "support.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <openssl/crypto.h>
 
 static nc_crypto_fault_state startup;
 static size_t owned, wiped_owners;
 static nc_crypto_counts counts;
 static const char *provider_name, *aead_name, *stream_name;
+static bool memory_audit_active;
+static nc_crypto_memory_audit memory_audit;
+static struct { const char *file; int line; unsigned kind; size_t calls; } memory_sites[64];
+static size_t memory_site_count, memory_site_overflow;
+
+static void memory_observe(unsigned kind, const char *file, int line) {
+    if (!memory_audit_active) return;
+    if (kind == 0) ++memory_audit.allocations;
+    else if (kind == 1) ++memory_audit.reallocations;
+    else ++memory_audit.frees;
+    for (size_t i = 0; i < memory_site_count; ++i) {
+        if (memory_sites[i].kind == kind && memory_sites[i].line == line &&
+            (memory_sites[i].file == file || (file && memory_sites[i].file &&
+                !strcmp(memory_sites[i].file, file)))) {
+            ++memory_sites[i].calls;
+            return;
+        }
+    }
+    if (memory_site_count == sizeof memory_sites / sizeof memory_sites[0]) {
+        ++memory_site_overflow;
+        return;
+    }
+    memory_sites[memory_site_count].file = file;
+    memory_sites[memory_site_count].line = line;
+    memory_sites[memory_site_count].kind = kind;
+    memory_sites[memory_site_count++].calls = 1;
+}
+
+void nc_test_crypto_memory_audit_begin(void) {
+    NC_ASSERT(!memory_audit_active);
+    memory_audit = (nc_crypto_memory_audit){0};
+    memory_site_count = memory_site_overflow = 0;
+    memory_audit_active = true;
+}
+
+nc_crypto_memory_audit nc_test_crypto_memory_audit_end(const char *label) {
+    NC_ASSERT(memory_audit_active);
+    memory_audit_active = false;
+    const char *kinds[] = {"malloc", "realloc", "free"};
+    printf("OpenSSL %s: malloc=%zu realloc=%zu free=%zu\n", label,
+        memory_audit.allocations, memory_audit.reallocations, memory_audit.frees);
+    for (size_t i = 0; i < memory_site_count; ++i)
+        printf("  %s %s:%d calls=%zu\n", kinds[memory_sites[i].kind],
+            memory_sites[i].file ? memory_sites[i].file : "(no file)",
+            memory_sites[i].line, memory_sites[i].calls);
+    if (memory_site_overflow) printf("  other sites: calls=%zu\n", memory_site_overflow);
+    return memory_audit;
+}
 nc_status nc_test_crypto_random(nc_crypto *c, nc_span tape) {
     if (!c || (!tape.data && tape.len)) return NC_INVALID;
     nc_wipe(c->public_pool, sizeof c->public_pool);
     c->public_remaining = 0;
     c->public_pid = 0;
+    c->public_fork_gen = 0;
     c->entropy_tape = tape;
     c->entropy_offset = 0;
     c->entropy_enabled = tape.data != NULL;
@@ -56,19 +106,29 @@ void nc_crypto_test_free(nc_crypto *c) {
 size_t nc_test_crypto_wiped_owners(void) { return wiped_owners; }
 
 static void *observed_malloc(size_t size, const char *file, int line) {
-    (void)file; (void)line;
+    memory_observe(0, file, line);
     void *p = malloc(size);
     if (p) { ++counts.openssl_allocations; ++counts.openssl_live; }
     return p;
 }
 static void observed_free(void *p, const char *file, int line) {
-    (void)file; (void)line;
+    memory_observe(2, file, line);
     if (p) { NC_ASSERT(counts.openssl_live); --counts.openssl_live; }
     free(p);
 }
 static void *observed_realloc(void *p, size_t size, const char *file, int line) {
-    if (!p) return observed_malloc(size, file, line);
-    if (!size) { observed_free(p, file, line); return NULL; }
+    memory_observe(1, file, line);
+    /* Record the OpenSSL realloc call once, even if libc handles it as malloc
+     * or free; preserve the existing successful-allocation/live counters. */
+    if (!p) {
+        void *next = malloc(size);
+        if (next) { ++counts.openssl_allocations; ++counts.openssl_live; }
+        return next;
+    }
+    if (!size) {
+        NC_ASSERT(counts.openssl_live); --counts.openssl_live;
+        free(p); return NULL;
+    }
     void *next = realloc(p, size);
     if (next) ++counts.openssl_reallocations;
     return next;
@@ -109,6 +169,7 @@ void nc_crypto_test_event(enum nc_crypto_event kind) {
     case NC_EVENT_CIPHER_CTX: ++counts.cipher_contexts; break;
     case NC_EVENT_KEY: ++counts.key_installs; break;
     case NC_EVENT_SODIUM_INIT: ++counts.sodium_inits; break;
+    case NC_EVENT_STREAM_INIT: ++counts.stream_inits; break;
     }
 }
 void nc_test_crypto_backend_names(const char *provider, const char *aead, const char *stream) {

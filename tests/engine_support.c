@@ -80,14 +80,21 @@ void nc_test_pair(nc_crypto *c, nc_settings *sa, nc_settings *sb, nc_engine **a,
     NC_ASSERT(nc_engine_new(c,sa,now,a)==NC_OK && nc_engine_new(c,sb,now,b)==NC_OK);
 }
 void nc_test_exchange(nc_engine *a, nc_engine *b, nc_time now) {
-    uint8_t bytes[1600],ipbytes[1600],packet[24]; nc_buf out={bytes,sizeof bytes,0},ip={ipbytes,sizeof ipbytes,0}; nc_kind k; nc_rx_result r;
-    nc_test_ip4(packet,true); NC_ASSERT(nc_engine_enqueue(a,(nc_span){packet,24},now)==NC_OK);
+    uint8_t packet[24];nc_test_ip4(packet,true);
+    nc_test_exchange_packet(a,b,now,(nc_span){packet,sizeof packet},nc_test_source);
+}
+void nc_test_exchange_packet(nc_engine *a, nc_engine *b, nc_time now, nc_span packet, nc_endpoint responder) {
+    uint8_t bytes[1600],ipbytes[1600]; nc_buf out={bytes,sizeof bytes,0},ip={ipbytes,sizeof ipbytes,0}; nc_kind k; nc_rx_result r;
+    NC_ASSERT(nc_engine_enqueue(a,packet,now)==NC_OK);
     nc_engine_tick(a,now); nc_engine_tick(b,now);
     NC_ASSERT(nc_engine_next(a,now,&out,&k)==NC_OK && k==NC_INIT);
     nc_engine_sent(a,NC_OK,now);
     NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,out.len},nc_test_source,now,&ip,&r)==NC_OK && r.accept_endpoint && !ip.len);
+    NC_ASSERT(!r.transport && !r.counter && !r.epoch);
     NC_ASSERT(nc_engine_next(b,now,&out,&k)==NC_OK && k==NC_RESPONSE); nc_engine_sent(b,NC_OK,now);
-    NC_ASSERT(nc_engine_receive(a,(nc_span){bytes,out.len},nc_test_source,now,&ip,&r)==NC_OK && r.handshake_complete && r.accept_endpoint);
+    NC_ASSERT(nc_engine_receive(a,(nc_span){bytes,out.len},responder,now,&ip,&r)==NC_OK && r.handshake_complete && r.accept_endpoint);
+    NC_ASSERT(!r.transport && !r.counter && !r.epoch);
     NC_ASSERT(nc_engine_next(a,now,&out,&k)==NC_OK && k==NC_TRANSPORT); nc_engine_sent(a,NC_OK,now);
-    NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,out.len},nc_test_source,now,&ip,&r)==NC_OK && r.handshake_complete && ip.len==24 && !memcmp(ip.data,packet,24));
+    NC_ASSERT(nc_engine_receive(b,(nc_span){bytes,out.len},nc_test_source,now,&ip,&r)==NC_OK && r.handshake_complete && ip.len==packet.len && !memcmp(ip.data,packet.data,packet.len));
+    NC_ASSERT(r.transport && !r.counter && r.epoch);
 }

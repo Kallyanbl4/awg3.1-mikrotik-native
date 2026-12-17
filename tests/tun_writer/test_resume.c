@@ -40,7 +40,8 @@ static void rs_cas_count(const volatile void *);
 #undef poll
 #undef pthread_join
 
-enum { ORDINARY, LATE_ONE_EAGAIN, LATE_THRESHOLD, ONE_FREE_EAGAIN, ZERO_FREE_EAGAIN, FATAL_SECOND };
+enum { ORDINARY, LATE_ONE_EAGAIN, LATE_THRESHOLD, ONE_FREE_EAGAIN, ZERO_FREE_EAGAIN,
+       FILL_DURING_FALLBACK, FATAL_SECOND };
 static nc_tun_writer *selected;
 static pthread_t producer;
 static unsigned case_resume;
@@ -48,6 +49,7 @@ static atomic_uint waiting_exchanges,waiting_cas;
 static atomic_uint attempts,allowed;
 static atomic_int mode;
 static atomic_bool pause_arm,arm_entered,arm_ok,poll_entered,poll_release;
+static atomic_bool fallback_entered,fallback_release;
 
 static int failed_test(const char *name) {
     fprintf(stderr,"FAIL resume_%s errno=%d\n",name,errno);return 1;
@@ -70,11 +72,25 @@ static bool wait_attempt(unsigned count) {
 static void gate_deadline(const char *name) {
     fprintf(stderr,"FAIL resume_%s_deadline\n",name);_exit(2);
 }
+/* Pause the worker before publishing its first EAGAIN to the producer.
+ * No HEAD has moved, but the producer can still fill and arm the ring. */
+static void fallback_gate(void) {
+    if (atomic_load(&mode)!=FILL_DURING_FALLBACK || pthread_equal(pthread_self(),producer) ||
+        atomic_load(&attempts)!=1) return;
+    atomic_store(&fallback_entered,true);
+    if (!wait_bool(&fallback_release)) gate_deadline("fallback");
+}
 static void rs_cas_count(const volatile void *object) {
-    if (selected && object==&selected->waiting) atomic_fetch_add(&waiting_cas,1);
+    if (selected && object==&selected->waiting) {
+        atomic_fetch_add(&waiting_cas,1);
+        fallback_gate();
+    }
 }
 static bool rs_exchange(volatile atomic_bool *object,bool value,memory_order order) {
-    if (selected && object==&selected->waiting) atomic_fetch_add(&waiting_exchanges,1);
+    if (selected && object==&selected->waiting) {
+        atomic_fetch_add(&waiting_exchanges,1);
+        fallback_gate();
+    }
     if (selected && object==&selected->waiting && value &&
         pthread_equal(pthread_self(),producer) && atomic_load(&pause_arm)) {
         /* enqueue has already observed FULL. The same producer now lets the
@@ -105,9 +121,10 @@ static ssize_t rs_write(int fd,const void *bytes,size_t length) {
     if (selected && fd==selected->tun) {
         unsigned attempt=atomic_fetch_add(&attempts,1)+1;
         int current=atomic_load(&mode);
+        bool first_again=current==ZERO_FREE_EAGAIN || current==FILL_DURING_FALLBACK;
         if (((current==LATE_ONE_EAGAIN || current==ONE_FREE_EAGAIN) && attempt==2) ||
-            (current==ZERO_FREE_EAGAIN && attempt==1)) {errno=EAGAIN;return -1;}
-        unsigned credit=attempt-(current==ZERO_FREE_EAGAIN ? 1u : 0u);
+            (first_again && attempt==1)) {errno=EAGAIN;return -1;}
+        unsigned credit=attempt-(first_again ? 1u : 0u);
         uint64_t end=millis()+1500;
         while (atomic_load(&allowed)<credit && !atomic_load(&selected->stop)) {
             if (millis()>=end) gate_deadline("write_gate");
@@ -139,6 +156,7 @@ static int start_case(unsigned resume,int which,bool wrap,int fds[2],nc_tun_writ
     atomic_store(&attempts,0);atomic_store(&allowed,0);atomic_store(&mode,which);
     atomic_store(&pause_arm,false);atomic_store(&arm_entered,false);atomic_store(&arm_ok,false);
     atomic_store(&poll_entered,false);atomic_store(&poll_release,false);
+    atomic_store(&fallback_entered,false);atomic_store(&fallback_release,false);
     CHECK(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,fds),"socketpair");
     CHECK(!nc_tun_writer_create(256,out),"create");selected=*out;
     CHECK(!nc_tun_writer_set_resume(*out,resume),"set_resume");
@@ -146,7 +164,8 @@ static int start_case(unsigned resume,int which,bool wrap,int fds[2],nc_tun_writ
      * ownership and releases below are the actual production operations. */
     if (wrap) {atomic_store(&selected->head,UINT32_MAX-3);atomic_store(&selected->tail,UINT32_MAX-3);}
     CHECK(!nc_tun_writer_start(*out,fds[0]),"start");
-    for (unsigned i=0;i<64;++i) CHECK(!enqueue(*out,i),"reserve64");
+    unsigned count=which==FILL_DURING_FALLBACK ? 1u : 64u;
+    for (unsigned i=0;i<count;++i) CHECK(!enqueue(*out,i),"initial_fill");
     return 0;
 }
 static int receive_range(int fd,unsigned first,unsigned count) {
@@ -216,11 +235,16 @@ static int late_arm(unsigned resume,int which) {
 }
 /* Break caught: force-any-free clears an armed waiter when there is NO free
  * slot; a subsequent successful release then cannot send the capacity wake. */
-static int zero_free_fallback(unsigned resume) {
-    int fds[2];nc_tun_writer *w=NULL;if (start_case(resume,ZERO_FREE_EAGAIN,false,fds,&w)) return 1;
+static int zero_free_fallback(unsigned resume,int which) {
+    int fds[2];nc_tun_writer *w=NULL;if (start_case(resume,which,false,fds,&w)) return 1;
+    if (which==FILL_DURING_FALLBACK) {
+        CHECK(!nc_tun_writer_kick(w) && wait_bool(&fallback_entered),"pause_partial_fallback");
+        for (unsigned i=1;i<64;++i) CHECK(!enqueue(w,i),"fill_during_fallback");
+    }
     errno=0;CHECK(enqueue(w,64)==-1 && errno==EAGAIN,"zero_initial_full");
+    atomic_store(&fallback_release,true);
     CHECK(!nc_tun_writer_kick(w) && wait_bool(&poll_entered),"zero_fallback_before_poll");
-    bool no_zero= !ready(w);
+    bool no_zero= !ready(w) && atomic_load(&w->waiting);
     atomic_store(&allowed,resume-1);atomic_store(&poll_release,true);
     CHECK(wait_attempt(resume+1),"zero_before_threshold_barrier");bool below= !ready(w);
     atomic_store(&allowed,resume);CHECK(wait_attempt(resume+2),"zero_threshold_release_barrier");bool notified=ready(w);
@@ -300,8 +324,9 @@ int main(void) {
         unsigned resume=values[i];
         if (fifo_no_loss(resume) || threshold_and_hysteresis(resume,false) || threshold_and_hysteresis(resume,true) ||
             late_arm(resume,LATE_THRESHOLD) || late_arm(resume,LATE_ONE_EAGAIN) ||
-            zero_free_fallback(resume) || one_free_fallback(resume) ||
+            zero_free_fallback(resume,ZERO_FREE_EAGAIN) ||
+            (resume>1 && zero_free_fallback(resume,FILL_DURING_FALLBACK)) || one_free_fallback(resume) ||
             stop_or_error_before_threshold(resume,false) || stop_or_error_before_threshold(resume,true)) return 1;
     }
-    alarm(0);puts("PASS resume runtime1_8_32 threshold hysteresis single_wake2 fifo no_loss256 wrap late_arm late_blocked zero_free one_free stop fatal default_one_rmw");return 0;
+    alarm(0);puts("PASS resume runtime1_8_32 threshold hysteresis single_wake2 fifo no_loss256 wrap late_arm late_blocked zero_free concurrent_fill one_free stop fatal default_one_rmw");return 0;
 }

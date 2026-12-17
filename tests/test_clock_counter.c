@@ -224,8 +224,8 @@ static void counter_sigill_refuses_loop_start_before_clocks_or_workers(void) {
         NC_ASSERT(!ferror(capture) && feof(capture) && !fclose(capture));
         NC_ASSERT(result==1 && strstr(log,"error field=clock_counter line=0 code=") && strstr(log,"reason=unavailable"));
         NC_ASSERT(counter_reads==1 && nc_test_calls("clock_gettime")==clocks && !nc_test_rx_worker_fault_hits());
-        NC_ASSERT((!io->rx_worker || nc_rx_worker_joined(io->rx_worker)) && nc_tun_writer_joined(io->tun_writer) &&
-            nc_udp_sender_joined(io->udp_sender) && !nc_rx_worker_stack_size(io->rx_worker));
+        NC_ASSERT((!io->tunnel.rx_worker || nc_rx_worker_joined(io->tunnel.rx_worker)) && nc_tun_writer_joined(io->tun_writer) &&
+            nc_udp_sender_joined(io->udp_sender) && !nc_rx_worker_stack_size(io->tunnel.rx_worker));
         nc_engine_free(engine); nc_crypto_free(crypto); nc_linux_close(io);
         NC_ASSERT(!nc_test_open_fds() && !nc_test_crypto_live());
     }
@@ -253,7 +253,154 @@ static void counter_tai64n_and_real_handshakes_keep_increasing(void) {
     nc_wg_free(a); nc_wg_free(b); nc_crypto_free(crypto); NC_ASSERT(!nc_test_crypto_live());
     nc_test_clock_counter_reader(NULL);
 }
+/* Poll boundaries use one extra raw read. A tick reuses the clock sample;
+ * fast passes retain their busy time until the next real poll. */
+static void busy_window(nc_linux *io,nc_clock_cache *cache,nc_time *now,unsigned busy_us) {
+    unsigned reads=counter_reads;
+    counter_value+=busy_us;nc_tun_idle_busy_poll(io,cache);
+    NC_ASSERT(counter_reads==reads+1);
+    counter_value+=10000-busy_us;NC_ASSERT(nc_clock_tick(cache,now)==NC_OK);
+    nc_tun_idle_busy_tick(io,cache);NC_ASSERT(counter_reads==reads+2);
+}
+static void counter_busy_windows_ewma_and_reused_reads(void) {
+    for(unsigned tcp_only=0;tcp_only<2;++tcp_only) {
+        counter_fixture();nc_clock_cache cache={0};nc_time now={0};counter_calibrate(&cache,&now,1000000);
+        nc_linux *io=calloc(1,sizeof *io);NC_ASSERT(io);
+        io->tun_writer_idle_busy=tcp_only ? 0 : 40;io->tun_writer_idle_busy_tcp=tcp_only ? 40 : 0;
+        nc_tun_idle_busy_tick(io,&cache);NC_ASSERT(io->tun_idle_busy_pct_last==100);
+        unsigned clocks=nc_test_calls("clock_gettime"),reads=counter_reads;
+        const unsigned load[]={2000,9000,9000,2000,2000},expected[]={20,55,72,46,33};
+        for(unsigned i=0;i<5;++i) {
+            busy_window(io,&cache,&now,load[i]);NC_ASSERT(io->tun_idle_busy_pct_last==expected[i]);
+            NC_ASSERT((tcp_only ? nc_tun_idle_busy_tcp_allowed(io) : nc_tun_idle_busy_allowed(io))==(expected[i]<40));
+            NC_ASSERT(nc_test_calls("clock_gettime")==clocks && counter_reads==reads+2*(i+1));
+        }
+        free(io);nc_test_clock_counter_reader(NULL);
+    }
+}
+static void counter_busy_fast_passes_count_as_work(void) {
+    counter_fixture();nc_clock_cache cache={0};nc_time now={0};counter_calibrate(&cache,&now,1000000);
+    nc_linux *io=calloc(1,sizeof *io);NC_ASSERT(io);io->tun_writer_idle_busy=60;nc_tun_idle_busy_tick(io,&cache);
+    unsigned clocks=nc_test_calls("clock_gettime"),reads=counter_reads;
+    counter_value+=1000;NC_ASSERT(nc_clock_tick(&cache,&now)==NC_OK);nc_tun_idle_busy_tick(io,&cache);
+    counter_value+=2000;NC_ASSERT(nc_clock_tick(&cache,&now)==NC_OK);nc_tun_idle_busy_tick(io,&cache);
+    NC_ASSERT(io->tun_idle_busy_pct_last==100 && counter_reads==reads+2);
+    counter_value+=2000;nc_tun_idle_busy_poll(io,&cache);
+    counter_value+=5000;NC_ASSERT(nc_clock_tick(&cache,&now)==NC_OK);nc_tun_idle_busy_tick(io,&cache);
+    NC_ASSERT(io->tun_idle_busy_pct_last==50 && counter_reads==reads+4 && nc_test_calls("clock_gettime")==clocks);
+    /* A long run with no poll must also refresh the estimate toward 100%. */
+    counter_value+=10000;NC_ASSERT(nc_clock_tick(&cache,&now)==NC_OK);nc_tun_idle_busy_tick(io,&cache);
+    NC_ASSERT(io->tun_idle_busy_pct_last==75 && counter_reads==reads+5 && nc_test_calls("clock_gettime")==clocks);
+    free(io);nc_test_clock_counter_reader(NULL);
+}
+static void counter_busy_cold_start_and_fault_veto(void) {
+    for(unsigned tcp_only=0;tcp_only<2;++tcp_only)for(unsigned fault=0;fault<2;++fault) {
+        counter_fixture();nc_clock_cache cache={0};nc_time now={0};
+        nc_linux *io=calloc(1,sizeof *io);NC_ASSERT(io);io->tun_writer_idle_busy=tcp_only ? 0 : 40;io->tun_writer_idle_busy_tcp=tcp_only ? 40 : 0;
+        NC_ASSERT(nc_clock_counter_enable(&cache)==NC_OK);
+        counter_pair(UINT64_C(100000000000),UINT64_C(1700000000000000000));
+        NC_ASSERT(nc_clock_tick(&cache,&now)==NC_OK);nc_tun_idle_busy_tick(io,&cache);
+        NC_ASSERT(io->tun_idle_busy_pct_last==100 &&
+            !(tcp_only ? nc_tun_idle_busy_tcp_allowed(io) : nc_tun_idle_busy_allowed(io)));
+        counter_value+=1000;nc_tun_idle_busy_poll(io,&cache);NC_ASSERT(io->tun_idle_busy_pct_last==100 &&
+            !(tcp_only ? nc_tun_idle_busy_tcp_allowed(io) : nc_tun_idle_busy_allowed(io)));
+        counter_value+=499000;counter_pair(UINT64_C(100500000000),UINT64_C(1700000000500000000));
+        NC_ASSERT(nc_clock_tick(&cache,&now)==NC_OK && cache.counter_hz==1000000);nc_tun_idle_busy_tick(io,&cache);
+        NC_ASSERT(io->tun_idle_busy_pct_last==100 &&
+            !(tcp_only ? nc_tun_idle_busy_tcp_allowed(io) : nc_tun_idle_busy_allowed(io)));
+        busy_window(io,&cache,&now,2000);NC_ASSERT(io->tun_idle_busy_pct_last==20 &&
+            (tcp_only ? nc_tun_idle_busy_tcp_allowed(io) : nc_tun_idle_busy_allowed(io)));
+        --counter_value;
+        if(fault) nc_tun_idle_busy_poll(io,&cache);
+        else {
+            counter_pair(UINT64_C(100511000000),UINT64_C(1700000000511000000));
+            NC_ASSERT(nc_clock_tick(&cache,&now)==NC_OK && !cache.counter_enabled);nc_tun_idle_busy_tick(io,&cache);
+        }
+        NC_ASSERT(io->tun_idle_busy_pct_last==100 &&
+            !(tcp_only ? nc_tun_idle_busy_tcp_allowed(io) : nc_tun_idle_busy_allowed(io)));
+        unsigned reads=counter_reads;nc_tun_idle_busy_poll(io,&cache);
+        NC_ASSERT(io->tun_idle_busy_pct_last==100 && counter_reads==reads);
+        free(io);
+    }
+    nc_test_clock_counter_reader(NULL);
+}
+static void counter_busy_disabled_has_no_reads_or_state_changes(void) {
+    counter_fixture();nc_clock_cache cache={0};nc_time now={0};counter_calibrate(&cache,&now,1000000);
+    nc_linux *io=calloc(1,sizeof *io),*before=calloc(1,sizeof *before);NC_ASSERT(io && before);
+    io->tun_idle_busy_pct_last=17;memcpy(before,io,sizeof *io);nc_clock_cache saved=cache;
+    unsigned reads=counter_reads,clocks=nc_test_calls("clock_gettime");
+    counter_value+=100000;nc_tun_idle_busy_poll(io,&cache);nc_tun_idle_busy_tick(io,&cache);
+    NC_ASSERT(counter_reads==reads && nc_test_calls("clock_gettime")==clocks &&
+        !memcmp(&cache,&saved,sizeof cache) && !memcmp(io,before,sizeof *io));
+    free(before);free(io);nc_test_clock_counter_reader(NULL);
+}
+static void counter_busy_fractional_threshold_uses_unrounded_estimate(void) {
+    const unsigned busy_us[]={3950,4050},expected[]={39,40};
+    for(unsigned test=0;test<2;++test) {
+        counter_fixture();nc_clock_cache cache={0};nc_time now={0};counter_calibrate(&cache,&now,1000000);
+        nc_linux *io=calloc(1,sizeof *io);NC_ASSERT(io);io->tun_writer_idle_busy=40;nc_tun_idle_busy_tick(io,&cache);
+        busy_window(io,&cache,&now,busy_us[test]);
+        NC_ASSERT(io->tun_idle_busy_pct_last==expected[test] && nc_tun_idle_busy_allowed(io)==(test==0));
+        free(io);
+    }
+    nc_test_clock_counter_reader(NULL);
+}
+static void counter_busy_huge_spans_keep_percentage_bounded(void) {
+    const uint64_t huge=UINT64_C(1)<<62;
+    for(unsigned test=0;test<2;++test) {
+        counter_fixture();nc_clock_cache cache={0};nc_time now={0};counter_calibrate(&cache,&now,1000000);
+        nc_linux *io=calloc(1,sizeof *io);NC_ASSERT(io);io->tun_writer_idle_busy=40;nc_tun_idle_busy_tick(io,&cache);
+        unsigned reads=counter_reads,clocks=nc_test_calls("clock_gettime");
+        /* Both busy*25600 and total*25600 would overflow without scaling.
+         * Do not ask the protocol clock to extrapolate across artificial years. */
+        counter_value+=test ? huge : 2000;nc_tun_idle_busy_poll(io,&cache);
+        if(test)NC_ASSERT(io->tun_idle_busy_pct_last==100 && !nc_tun_idle_busy_allowed(io));
+        counter_value+=huge;cache.counter_previous=counter_value;nc_tun_idle_busy_tick(io,&cache);
+        NC_ASSERT(io->tun_idle_busy_pct_last==(test ? 50u : 0u) &&
+            nc_tun_idle_busy_allowed(io)==!test && counter_reads==reads+1 && nc_test_calls("clock_gettime")==clocks);
+        free(io);
+    }
+    nc_test_clock_counter_reader(NULL);
+}
+static void diagnostic_samples_one_clock_without_mutating_protocol_time(void) {
+    counter_fixture();nc_clock_cache cache={0};nc_time now={0};
+    counter_calibrate(&cache,&now,50000000);
+    nc_clock_cache saved=cache;unsigned reads=counter_reads;
+    unsigned clocks=nc_test_calls("clock_gettime"),diag_clocks=nc_test_calls("diag_clock_gettime");
+    counter_value+=6172;uint64_t us=0;errno=EAGAIN;
+    NC_ASSERT(nc_clock_diag_us(&cache,&us) && us==100500123 && errno==EAGAIN);
+    NC_ASSERT(counter_reads==reads+1 && nc_test_calls("clock_gettime")==clocks &&
+        nc_test_calls("diag_clock_gettime")==diag_clocks && !memcmp(&cache,&saved,sizeof cache));
+    /* Seconds and the anchor's fractional part may carry together. */
+    counter_value=cache.counter_anchor+75000000;
+    NC_ASSERT(nc_clock_diag_us(&cache,&us) && us==102000000);
+    cache.mono_nsec=999;counter_value=cache.counter_anchor+1;
+    NC_ASSERT(nc_clock_diag_us(&cache,&us) && us==100000001);
+    cache=saved;
+    counter_value=cache.counter_previous-1;us=17;
+    NC_ASSERT(!nc_clock_diag_us(&cache,&us) && us==17 && !memcmp(&cache,&saved,sizeof cache));
+    cache.mono_sec=UINT64_MAX;
+    counter_value=cache.counter_previous;
+    NC_ASSERT(!nc_clock_diag_us(&cache,&us) && us==17);
+    reads=counter_reads;nc_test_diag_clock(UINT64_C(123456789),0);
+    NC_ASSERT(nc_clock_diag_us(NULL,&us) && us==123456 && counter_reads==reads &&
+        nc_test_calls("diag_clock_gettime")==diag_clocks+1);
+    /* Cold calibration and a disabled counter use exactly one monotonic read. */
+    cache=(nc_clock_cache){.counter_enabled=true};saved=cache;
+    NC_ASSERT(nc_clock_diag_us(&cache,&us) && us==123456 && counter_reads==reads &&
+        nc_test_calls("diag_clock_gettime")==diag_clocks+2 && !memcmp(&cache,&saved,sizeof cache));
+    nc_test_syscall_fail("diag_clock_gettime",EIO,1);us=19;errno=EAGAIN;
+    NC_ASSERT(!nc_clock_diag_us(NULL,&us) && us==19 && errno==EAGAIN);
+    nc_test_syscall_fail(NULL,0,0);nc_test_clock_counter_reader(NULL);
+}
 const nc_test_case nc_clock_counter_tests[]={
+    {"clock_counter","diagnostic_samples_one_clock_without_mutating_protocol_time",diagnostic_samples_one_clock_without_mutating_protocol_time},
+    {"clock_counter","busy_fractional_threshold_uses_unrounded_estimate",counter_busy_fractional_threshold_uses_unrounded_estimate},
+    {"clock_counter","busy_huge_spans_keep_percentage_bounded",counter_busy_huge_spans_keep_percentage_bounded},
+    {"clock_counter","busy_windows_ewma_and_reused_reads",counter_busy_windows_ewma_and_reused_reads},
+    {"clock_counter","busy_fast_passes_count_as_work",counter_busy_fast_passes_count_as_work},
+    {"clock_counter","busy_cold_start_and_fault_veto",counter_busy_cold_start_and_fault_veto},
+    {"clock_counter","busy_disabled_has_no_reads_or_state_changes",counter_busy_disabled_has_no_reads_or_state_changes},
     {"clock_counter","calibration_uses_syscalls_until_half_second",counter_calibration_uses_syscalls_until_half_second},
     {"clock_counter","interpolates_without_syscalls_and_refreshes_each_second",counter_interpolates_without_syscalls_and_refreshes_each_second},
     {"clock_counter","rounding_and_unix_carry_never_go_back_between_references",counter_rounding_and_unix_carry_never_go_back_between_references},

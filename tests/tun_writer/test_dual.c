@@ -248,6 +248,7 @@ static int depth_wrap(void) {
      * distance across wrap without publishing any payload to a worker. */
     uint32_t head=UINT32_MAX-7;
     atomic_store(&w->head,head);atomic_store(&w->tail,head+NC_TUN_SPILL_DEPTH);
+    w->head_cache=head;
     errno=EDOM;CHECK(nc_tun_writer_depth(w)==NC_TUN_SPILL_DEPTH && errno==EDOM,"depth_wrap_errno");
     atomic_store(&w->head,head+1);
     CHECK(nc_tun_writer_depth(w)==NC_TUN_SPILL_DEPTH-1,"depth_after_head_release");

@@ -2,7 +2,9 @@
 #define _GNU_SOURCE
 #endif
 #include "packet8_path.h"
+#include <arpa/inet.h>
 #include <errno.h>
+#include <linux/if_ether.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/fib_rules.h>
@@ -35,6 +37,7 @@ typedef struct {
     pid_t (*getpid)(void *);
     uid_t (*geteuid)(void *);
     int (*wait_ipv6)(void *,unsigned);
+    int (*setsockopt)(void *,int,int,int,const void *,socklen_t);
 } path_ops;
 #endif
 #ifdef NC_TESTING
@@ -56,7 +59,8 @@ struct nc_packet8_path {
     uint32_t seq,port;
     unsigned tun_index,lo_index;
     uint8_t gateway[4];
-    bool ready,failed;
+    bool ready,failed,router_mode,monitor_reject_reported;
+    const char *stage;
     char tun_name[IFNAMSIZ],eth_name[IFNAMSIZ];
 };
 #define MONITOR_GROUPS (RTMGRP_LINK|RTMGRP_NEIGH|RTMGRP_IPV4_IFADDR|RTMGRP_IPV6_IFADDR|RTMGRP_IPV4_ROUTE|RTMGRP_IPV6_ROUTE|RTMGRP_IPV4_RULE|(1u<<(RTNLGRP_IPV6_RULE-1)))
@@ -86,7 +90,8 @@ static bool unique_attr(uint64_t *seen,unsigned type) {
     *seen|=UINT64_C(1)<<type;return true;
 }
 static bool scalar(const void *data,size_t size,uint32_t *value) {
-    if(size!=sizeof *value)return false;memcpy(value,data,sizeof *value);return true;
+    if(size!=sizeof *value)return false;
+    memcpy(value,data,sizeof *value);return true;
 }
 static int real_socket(void *u,int d,int t,int p){(void)u;return socket(d,t,p);}
 static int real_bind(void *u,int f,const struct sockaddr *a,socklen_t n){(void)u;return bind(f,a,n);}
@@ -97,6 +102,9 @@ static ssize_t real_send(void *u,int f,const void *b,size_t n,int flags,const st
 static ssize_t real_recv(void *u,int f,struct msghdr *m,int flags){(void)u;return recvmsg(f,m,flags);}
 static int real_poll(void *u,struct pollfd *p,nfds_t n,int t){(void)u;return poll(p,n,t);}
 static int real_close(void *u,int f){(void)u;return close(f);}
+static int real_option(void *u,int f,int level,int option,const void *v,socklen_t n){
+    (void)u;return setsockopt(f,level,option,v,n);
+}
 static pid_t real_pid(void *u){(void)u;return getpid();}
 static uid_t real_uid(void *u){(void)u;return geteuid();}
 enum { IPV6_ROW_KEY=38, IPV6_ROW_MAX=64 };
@@ -107,14 +115,17 @@ typedef struct {
 } ipv6_snapshot;
 typedef struct {const uint8_t *data;size_t len;} ipv6_token;
 static unsigned ipv6_nibble(uint8_t ch) {
-    return ch>='0'&&ch<='9'?ch-'0':ch>='a'&&ch<='f'?ch-'a'+10u:
+    return ch>='0'&&ch<='9'?(unsigned)(ch-'0'):ch>='a'&&ch<='f'?ch-'a'+10u:
         ch>='A'&&ch<='F'?ch-'A'+10u:16u;
 }
 static bool ipv6_hex(ipv6_token token,uint32_t *out) {
     if(!token.len||token.len>8)return false;
     uint32_t n=0;
-    for(size_t i=0;i<token.len;++i){unsigned digit=ipv6_nibble(token.data[i]);
-        if(digit>15)return false;n=(n<<4)|digit;}
+    for(size_t i=0;i<token.len;++i){
+        unsigned digit=ipv6_nibble(token.data[i]);
+        if(digit>15)return false;
+        n=(n<<4)|digit;
+    }
     *out=n;return true;
 }
 /* Pure bounded parser. Canonical row keys have explicit initialized bytes,
@@ -172,7 +183,8 @@ static int ipv6_clock_check(const ipv6_wait_ops *ops,void *user,uint64_t start,u
 static int wait_ipv6(unsigned eth,const ipv6_wait_ops *ops,void *user) {
     if(!eth||eth>INT_MAX||!ops||!ops->snapshot||!ops->clock_ms||!ops->sleep_ms){errno=EINVAL;return -1;}
     int entry_errno=errno;uint64_t start,last,now,stable_at=0;
-    if(ops->clock_ms(user,&start)<0)return -1;last=start;
+    if(ops->clock_ms(user,&start)<0)return -1;
+    last=start;
     uint8_t input[NC_PACKET8_IPV6_SNAPSHOT_MAX+1],previous[IPV6_ROW_MAX][IPV6_ROW_KEY]={{0}};
     size_t previous_count=0;bool have=false;
     for(unsigned attempt=0;attempt<128;++attempt){
@@ -221,7 +233,9 @@ static int real_ipv6_clock(void *u,uint64_t *out) {
 }
 static int real_ipv6_sleep(void *u,unsigned ms) {
     (void)u;int result=poll(NULL,0,(int)ms);
-    if(result<0)return -1;if(result){errno=EPROTO;return -1;}return 0;
+    if(result<0)return -1;
+    if(result){errno=EPROTO;return -1;}
+    return 0;
 }
 static int real_wait_ipv6(void *u,unsigned eth) {
     (void)u;static const ipv6_wait_ops ops={real_ipv6_snapshot,real_ipv6_clock,real_ipv6_sleep};
@@ -235,7 +249,7 @@ static int real_proc(void *u,const char *path,unsigned *out) {
     *out=(unsigned)(bytes[0]-'0');return 0;
 }
 static const path_ops real_ops={real_socket,real_bind,real_name,real_send,real_recv,
-    real_poll,real_close,real_proc,real_pid,real_uid,real_wait_ipv6};
+    real_poll,real_close,real_proc,real_pid,real_uid,real_wait_ipv6,real_option};
 static bool ops_valid(const path_ops *o) {
     return o&&o->socket&&o->bind&&o->getsockname&&o->sendto&&o->recvmsg&&o->poll&&
         o->close&&o->read_proc&&o->getpid&&o->geteuid&&o->wait_ipv6;
@@ -264,7 +278,7 @@ static bool prerequisites(nc_packet8_path *p,const char **stage) {
  * packet bytes, addresses or keys. The caller's errno is preserved. */
 static void arm_diagnostic(nc_packet8_path *p,const char *stage,const char *reason,
     const void *bytes,size_t available,const struct sockaddr_nl *from,unsigned receive_flags) {
-    if(!stage)return;
+    if(!stage||(p&&p->router_mode))return;
     int saved=errno;char line[1024];size_t used=0;
     int n=snprintf(line,sizeof line,
         "packet8_path_arm phase=%s reason=%s errno=%d available=%zu recv_flags=%u expected_seq=%u port=%u tun=%u eth=%u",
@@ -314,10 +328,42 @@ static void arm_diagnostic(nc_packet8_path *p,const char *stage,const char *reas
 }
 static bool arm_reject(nc_packet8_path *p,const char *stage,const char *reason,
     const void *bytes,size_t available,const struct sockaddr_nl *from,unsigned receive_flags) {
+    if(p&&p->router_mode&&strcmp(reason,"send_errno")&&strcmp(reason,"recv_errno")&&strcmp(reason,"poll"))errno=EPROTO;
     arm_diagnostic(p,stage,reason,bytes,available,from,receive_flags);return false;
+}
+/* A router monitor failure is sticky. Print only bounded structural fields,
+ * including when the failing message itself is truncated or malformed. */
+static void router_monitor_diagnostic(nc_packet8_path *p,const char *reason,
+    const void *bytes,size_t available) {
+    if(!p||!p->router_mode||p->monitor_reject_reported)return;
+    p->monitor_reject_reported=true;
+    int saved=errno;unsigned type=0,family=0,state=0;int ifindex=0;
+    if(bytes&&available>=NLMSG_HDRLEN){
+        struct nlmsghdr h;memcpy(&h,bytes,sizeof h);type=h.nlmsg_type;
+        size_t bounded=h.nlmsg_len<available?h.nlmsg_len:available;
+        const uint8_t *payload=(const uint8_t *)bytes+NLMSG_HDRLEN;
+        if((type==RTM_NEWNEIGH||type==RTM_DELNEIGH)&&bounded>=NLMSG_LENGTH(sizeof(struct ndmsg))){
+            struct ndmsg m;memcpy(&m,payload,sizeof m);
+            family=m.ndm_family;ifindex=m.ndm_ifindex;state=m.ndm_state;
+        }else if((type==RTM_NEWLINK||type==RTM_DELLINK)&&bounded>=NLMSG_LENGTH(sizeof(struct ifinfomsg))){
+            struct ifinfomsg m;memcpy(&m,payload,sizeof m);
+            family=m.ifi_family;ifindex=m.ifi_index;state=m.ifi_flags;
+        }else if((type==RTM_NEWADDR||type==RTM_DELADDR)&&bounded>=NLMSG_LENGTH(sizeof(struct ifaddrmsg))){
+            struct ifaddrmsg m;memcpy(&m,payload,sizeof m);
+            family=m.ifa_family;ifindex=m.ifa_index<=INT_MAX?(int)m.ifa_index:0;state=m.ifa_flags;
+        }else if((type==RTM_NEWROUTE||type==RTM_DELROUTE)&&bounded>=NLMSG_LENGTH(sizeof(struct rtmsg))){
+            struct rtmsg m;memcpy(&m,payload,sizeof m);family=m.rtm_family;
+        }else if((type==RTM_NEWRULE||type==RTM_DELRULE)&&bounded>=NLMSG_LENGTH(sizeof(struct fib_rule_hdr))){
+            struct fib_rule_hdr m;memcpy(&m,payload,sizeof m);family=m.family;
+        }
+    }
+    (void)fprintf(stderr,"io_diag tun_packet_monitor_reject=%s nl_type=%u family=%u ifindex=%d state=%u\n",
+        reason,type,family,ifindex,state);errno=saved;
 }
 static nc_status drain_reject(nc_packet8_path *p,const char *stage,const char *reason,int error,
     const void *bytes,size_t available,const struct sockaddr_nl *from,unsigned receive_flags) {
+    if(p&&p->router_mode)p->stage=stage;
+    router_monitor_diagnostic(p,reason,bytes,available);
     arm_diagnostic(p,stage,reason,bytes,available,from,receive_flags);return fail(p,error);
 }
 /* A request/dump is bounded independently of kernel timestamps: at most one
@@ -325,6 +371,7 @@ static nc_status drain_reject(nc_packet8_path *p,const char *stage,const char *r
 typedef bool (*decode)(nc_packet8_path *,const struct nlmsghdr *,void *);
 static bool exchange(nc_packet8_path *p,unsigned request,unsigned response,unsigned family,
     const uint8_t *destination,bool dump,decode decoder,void *context,const char *arm_stage) {
+    if(p->router_mode)p->stage=arm_stage;
     union {struct nlmsghdr align;uint8_t bytes[128];} req={0};
     struct nlmsghdr *h=(void *)req.bytes;size_t payload;
     if(request==RTM_GETLINK)payload=sizeof(struct ifinfomsg);
@@ -351,7 +398,11 @@ static bool exchange(nc_packet8_path *p,unsigned request,unsigned response,unsig
         if(n<0){if(errno==EINTR)continue;
             if((errno!=EAGAIN&&errno!=EWOULDBLOCK)||waited)return arm_reject(p,arm_stage,"recv_errno",NULL,0,NULL,0);
             struct pollfd fd={p->query_fd,POLLIN,0};waited=true;
-            if(p->ops.poll(p->user,&fd,1,1000)!=1||fd.revents!=POLLIN)return arm_reject(p,arm_stage,"poll",NULL,0,NULL,0);
+            int polled=p->ops.poll(p->user,&fd,1,1000);
+            if(polled!=1||fd.revents!=POLLIN){
+                if(p->router_mode&&polled>=0)errno=polled==0?ETIMEDOUT:EPROTO;
+                return arm_reject(p,arm_stage,"poll",NULL,0,NULL,0);
+            }
             continue;}
         if(!n||(size_t)n>sizeof p->receive.bytes||(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC))||
             msg.msg_namelen!=sizeof from||from.nl_family!=AF_NETLINK||from.nl_pid||from.nl_groups)
@@ -531,6 +582,52 @@ static bool decode_address(nc_packet8_path *p,const struct nlmsghdr *h,void *con
     nc_packet8_ipv4_prefix *prefix=&p->link.prefixes[p->link.prefix_count++];
     memcpy(prefix->address,local,4);prefix->prefix=m->ifa_prefixlen;return true;
 }
+/* RouterOS containers may have arbitrary additional links and RPDB entries.
+ * Only the selected gateway interface supplies immutable frame metadata. */
+static bool decode_router_link(nc_packet8_path *p,const struct nlmsghdr *h,void *context) {
+    link_dump *d=context;
+    if(h->nlmsg_len<NLMSG_LENGTH(sizeof(struct ifinfomsg)))return false;
+    const struct ifinfomsg *m=NLMSG_DATA(h);
+    if(m->ifi_index<=0)return false;
+    if((unsigned)m->ifi_index!=p->link.ifindex)return true;
+    if(d->count++||m->ifi_family!=AF_UNSPEC||m->ifi_type!=ARPHRD_ETHER||!(m->ifi_flags&IFF_UP))return false;
+    attributes it=attrs(h,sizeof *m);unsigned type,names=0,mtus=0,macs=0,masters=0;
+    const void *data;size_t size;uint32_t mtu=0;uint8_t mac[6]={0};
+    while(it.left){
+        if(!next_attr(&it,&type,&data,&size))return false;
+        unsigned base=type&(unsigned)NLA_TYPE_MASK;
+        if(base==IFLA_IFNAME||base==IFLA_MTU||base==IFLA_ADDRESS||base==IFLA_MASTER){
+            if(type!=base)return false;
+            if(type==IFLA_IFNAME){
+                if(++names!=1||size<2||size>IFNAMSIZ||((const char *)data)[size-1]||strnlen(data,size)!=size-1)return false;
+                memcpy(p->eth_name,data,size);
+            } else if(type==IFLA_MTU){if(++mtus!=1||!scalar(data,size,&mtu))return false;}
+            else if(type==IFLA_ADDRESS){if(++macs!=1||size!=6)return false;memcpy(mac,data,6);}
+            else {uint32_t master;if(++masters!=1||!scalar(data,size,&master)||master)return false;}
+        }
+        /* Other attributes describe unrelated link features; RAW Ethernet
+         * needs only a live Ethernet device, MTU and its own unicast MAC. */
+    }
+    if(names!=1||mtus!=1||macs!=1||mtu<68||mtu>UINT16_MAX||!mac_valid(mac))return false;
+    memcpy(p->link.source_mac,mac,6);p->link.mtu=(uint16_t)mtu;return true;
+}
+static bool decode_router_address(nc_packet8_path *p,const struct nlmsghdr *h,void *context) {
+    (void)context;
+    if(h->nlmsg_len<NLMSG_LENGTH(sizeof(struct ifaddrmsg)))return false;
+    const struct ifaddrmsg *m=NLMSG_DATA(h);
+    if(m->ifa_family!=AF_INET||!m->ifa_index||m->ifa_prefixlen>32)return false;
+    attributes it=attrs(h,sizeof *m);unsigned type,locals=0,addresses=0;const void *data;size_t size;
+    uint8_t local[4]={0},address[4]={0};uint32_t flags=m->ifa_flags;
+    while(it.left){
+        if(!next_attr(&it,&type,&data,&size))return false;
+        if(type==IFA_LOCAL){if(++locals!=1||size!=4)return false;memcpy(local,data,4);}
+        else if(type==IFA_ADDRESS){if(++addresses!=1||size!=4)return false;memcpy(address,data,4);}
+        else if(type==IFA_FLAGS){if(!scalar(data,size,&flags))return false;}
+    }
+    if((flags&(IFA_F_TENTATIVE|IFA_F_DADFAILED))||(!locals&&!addresses)||p->link.prefix_count>=NC_PACKET8_PREFIX_MAX)return false;
+    nc_packet8_ipv4_prefix *prefix=&p->link.prefixes[p->link.prefix_count++];
+    memcpy(prefix->address,locals?local:address,4);prefix->prefix=m->ifa_prefixlen;return true;
+}
 typedef struct {unsigned count;uint32_t priority;} rule_dump;
 static bool decode_rule(nc_packet8_path *p,const struct nlmsghdr *h,void *context) {
     (void)p;rule_dump *d=context;if(h->nlmsg_len<NLMSG_LENGTH(sizeof(struct fib_rule_hdr)))return false;
@@ -568,10 +665,11 @@ static bool decode_route(nc_packet8_path *p,const struct nlmsghdr *h,void *conte
         else if(type==RTA_TABLE){uint32_t t;if(++tables!=1||!scalar(data,size,&t)||(table&&table!=t))return false;table=t;}
         else if(type==RTA_PREFSRC){if(size!=4)return false;}
         else if(type==RTA_CACHEINFO){if(size!=sizeof(struct rta_cacheinfo))return false;}
-        else if(type==RTA_UID){uint32_t uid;if(!scalar(data,size,&uid)||uid)return false;}
+        else if(type==RTA_UID){uint32_t uid;if(!scalar(data,size,&uid)||(!p->router_mode&&uid))return false;}
         else return false;
     }
-    return dsts==1&&gws==1&&oifs==1&&oif==p->link.ifindex&&table==RT_TABLE_MAIN;
+    return dsts==1&&gws==1&&oifs==1&&oif==p->link.ifindex&&
+        (p->router_mode?table!=RT_TABLE_UNSPEC:table==RT_TABLE_MAIN);
 }
 typedef struct {bool found;uint8_t mac[6];} neighbour_dump;
 static bool complete_state(unsigned state) {
@@ -615,8 +713,84 @@ static bool neighbour(nc_packet8_path *p,const struct nlmsghdr *h,bool snapshot,
     if(snapshot){if(result->found)return false;result->found=true;memcpy(result->mac,mac,6);return true;}
     return !memcmp(mac,p->link.gateway_mac,6);
 }
+/* Unrelated devices can have non-Ethernet neighbour entries. Parse bounded
+ * TLVs, then apply the Ethernet/state contract only to our pinned next hop. */
+static bool router_neighbour(nc_packet8_path *p,const struct nlmsghdr *h,bool snapshot,
+    bool racing,neighbour_dump *result) {
+    if(h->nlmsg_len<NLMSG_LENGTH(sizeof(struct ndmsg)))return false;
+    const struct ndmsg *m=NLMSG_DATA(h);
+    if(m->ndm_ifindex<=0)return false;
+    if(m->ndm_family!=AF_INET||(unsigned)m->ndm_ifindex!=p->link.ifindex)return true;
+    attributes it=attrs(h,sizeof *m);unsigned type,dsts=0,macs=0;const void *data;size_t size,mac_size=0;
+    uint8_t ip[4]={0},mac[6]={0};
+    while(it.left){
+        if(!next_attr(&it,&type,&data,&size))return false;
+        if(type==NDA_DST){if(++dsts!=1||size!=4)return false;memcpy(ip,data,4);}
+        else if(type==NDA_LLADDR){if(++macs!=1)return false;mac_size=size;if(size==6)memcpy(mac,data,6);}
+    }
+    if(dsts!=1)return false;
+    if(memcmp(ip,p->gateway,4))return true;
+    if(!snapshot&&!p->ready&&!racing)return true;
+    if(h->nlmsg_type!=RTM_NEWNEIGH||m->ndm_type!=RTN_UNICAST||
+        (m->ndm_flags&~(unsigned)NTF_ROUTER)||!complete_state(m->ndm_state)||macs!=1||mac_size!=6||!mac_valid(mac))return false;
+    if(snapshot){if(result->found)return false;result->found=true;memcpy(result->mac,mac,6);return true;}
+    /* A same-MAC update racing the dump is safe. Pin the snapshot MAC before
+     * the post-drain, and refuse changes/removals even during cold arm. */
+    return !memcmp(mac,p->link.gateway_mac,6);
+}
 static bool decode_neighbour(nc_packet8_path *p,const struct nlmsghdr *h,void *context) {
-    return neighbour(p,h,true,false,context);
+    return p->router_mode?router_neighbour(p,h,true,false,context):neighbour(p,h,true,false,context);
+}
+/* The frame path uses no IPv6 state. Still consume the fixed header and every
+ * attribute boundary before treating an IPv6 notification as unrelated. */
+static const char *router_family_event(const struct nlmsghdr *h,size_t payload) {
+    if(h->nlmsg_len<NLMSG_LENGTH(payload))return "event_decode";
+    unsigned family=*(const uint8_t *)NLMSG_DATA(h);
+    if(family==AF_INET)return "ipv4_change";
+    if(family!=AF_INET6)return "family";
+    attributes it=attrs(h,payload);unsigned type;const void *data;size_t size;
+    while(it.left)if(!next_attr(&it,&type,&data,&size))return "ipv6_decode";
+    return NULL;
+}
+static const char *router_link_event(nc_packet8_path *p,const struct nlmsghdr *h) {
+    if(h->nlmsg_len<NLMSG_LENGTH(sizeof(struct ifinfomsg)))return "link_decode";
+    const struct ifinfomsg *m=NLMSG_DATA(h);
+    if(m->ifi_index<=0)return "link_decode";
+    bool gateway=(unsigned)m->ifi_index==p->link.ifindex;
+    attributes it=attrs(h,sizeof *m);unsigned type,mtus=0,macs=0;
+    const void *data;size_t size;uint32_t mtu=0;uint8_t mac[6]={0};bool master=false;
+    while(it.left){
+        if(!next_attr(&it,&type,&data,&size))return "link_decode";
+        if(!gateway)continue;
+        unsigned base=type&(unsigned)NLA_TYPE_MASK;
+        if(base==IFLA_MASTER)master=true; /* Presence, including master=0. */
+        else if(base==IFLA_MTU){
+            if(type!=base||++mtus!=1||!scalar(data,size,&mtu))return "link_decode";
+        }else if(base==IFLA_ADDRESS){
+            if(type!=base||++macs!=1||size!=6)return "link_decode";
+            memcpy(mac,data,6);
+        }
+    }
+    if(!gateway)return NULL;
+    if(h->nlmsg_type!=RTM_NEWLINK||m->ifi_family!=AF_UNSPEC||m->ifi_type!=ARPHRD_ETHER||
+        !(m->ifi_flags&IFF_UP)||master||mtus!=1||macs!=1||mtu!=p->link.mtu||
+        memcmp(mac,p->link.source_mac,6))return "link_changed";
+    return NULL;
+}
+static const char *router_monitor_event(nc_packet8_path *p,const struct nlmsghdr *h,bool racing) {
+    switch(h->nlmsg_type){
+    case RTM_NEWNEIGH:case RTM_DELNEIGH:
+        return router_neighbour(p,h,false,racing,NULL)?NULL:"decoder";
+    case RTM_NEWADDR:case RTM_DELADDR:
+        return router_family_event(h,sizeof(struct ifaddrmsg));
+    case RTM_NEWROUTE:case RTM_DELROUTE:
+        return router_family_event(h,sizeof(struct rtmsg));
+    case RTM_NEWRULE:case RTM_DELRULE:
+        return router_family_event(h,sizeof(struct fib_rule_hdr));
+    case RTM_NEWLINK:case RTM_DELLINK:
+        return router_link_event(p,h);
+    default:return "message_type";
+    }
 }
 static nc_status drain(nc_packet8_path *p,bool racing,const char *arm_stage) {
     if(!p||p->failed)return drain_reject(p,arm_stage,"invalid_state",EPROTO,NULL,0,NULL,0);
@@ -635,13 +809,21 @@ static nc_status drain(nc_packet8_path *p,bool racing,const char *arm_stage) {
         size_t left=(size_t)n;const uint8_t *cursor=p->receive.bytes;
         while(left){if(left<NLMSG_HDRLEN)return drain_reject(p,arm_stage,"header_short",EPROTO,cursor,left,&from,(unsigned)msg.msg_flags);
             const struct nlmsghdr *h=(const void*)cursor;
+            /* Kernel route notifications carry the request's NLM_F_CREATE and
+             * similar flags (IPv6 addrconf routes too); in router mode the type
+             * decoder decides, so only the lab path keeps flags at zero. */
             if(h->nlmsg_len<NLMSG_HDRLEN||h->nlmsg_len>left||NLMSG_ALIGN(h->nlmsg_len)>left||
-                ++messages>32||h->nlmsg_seq||h->nlmsg_pid||h->nlmsg_flags)
+                ++messages>32||h->nlmsg_seq||h->nlmsg_pid||(!p->router_mode&&h->nlmsg_flags))
                 return drain_reject(p,arm_stage,"header",EPROTO,h,left,&from,(unsigned)msg.msg_flags);
-            if(h->nlmsg_type!=RTM_NEWNEIGH&&h->nlmsg_type!=RTM_DELNEIGH)
-                return drain_reject(p,arm_stage,"message_type",EPROTO,h,left,&from,(unsigned)msg.msg_flags);
-            if(!neighbour(p,h,false,racing,NULL))
-                return drain_reject(p,arm_stage,"decoder",EPROTO,h,left,&from,(unsigned)msg.msg_flags);
+            if(p->router_mode){
+                const char *reason=router_monitor_event(p,h,racing);
+                if(reason)return drain_reject(p,arm_stage,reason,EPROTO,h,left,&from,(unsigned)msg.msg_flags);
+            }else {
+                if(h->nlmsg_type!=RTM_NEWNEIGH&&h->nlmsg_type!=RTM_DELNEIGH)
+                    return drain_reject(p,arm_stage,"message_type",EPROTO,h,left,&from,(unsigned)msg.msg_flags);
+                if(!neighbour(p,h,false,racing,NULL))
+                    return drain_reject(p,arm_stage,"decoder",EPROTO,h,left,&from,(unsigned)msg.msg_flags);
+            }
             size_t step=NLMSG_ALIGN(h->nlmsg_len);cursor+=step;left-=step;
         }
     }
@@ -649,7 +831,8 @@ static nc_status drain(nc_packet8_path *p,bool racing,const char *arm_stage) {
 }
 static nc_status open_path(const nc_settings *s,const nc_netplan *plan,unsigned tun,
     unsigned eth,const char *name,const path_ops *ops,void *user,nc_packet8_path **out) {
-    if(!out)return NC_INVALID;*out=NULL;
+    if(!out)return NC_INVALID;
+    *out=NULL;
     if(!s||!plan||!name||!ops_valid(ops)||!tun||!eth||tun==eth||tun>INT_MAX||eth>INT_MAX||
         !name[0]||strnlen(name,IFNAMSIZ)==IFNAMSIZ||!s->mtu||!s->address_count||s->address_count>8||
         plan->router_gateway4.family!=4||!ip_unicast(plan->router_gateway4.addr))return NC_INVALID;
@@ -712,24 +895,124 @@ failed:;
     arm_diagnostic(p,stage,reason,NULL,0,NULL,0);
     nc_packet8_path_close(p);errno=saved;return NC_SYS;
 }
+static nc_status open_router(const nc_cidr *addresses,size_t address_count,const nc_netplan *plan,unsigned eth,
+    const path_ops *ops,void *user,nc_packet8_path **out,const char **stage) {
+    const char *ignored=NULL;if(!stage)stage=&ignored;*stage="arguments";
+    if(!out){errno=EINVAL;return NC_INVALID;}*out=NULL;
+    if(!addresses||!plan||!ops||!ops->socket||!ops->bind||!ops->getsockname||!ops->sendto||
+        !ops->recvmsg||!ops->poll||!ops->close||!eth||eth>INT_MAX||!address_count||
+        address_count>NC_PACKET8_DESTINATION_MAX||plan->router_gateway4.family!=4||
+        !ip_unicast(plan->router_gateway4.addr)){errno=EINVAL;return NC_INVALID;}
+    *stage="allocate";nc_packet8_path *p=calloc(1,sizeof *p);if(!p)return NC_NOMEM;
+    p->query_fd=p->link.packet_fd=p->link.monitor_fd=-1;p->ops=*ops;p->user=user;
+    p->router_mode=true;p->link.ifindex=eth;memcpy(p->gateway,plan->router_gateway4.addr,4);
+    p->stage="destinations";
+    for(size_t i=0;i<address_count;++i){const nc_cidr *a=&addresses[i];
+        if(a->family==6)continue;
+        if(a->family!=4||!ip_unicast(a->addr)){errno=EINVAL;goto failed;}
+        for(unsigned j=0;j<p->link.destination_count;++j)
+            if(!memcmp(a->addr,p->link.destinations[j],4)){errno=EINVAL;goto failed;}
+        memcpy(p->link.destinations[p->link.destination_count++],a->addr,4);
+    }
+    if(!p->link.destination_count){errno=EAFNOSUPPORT;goto failed;}
+    p->stage="monitor_socket";
+    p->link.monitor_fd=p->ops.socket(user,AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,NETLINK_ROUTE);
+    if(p->link.monitor_fd<0)goto failed;
+    p->stage="monitor_bind";
+    struct sockaddr_nl monitor={.nl_family=AF_NETLINK,.nl_groups=MONITOR_GROUPS};
+    if(p->ops.bind(user,p->link.monitor_fd,(const struct sockaddr *)&monitor,sizeof monitor)<0)goto failed;
+    p->stage="query_socket";
+    p->query_fd=p->ops.socket(user,AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,NETLINK_ROUTE);
+    if(p->query_fd<0)goto failed;
+    p->stage="query_bind";struct sockaddr_nl query={.nl_family=AF_NETLINK};
+    if(p->ops.bind(user,p->query_fd,(const struct sockaddr *)&query,sizeof query)<0)goto failed;
+    p->stage="query_name";socklen_t length=sizeof query;
+    if(p->ops.getsockname(user,p->query_fd,(struct sockaddr *)&query,&length)<0)goto failed;
+    if(length!=sizeof query||query.nl_family!=AF_NETLINK||!query.nl_pid||query.nl_groups){errno=EPROTO;goto failed;}
+    p->port=query.nl_pid;link_dump links={0};
+    errno=0;
+    if(!exchange(p,RTM_GETLINK,RTM_NEWLINK,AF_UNSPEC,NULL,true,decode_router_link,&links,"link"))goto failed;
+    p->stage="link_missing";if(links.count!=1){errno=ENODEV;goto failed;}
+    errno=0;
+    if(!exchange(p,RTM_GETADDR,RTM_NEWADDR,AF_INET,NULL,true,decode_router_address,NULL,"addresses"))goto failed;
+    for(unsigned i=0;i<p->link.destination_count;++i){
+        errno=0;
+        if(!exchange(p,RTM_GETROUTE,RTM_NEWROUTE,AF_INET,p->link.destinations[i],false,
+            decode_route,p->link.destinations[i],"route"))goto failed;
+    }
+    p->stage="monitor_drain";
+    if(drain(p,false,p->stage)!=NC_OK)goto failed;
+    p->stage=plan->tun_packet_nohook ? "nohook_packet_socket" : "packet_socket";
+    p->link.packet_fd=p->ops.socket(user,AF_PACKET,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,plan->tun_packet_nohook ? 0 : htons(ETH_P_IP));
+    if(p->link.packet_fd<0)goto failed;
+    p->stage=plan->tun_packet_nohook ? "nohook_packet_bind" : "packet_bind";
+    struct sockaddr_ll packet={.sll_family=AF_PACKET,.sll_protocol=plan->tun_packet_nohook ? 0 : htons(ETH_P_IP),.sll_ifindex=(int)eth};
+    if(p->ops.bind(user,p->link.packet_fd,(const struct sockaddr *)&packet,sizeof packet)<0)goto failed;
+#ifdef PACKET_QDISC_BYPASS
+    if(p->ops.setsockopt){int one=1;int saved=errno;
+        (void)p->ops.setsockopt(user,p->link.packet_fd,SOL_PACKET,PACKET_QDISC_BYPASS,&one,sizeof one);errno=saved;}
+#endif
+    p->stage="awaiting_handshake";*stage=p->stage;*out=p;return NC_OK;
+failed:;
+    int saved=errno?errno:EPROTO;*stage=p->stage;
+    nc_packet8_path_close(p);errno=saved;return NC_SYS;
+}
+#ifdef NC_TESTING
+static path_ops router_test_ops;
+static void *router_test_user;
+static bool router_test_enabled;
+void nc_packet8_path_test_router_ops(const nc_packet8_path_test_ops *ops,void *user){
+    router_test_ops=ops?*ops:(path_ops){0};router_test_user=user;router_test_enabled=ops!=NULL;
+}
+#endif
+nc_status nc_packet8_path_open_router(const nc_settings *s,const nc_netplan *plan,unsigned eth,
+    nc_packet8_path **out,const char **stage){
+#ifdef NC_TESTING
+    if(router_test_enabled)return open_router(s?s->addresses:NULL,s?s->address_count:0,plan,eth,&router_test_ops,router_test_user,out,stage);
+#endif
+    return open_router(s?s->addresses:NULL,s?s->address_count:0,plan,eth,&real_ops,NULL,out,stage);
+}
+nc_status nc_packet8_path_open_router_group(const nc_settings *const *settings,size_t count,
+    const nc_netplan *plan,unsigned eth,nc_packet8_path **out,const char **stage){
+    if(out)*out=NULL;
+    if(stage)*stage="arguments";
+    if(!out||!settings||count<2||count>NC_LINUX_MAX_TUNNELS){errno=EINVAL;return NC_INVALID;}
+    nc_cidr addresses[NC_PACKET8_DESTINATION_MAX];size_t address_count=0;
+    for(size_t i=0;i<count;++i){
+        if(!settings[i]||!settings[i]->address_count||
+            settings[i]->address_count>NC_PACKET8_DESTINATION_MAX - address_count){errno=EINVAL;return NC_INVALID;}
+        memcpy(addresses+address_count,settings[i]->addresses,settings[i]->address_count*sizeof addresses[0]);
+        address_count+=settings[i]->address_count;
+    }
+#ifdef NC_TESTING
+    if(router_test_enabled)return open_router(addresses,address_count,plan,eth,&router_test_ops,router_test_user,out,stage);
+#endif
+    return open_router(addresses,address_count,plan,eth,&real_ops,NULL,out,stage);
+}
+const char *nc_packet8_path_stage(const nc_packet8_path *p){return p&&p->stage?p->stage:"unavailable";}
 nc_status nc_packet8_path_open(const nc_settings *s,const nc_netplan *p,unsigned tun,
     unsigned eth,const char *name,nc_packet8_path **out){return open_path(s,p,tun,eth,name,&real_ops,NULL,out);}
 nc_status nc_packet8_path_arm(nc_packet8_path *p) {
     if(!p||p->failed)return fail(p,EPROTO);
     if(p->ready)return drain(p,false,"recheck");
-    if(drain(p,false,"predrain")!=NC_OK)return NC_SYS;
-    neighbour_dump n={0};
-    if(!exchange(p,RTM_GETNEIGH,RTM_NEWNEIGH,AF_INET,NULL,true,decode_neighbour,&n,"query"))return fail(p,EPROTO);
-    if(!n.found){arm_diagnostic(p,"missing_gateway","not_found",NULL,0,NULL,0);return fail(p,EPROTO);}
-    if(drain(p,true,"postdrain")!=NC_OK)return NC_SYS;
-    memcpy(p->link.gateway_mac,n.mac,6);p->ready=true;return NC_OK;
+    p->stage="arm_monitor_predrain";
+    if(drain(p,false,p->router_mode?p->stage:"predrain")!=NC_OK)return NC_SYS;
+    neighbour_dump n={0};p->stage="neighbour";
+    if(!exchange(p,RTM_GETNEIGH,RTM_NEWNEIGH,AF_INET,NULL,true,decode_neighbour,&n,
+        p->router_mode?p->stage:"query"))return fail(p,p->router_mode&&errno?errno:EPROTO);
+    if(!n.found){p->stage="neighbour_missing";arm_diagnostic(p,"missing_gateway","not_found",NULL,0,NULL,0);return fail(p,EPROTO);}
+    if(p->router_mode)memcpy(p->link.gateway_mac,n.mac,6);
+    p->stage="arm_monitor_postdrain";
+    if(drain(p,true,p->router_mode?p->stage:"postdrain")!=NC_OK)return NC_SYS;
+    memcpy(p->link.gateway_mac,n.mac,6);p->ready=true;p->stage="ready";return NC_OK;
 }
 nc_status nc_packet8_path_check(nc_packet8_path *p){return drain(p,false,"monitor");}
 bool nc_packet8_path_ready(const nc_packet8_path *p){return p&&p->ready&&!p->failed;}
 const nc_packet8_link *nc_packet8_path_link(const nc_packet8_path *p){return p?&p->link:NULL;}
 size_t nc_packet8_path_memory_bytes(const nc_packet8_path *p){return p?sizeof *p:0;}
 void nc_packet8_path_close(nc_packet8_path *p){
-    if(!p)return;int saved=errno;
+    if(!p)return;
+    int saved=errno;
     if(p->link.packet_fd>=0)p->ops.close(p->user,p->link.packet_fd);
     if(p->query_fd>=0)p->ops.close(p->user,p->query_fd);
     if(p->link.monitor_fd>=0)p->ops.close(p->user,p->link.monitor_fd);
@@ -747,5 +1030,9 @@ int nc_packet8_path_test_wait_ipv6(unsigned eth,const nc_packet8_ipv6_wait_ops *
 nc_status nc_packet8_path_test_open(const nc_settings *s,const nc_netplan *p,unsigned tun,
     unsigned eth,const char *name,const nc_packet8_path_test_ops *ops,void *user,nc_packet8_path **out){
     return open_path(s,p,tun,eth,name,ops,user,out);
+}
+nc_status nc_packet8_path_test_open_router(const nc_settings *s,const nc_netplan *p,unsigned eth,
+    const nc_packet8_path_test_ops *ops,void *user,nc_packet8_path **out,const char **stage){
+    return open_router(s?s->addresses:NULL,s?s->address_count:0,p,eth,ops,user,out,stage);
 }
 #endif

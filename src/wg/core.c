@@ -75,9 +75,27 @@ cleanup:
     nc_wg_free(w);
     return status;
 }
+nc_status nc_wg_set_rx_workers(nc_wg *w, unsigned rx_workers) {
+    if (!w || rx_workers > NC_RX_DECRYPT_MAX_WORKERS) return NC_INVALID;
+    if (w->rx_workers == rx_workers) return NC_OK;
+    if (nc_wg_keypairs(w)) return NC_INVALID;
+    w->rx_workers = rx_workers;
+    return NC_OK;
+}
+nc_status nc_wg_set_tx_workers(nc_wg *w, unsigned tx_workers) {
+    if (!w || tx_workers > NC_TX_ENCRYPT_MAX_WORKERS) return NC_INVALID;
+    if (w->tx_workers == tx_workers) return NC_OK;
+    if (nc_wg_keypairs(w)) return NC_INVALID;
+    w->tx_workers = tx_workers;
+    return NC_OK;
+}
 void nc_wg_free(nc_wg *w) {
     if (!w) return;
-    for (size_t i = 0; i < 3; ++i) nc_aead_free(w->slots[i].aead);
+    for (size_t i = 0; i < 3; ++i) {
+        nc_rx_key_release(w->slots[i].rx_handle);
+        nc_tx_key_release(w->slots[i].tx_handle);
+        nc_aead_free(w->slots[i].aead);
+    }
     nc_wipe(w, sizeof *w);
     free(w);
 }
@@ -184,6 +202,8 @@ cleanup:
 
 static void key_clear(nc_key *key) {
     if (!key) return;
+    nc_rx_key_release(key->rx_handle);
+    nc_tx_key_release(key->tx_handle);
     nc_aead_free(key->aead); nc_wipe(key,sizeof *key);
 }
 static nc_status session_stage(nc_wg *w, const nc_noise *h, bool initiator, nc_time now, nc_key **out) {
@@ -191,10 +211,19 @@ static nc_status session_stage(nc_wg *w, const nc_noise *h, bool initiator, nc_t
     nc_status status = NC_LIMIT;
     *out = NULL;
     nc_key *key = NULL;
+    if (w->key_serial_seq == UINT64_MAX) goto cleanup;
     for (size_t i = 0; i < 3; ++i) if (!w->slots[i].aead) { key = &w->slots[i]; break; }
     if (!key) goto cleanup;
     NC_TRY(nc_core_kdf(w->c,h->chain,(nc_span){NULL,0},initiator ? tx : rx,initiator ? rx : tx,NULL));
     NC_TRY(nc_aead_new_pair(w->c,tx,rx,&key->aead));
+    if (w->rx_workers) {
+        status = nc_rx_key_new(w->c,rx,w->rx_workers,&key->rx_handle);
+        if (status != NC_OK) { key_clear(key); goto cleanup; }
+    }
+    if (w->tx_workers) {
+        status = nc_tx_key_new(w->c,tx,w->tx_workers,&key->tx_handle);
+        if (status != NC_OK) { key_clear(key); goto cleanup; }
+    }
     key->local = h->local; key->remote = h->remote; key->birth = now.mono_ms;
     key->send_counter = 0; nc_replay_reset(&key->replay);
     key->initiator = initiator;
@@ -211,6 +240,7 @@ cleanup:
  * pair. Failures never evict the established pair or change its counter. */
 static void session_publish(nc_wg *w, nc_key *key, bool initiator) {
     rx_clear(w);
+    key->serial = ++w->key_serial_seq;
     nc_key *old_previous = w->previous;
     if (initiator) {
         if (w->next) { w->previous = w->next; key_clear(w->current); }
@@ -309,6 +339,26 @@ nc_status nc_wg_seal(nc_wg *w, uint32_t type, nc_span in, nc_time now, uint64_t 
         nc_store_le64(out->data+8,counter); out->len = cipher.len+16;
     }
     return status;
+}
+nc_status nc_wg_tx_prepare(nc_wg *w, uint32_t type, size_t plain_len,
+                           nc_time now, uint64_t reject, uint8_t header_out[16],
+                           nc_tx_key_handle **key_out, uint64_t *counter_out) {
+    if (key_out) *key_out = NULL;
+    if (counter_out) *counter_out = 0;
+    if (!w || !header_out || !key_out || !counter_out) return NC_INVALID;
+    if (!nc_wg_ready(w) || !w->current->tx_handle) return NC_AGAIN;
+    nc_key *key = w->current;
+    if (now.mono_ms < key->birth || now.mono_ms - key->birth >= reject ||
+        key->send_counter >= NC_WG_LIMIT) return NC_LIMIT;
+    if (plain_len > NC_WG_PLAIN_MAX) return NC_LIMIT;
+    uint64_t counter = key->send_counter++;
+    nc_store_le32(header_out, type);
+    nc_store_le32(header_out + 4, key->remote);
+    nc_store_le64(header_out + 8, counter);
+    nc_tx_key_retain(key->tx_handle);
+    *key_out = key->tx_handle;
+    *counter_out = counter;
+    return NC_OK;
 }
 static bool open_addressable(nc_span span) {
     return span.len <= UINTPTR_MAX-(uintptr_t)span.data;
@@ -493,6 +543,7 @@ nc_status nc_wg_commit_response(nc_wg *w,nc_wg_tx_ticket t) {
     if (!tx_valid(w,t)) return NC_INVALID;
     memcpy(w->last_mac1,w->tx.mac1,16); w->last_mac_index=w->tx.index; w->has_mac=true;
     nc_key *key=w->tx.key; w->tx.key=NULL;
+    key->serial = ++w->key_serial_seq;
     rx_clear(w); key_clear(w->next); w->next=key;
     nc_wipe(&w->hs,sizeof w->hs); tx_clear(w); return NC_OK;
 }

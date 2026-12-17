@@ -2,6 +2,7 @@
 #include "crypto_faults.h"
 #include "fixtures.h"
 #include <stdio.h>
+#include <openssl/err.h>
 
 static const nc_span empty = {NULL, 0};
 static nc_test_packet_vector rfc(void) {
@@ -63,6 +64,7 @@ static void test_bad_tag_then_valid(void) {
     wire[18] ^= 1;
     memset(output, 0xa5, sizeof output);
     NC_ASSERT(nc_aead_open(a, nonce, (nc_span){NULL,0}, (nc_span){wire,19}, &plain) == NC_AUTH);
+    NC_ASSERT(ERR_peek_error() == 0);
     NC_ASSERT(plain.len == 0 && output[0] == 0 && output[1] == 0 && output[2] == 0);
     wire[18] ^= 1;
     NC_ASSERT(nc_aead_open(a, nonce, (nc_span){NULL,0}, (nc_span){wire,19}, &plain) == NC_OK);
@@ -72,6 +74,30 @@ static void test_bad_tag_then_valid(void) {
     destroy(c, a);
     a = create(&c);
     packet_bad_auth((nc_test_packet_ops){a, seal, open_packet}, rfc());
+    destroy(c, a);
+}
+static void test_bad_tag_boundary_lengths(void) {
+    nc_crypto *c;
+    nc_aead *a = create(&c);
+    const size_t sizes[] = {0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129};
+    uint8_t input[129], wire[145], nonce[12] = {0};
+    for (size_t j = 0; j < sizeof input; ++j) input[j] = (uint8_t)(j * 7 + 3);
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        for (unsigned aad = 0; aad < 2; ++aad) {
+            nc_store_le64(nonce + 4, i * 2 + aad + 1);
+            nc_span plain = {sizes[i] ? input : NULL, sizes[i]};
+            nc_span associated = aad ? rfc().aad : empty;
+            nc_buf sealed = {wire, sizeof wire, 99};
+            NC_ASSERT(nc_aead_seal(a, nonce, associated, plain, &sealed) == NC_OK);
+            nc_test_packet_vector v = {rfc().key, {nonce, sizeof nonce}, associated,
+                plain, {wire, sealed.len}};
+            packet_kat((nc_test_packet_ops){a, seal, open_packet}, v);
+            /* Includes corrupt tag -> valid packet, disjoint/in-place output,
+             * tentative plaintext wipe and untouched tag/capacity guards. */
+            packet_bad_auth((nc_test_packet_ops){a, seal, open_packet}, v);
+            NC_ASSERT(ERR_peek_error() == 0);
+        }
+    }
     destroy(c, a);
 }
 static void test_limits_and_overlap(void) {
@@ -196,32 +222,106 @@ static void test_operation_faults(void) {
     nc_aead *a = create(&c), *b = create(&other);
     size_t baseline = nc_test_crypto_live();
     const nc_test_packet_op functions[] = {seal, open_packet};
-    for (size_t f = 0; f < 2; ++f) {
+    for (unsigned profile = 0; profile < 4; ++profile) {
+        nc_test_packet_vector v = rfc();
+        if (profile & 1) v.aad = empty;
+        if (profile & 2) v.plain = empty;
+        uint8_t wire[130];
+        nc_buf sealed = {wire, sizeof wire, 99};
+        NC_ASSERT(nc_aead_seal(a, v.nonce.data, v.aad, v.plain, &sealed) == NC_OK);
+        v.wire = (nc_span){wire, sealed.len};
+        for (size_t f = 0; f < 2; ++f) {
         unsigned failed = 0;
-        nc_span in = f ? rfc().wire : rfc().plain;
-        size_t needed = f ? rfc().plain.len : rfc().wire.len;
+        unsigned boundaries = (f ? 2u : 3u) + (v.aad.len != 0) + (v.plain.len != 0);
+        nc_span in = f ? v.wire : v.plain;
+        size_t needed = f ? v.plain.len : v.wire.len;
         for (unsigned i = 1; i < 32; ++i) {
             uint8_t buf[256]; memset(buf, 0xa5, sizeof buf);
             nc_buf out = {buf + 1, needed + 1, 99};
             nc_test_crypto_fault(c, NC_CRYPTO, i);
             packet_kat((nc_test_packet_ops){b, seal, open_packet}, rfc());
-            nc_status status = functions[f](a, rfc().nonce.data, rfc().aad, in, &out);
+            /* The fault seam does not call OpenSSL. Seed a real queued error
+             * so failed packet cleanup must drain it before recovery. */
+            if (i <= boundaries) ERR_raise(ERR_LIB_EVP, i & 1 ? ERR_R_MALLOC_FAILURE : ERR_R_INTERNAL_ERROR);
+            nc_status status = functions[f](a, v.nonce.data, v.aad, in, &out);
             nc_test_crypto_fault(c, NC_OK, 0);
             NC_ASSERT(nc_test_crypto_live() == baseline);
             if (status == NC_OK) break;
             NC_ASSERT(status == NC_CRYPTO && !out.len);
+            NC_ASSERT(ERR_peek_error() == 0);
             bytes_are(buf + 1, needed, 0);
             NC_ASSERT(buf[0] == 0xa5 && buf[needed + 1] == 0xa5);
             ++failed;
-            packet_kat((nc_test_packet_ops){a, seal, open_packet}, rfc());
+            packet_kat((nc_test_packet_ops){a, seal, open_packet}, v);
         }
-        NC_ASSERT(failed == 5);
-        printf("aead-%s fault class %u: %u boundaries wiped/recovered\n", f ? "open" : "seal", (unsigned)NC_CRYPTO, failed);
+        NC_ASSERT(failed == boundaries);
+        printf("aead-%s profile %u fault class %u: %u boundaries wiped/recovered\n", f ? "open" : "seal", profile, (unsigned)NC_CRYPTO, failed);
         nc_test_crypto_fault(c, NC_NOMEM, 1);
-        packet_kat((nc_test_packet_ops){a, seal, open_packet}, rfc());
+        packet_kat((nc_test_packet_ops){a, seal, open_packet}, v);
         nc_test_crypto_fault(c, NC_OK, 0);
+        }
     }
     nc_aead_free(b); nc_crypto_free(other);
+    destroy(c, a);
+}
+
+static void test_packet_memory_audit_1000(void) {
+    nc_crypto *c;
+    nc_aead *a = create(&c);
+    uint8_t input[1200] = {0}, wire[1216], plain[1200], stream[16], nonce[12] = {0};
+    nc_buf tx = {wire, sizeof wire, 0}, rx = {plain, sizeof plain, 0};
+    nc_buf hp = {stream, sizeof stream, 0};
+    const size_t sizes[] = {256, 1200};
+    for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; ++s) {
+        nc_span payload = {input, sizes[s]};
+        /* Complete every direction once before measuring: this also warms
+         * the raw stream provider context, which is initialized lazily. */
+        NC_ASSERT(nc_aead_seal(a, nonce, rfc().aad, payload, &tx) == NC_OK);
+        NC_ASSERT(nc_aead_open(a, nonce, rfc().aad, (nc_span){wire, tx.len}, &rx) == NC_OK);
+        NC_ASSERT(nc_chacha_xor(c, rfc().key.data, nonce, 0, (nc_span){input,16}, &hp) == NC_OK);
+
+        nc_test_crypto_memory_audit_begin();
+        for (unsigned i = 0; i < 1000; ++i) {
+            nc_store_le64(nonce + 4, s * 1000 + i + 1);
+            NC_ASSERT(nc_aead_seal(a, nonce, rfc().aad, payload, &tx) == NC_OK);
+        }
+        nc_crypto_memory_audit counts = nc_test_crypto_memory_audit_end(
+            s ? "seal 1200B x1000" : "seal 256B x1000");
+        NC_ASSERT(!counts.allocations && !counts.reallocations && !counts.frees);
+
+        nc_test_crypto_memory_audit_begin();
+        for (unsigned i = 0; i < 1000; ++i) {
+            NC_ASSERT(nc_aead_open(a, nonce, rfc().aad, (nc_span){wire, tx.len}, &rx) == NC_OK);
+            NC_ASSERT(rx.len == payload.len && !memcmp(rx.data, payload.data, payload.len));
+        }
+        counts = nc_test_crypto_memory_audit_end(s ? "open 1200B x1000" : "open 256B x1000");
+        NC_ASSERT(!counts.allocations && !counts.reallocations && !counts.frees);
+
+        nc_crypto_counts before = nc_test_crypto_counts();
+        nc_test_crypto_memory_audit_begin();
+        for (unsigned i = 0; i < 1000; ++i) {
+            nc_store_le64(nonce + 4, s * 1000 + i + 1);
+            NC_ASSERT(nc_chacha_xor(c, rfc().key.data, nonce, 0, (nc_span){input,16}, &hp) == NC_OK);
+        }
+        counts = nc_test_crypto_memory_audit_end("chacha HP16B x1000");
+        NC_ASSERT(!counts.allocations && !counts.reallocations && !counts.frees);
+        NC_ASSERT(nc_test_crypto_counts().key_installs == before.key_installs);
+    }
+    destroy(c, a);
+}
+
+static void test_preflight_error_queue(void) {
+    nc_crypto *c;
+    nc_aead *a = create(&c);
+    uint8_t bytes[256];
+    nc_buf out = {bytes,0,99};
+    ERR_raise(ERR_LIB_EVP, ERR_R_MALLOC_FAILURE);
+    NC_ASSERT(nc_aead_seal(a, rfc().nonce.data, rfc().aad, rfc().plain, &out) == NC_LIMIT);
+    NC_ASSERT(!out.len && ERR_peek_error() == 0);
+    ERR_raise(ERR_LIB_EVP, ERR_R_INTERNAL_ERROR);
+    NC_ASSERT(nc_aead_open(NULL, rfc().nonce.data, rfc().aad, rfc().wire, &out) == NC_INVALID);
+    NC_ASSERT(!out.len && ERR_peek_error() == 0);
+    packet_kat((nc_test_packet_ops){a,seal,open_packet}, rfc());
     destroy(c, a);
 }
 
@@ -229,11 +329,14 @@ const nc_test_case nc_aead_tests[] = {
     {"aead", "rfc8439", test_rfc8439},
     {"aead", "empty_transport_counters", test_empty_transport_counters},
     {"aead", "bad_tag_then_valid", test_bad_tag_then_valid},
+    {"aead", "bad_tag_boundary_lengths", test_bad_tag_boundary_lengths},
     {"aead", "limits_and_overlap", test_limits_and_overlap},
     {"aead", "distinct_directions", test_distinct_directions},
     {"aead", "10000_reuse", test_10000_reuse},
     {"aead", "constructor_faults", test_constructor_faults},
     {"aead", "operation_faults", test_operation_faults},
     {"aead", "unknown_provider_algorithm", test_unknown_provider_algorithm},
+    {"aead", "packet_memory_audit_1000", test_packet_memory_audit_1000},
+    {"aead", "preflight_error_queue", test_preflight_error_queue},
 };
 const size_t nc_aead_test_count = sizeof nc_aead_tests / sizeof nc_aead_tests[0];

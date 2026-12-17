@@ -3,11 +3,13 @@
 #endif
 #include "rx_worker.h"
 #include "affinity.h"
+#include "nc/base.h"
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -30,14 +32,16 @@ struct nc_rx_worker {
     int ready,control,udp;
     uint64_t generation;
     atomic_bool stop;
-    /* main-only lifecycle; error/armed/exited are mutex-protected. */
+    /* main-only lifecycle/config; error/armed/exited are mutex-protected. */
     bool running,armed,exited;
     int error;
+    nc_thread_cpu cpu_usage;
     size_t stack_size,guard_size;
     /* Main configures only while joined; conditional startup handoff shares
      * the existing mutex. No condition object exists on the default path. */
     unsigned cpu;
-    bool cpu_configured,startup_cond_ready,startup_done;
+    bool cpu_configured,startup_cond_ready,startup_done,sched_idle;
+    int8_t nice; /* INT8_MIN means unset; uses existing control-layout padding. */
     int startup_error;
     pthread_cond_t startup_cond;
 };
@@ -72,7 +76,13 @@ static void ready_sync(nc_rx_worker *w) {
         } else w->armed=false;
     }
 }
-void nc_rx_worker_lock(nc_rx_worker *w) { (void)pthread_mutex_lock(&w->mutex); }
+void nc_rx_worker_lock(nc_rx_worker *w) {
+    int result=pthread_mutex_trylock(&w->mutex);
+    if (!result) return;
+    (void)pthread_mutex_lock(&w->mutex);
+    if (result==EBUSY && w->ops.lock_waits && *w->ops.lock_waits!=UINT64_MAX)
+        ++*w->ops.lock_waits;
+}
 void nc_rx_worker_unlock(nc_rx_worker *w) { (void)pthread_mutex_unlock(&w->mutex); }
 bool nc_rx_worker_capacity_locked(nc_rx_worker *w) { return w->ops.has_capacity(w->owner); }
 int nc_rx_worker_error_locked(const nc_rx_worker *w) { return w->error; }
@@ -88,22 +98,32 @@ void nc_rx_worker_changed_locked(nc_rx_worker *w,bool had_capacity) {
 }
 static void *reader(void *argument) {
     nc_rx_worker *w=argument;
-    if (w->cpu_configured) {
-        int result=nc_cpu_affinity_set(w->cpu);
+    if (w->cpu_configured || w->nice!=INT8_MIN || w->sched_idle) {
+        int result=w->cpu_configured ? nc_cpu_affinity_set(w->cpu) : 0;
+        if (!result && w->nice!=INT8_MIN && nc_thread_nice_set(w->nice)<0) {
+            int error=errno;result=-1;
+            fprintf(stderr,"error field=thread_nice_rx line=0 code=%d errno=%d\n",(int)NC_SYS,error);
+            errno=error;
+        }
+        if (!result && w->sched_idle && nc_thread_sched_set_idle()<0) {
+            int error=errno;result=-1;
+            fprintf(stderr,"error field=thread_sched_rx line=0 code=%d errno=%d\n",(int)NC_SYS,error);
+            errno=error;
+        }
         int error=result==0 ? 0 : (errno ? errno : EIO);
         nc_rx_worker_lock(w);
         w->startup_error=error; w->startup_done=true;
         if (error) { first_error(w,error); w->exited=true; }
         (void)pthread_cond_signal(&w->startup_cond);
         nc_rx_worker_unlock(w);
-        if (error) return NULL;
+        if (error) { nc_thread_cpu_capture(&w->cpu_usage);return NULL; }
     }
     for (;;) {
         nc_rx_worker_lock(w);
         bool stop=atomic_load_explicit(&w->stop,memory_order_acquire);
         bool capacity=w->ops.has_capacity(w->owner);
         ready_sync(w);
-        if (stop || w->error) { w->exited=true; nc_rx_worker_unlock(w); return NULL; }
+        if (stop || w->error) { w->exited=true; nc_rx_worker_unlock(w); nc_thread_cpu_capture(&w->cpu_usage);return NULL; }
         nc_rx_worker_unlock(w);
         /* With no free admission resources the UDP fd is absent. A readable
          * socket cannot spin this loop while a consumer holds a lease. */
@@ -112,18 +132,24 @@ static void *reader(void *argument) {
         int poll_error=errno;
         nc_rx_worker_lock(w);
         if (atomic_load_explicit(&w->stop,memory_order_acquire)) {
-            w->exited=true; nc_rx_worker_unlock(w); return NULL;
+            w->exited=true; nc_rx_worker_unlock(w); nc_thread_cpu_capture(&w->cpu_usage);return NULL;
         }
         if (n<0 && poll_error!=EINTR) first_error(w,poll_error);
         if (n>0 && (fds[0].revents&(POLLERR|POLLHUP|POLLNVAL))) first_error(w,EIO);
         if (n>0 && (fds[0].revents&POLLIN) && token_drain(w->control)<0) first_error(w,errno);
         if (n>0 && capacity && (fds[1].revents&POLLNVAL)) first_error(w,EBADF);
         if (n>0 && capacity && (fds[1].revents&POLLHUP)) first_error(w,EIO);
-        if (!w->error && n>0 && capacity && (fds[1].revents&(POLLIN|POLLERR)) && w->ops.has_capacity(w->owner)) {
-            /* Exactly one batch, then unlock before checking/repeating poll.
-             * UDP level readiness supplies the next batch without a second
-             * queue or a busy loop when the batch observes soft EAGAIN. */
-            int got=w->ops.one_batch(w->owner);
+        if (!w->error && n>0 && capacity && (fds[1].revents&(POLLIN|POLLERR)) &&
+                w->ops.has_capacity(w->owner) && w->ops.reserve(w->owner)) {
+            /* Reserve/publication serialize metadata only. The owner may
+             * acquire/release older records while the bounded receive runs.
+             * A stop during receive still rolls back the reserve before join
+             * permits socket/generation or arena lifetime changes. */
+            nc_rx_worker_unlock(w);
+            w->ops.receive(w->owner);
+            nc_rx_worker_lock(w);
+            bool cancel=atomic_load_explicit(&w->stop,memory_order_acquire);
+            int got=w->ops.publish(w->owner,cancel);
             if (got<0) first_error(w,errno);
         }
         ready_sync(w);
@@ -133,12 +159,14 @@ static void *reader(void *argument) {
 int nc_rx_worker_create(void *owner,nc_rx_worker_ops ops,nc_rx_worker **out) {
     if (!out) return failed(EINVAL);
     *out=NULL;
-    if (!owner || !ops.has_records || !ops.has_capacity || !ops.one_batch) return failed(EINVAL);
+    if (!owner || !ops.has_records || !ops.has_capacity || !ops.reserve ||
+            !ops.receive || !ops.publish) return failed(EINVAL);
     int error=worker_fault(NC_TEST_RX_ALLOC);
     if (error) return failed(error);
     nc_rx_worker *w=calloc(1,sizeof *w);
     if (!w) return -1;
     w->ready=w->control=w->udp=-1; w->owner=owner; w->ops=ops;
+    w->nice=INT8_MIN;
     atomic_init(&w->stop,false);
     error=worker_fault(NC_TEST_RX_MUTEX);
     if (!error) error=pthread_mutex_init(&w->mutex,NULL);
@@ -157,17 +185,34 @@ fail:
     if (w->ready>=0) close(w->ready);
     pthread_mutex_destroy(&w->mutex); free(w); return failed(error);
 }
-int nc_rx_worker_set_cpu(nc_rx_worker *w,unsigned cpu) {
-    if (!w || cpu>63) return failed(EINVAL);
-    if (w->running) return failed(EBUSY);
+static int startup_prepare(nc_rx_worker *w) {
     if (!w->startup_cond_ready) {
         int error=worker_fault(NC_TEST_RX_CPU_COND);
         if (!error) error=pthread_cond_init(&w->startup_cond,NULL);
         if (error) return failed(error);
         w->startup_cond_ready=true;
     }
+    return 0;
+}
+int nc_rx_worker_set_cpu(nc_rx_worker *w,unsigned cpu) {
+    if (!w || cpu>63) return failed(EINVAL);
+    if (w->running) return failed(EBUSY);
+    if (startup_prepare(w)<0) return -1;
     w->cpu=cpu; w->cpu_configured=true;
     return 0;
+}
+int nc_rx_worker_set_nice(nc_rx_worker *w,int value) {
+    if (!w || value < -20 || value>19) return failed(EINVAL);
+    if (w->running) return failed(EBUSY);
+    if (startup_prepare(w)<0) return -1;
+    w->nice=(int8_t)value;
+    return 0;
+}
+int nc_rx_worker_set_sched_idle(nc_rx_worker *w) {
+    if (!w) return failed(EINVAL);
+    if (w->running) return failed(EBUSY);
+    if (startup_prepare(w)<0) return -1;
+    w->sched_idle=true;return 0;
 }
 int nc_rx_worker_start(nc_rx_worker *w,int udp,uint64_t generation) {
     if (!w || udp<0) return failed(EINVAL);
@@ -179,7 +224,7 @@ int nc_rx_worker_start(nc_rx_worker *w,int udp,uint64_t generation) {
     if (w->ops.has_records(w->owner)) return failed(EBUSY);
     if (token_drain(w->ready)<0 || token_drain(w->control)<0) return -1;
     w->error=0; w->armed=false; w->exited=false; w->udp=udp; w->generation=generation;
-    if (w->cpu_configured) { w->startup_done=false; w->startup_error=0; }
+    if (w->cpu_configured || w->nice!=INT8_MIN || w->sched_idle) { w->startup_done=false; w->startup_error=0; }
     atomic_store_explicit(&w->stop,false,memory_order_release);
     pthread_attr_t attr; error=worker_fault(NC_TEST_RX_ATTR);
     if (!error) error=pthread_attr_init(&attr);
@@ -208,7 +253,7 @@ int nc_rx_worker_start(nc_rx_worker *w,int udp,uint64_t generation) {
         if (error) return failed(error);
         if (destroyed) { nc_rx_worker_lock(w); nc_rx_worker_fail_locked(w,destroyed); nc_rx_worker_unlock(w); return failed(destroyed); }
     }
-    if (w->cpu_configured) {
+    if (w->cpu_configured || w->nice!=INT8_MIN || w->sched_idle) {
         nc_rx_worker_lock(w);
         int waited=0;
         while (!w->startup_done && !waited) waited=pthread_cond_wait(&w->startup_cond,&w->mutex);
@@ -240,7 +285,17 @@ int nc_rx_worker_stop(nc_rx_worker *w) {
     }
     return 0;
 }
+#ifdef NC_TESTING
+bool nc_rx_worker_stopping(const nc_rx_worker *w) {
+    return w && atomic_load_explicit(&w->stop,memory_order_acquire);
+}
+#endif
 bool nc_rx_worker_joined(const nc_rx_worker *w) { return w && !w->running; }
+int nc_rx_worker_cpu(const nc_rx_worker *w,nc_thread_cpu *out) {
+    if (!w || !out) return failed(EINVAL);
+    if (w->running) return failed(EBUSY);
+    *out=w->cpu_usage;return 0;
+}
 int nc_rx_worker_destroy(nc_rx_worker *w) {
     if (!w) return 0;
     if (w->running) return failed(EBUSY);

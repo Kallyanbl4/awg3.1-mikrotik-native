@@ -16,7 +16,7 @@ int nc_tun_writer_kick(nc_tun_writer *w) TW_WEAK;
 int nc_tun_writer_ready_fd(const nc_tun_writer *w) TW_WEAK;
 /* Acknowledge drains notification, then reports the sticky worker errno. */
 int nc_tun_writer_acknowledge(nc_tun_writer *w) TW_WEAK;
-bool nc_tun_writer_idle(const nc_tun_writer *w) TW_WEAK;
+bool nc_tun_writer_idle(nc_tun_writer *w) TW_WEAK;
 int nc_tun_writer_error(const nc_tun_writer *w) TW_WEAK;
 int nc_tun_writer_stop(nc_tun_writer *w) TW_WEAK;
 bool nc_tun_writer_joined(const nc_tun_writer *w) TW_WEAK;

@@ -133,17 +133,15 @@ test('ключи: 32 байта, padding, алфавит, ненулевые Pri
   assert.ok(api.parseConfig(config.replace('AllowedIPs =', `PresharedKey = ${zeroKey}\nAllowedIPs =`)));
 });
 
-test('Endpoint: строгий числовой IPv4 и ненулевой порт', () => {
+test('Endpoint: строгий IPv4 или DNS-имя и ненулевой порт или диапазон', () => {
   for (const endpoint of ['203.0.113.10:0', '203.0.113.10:65536', '256.0.0.1:1',
-    '203.00.113.10:1', '203.0.113.10', '203.0.113.10:+1', '[2001:db8::1]:1', ':1']) {
+    '203.00.113.10:1', '203.0.113.10', '203.0.113.10:+1', '[2001:db8::1]:1', ':1',
+    '203.0.113.10:0-10', '203.0.113.10:100-50', 'bad_host.test:51820', '-bad.test:51820', 'a..b:51820']) {
     rejectsConfig(config.replace('203.0.113.10:51820', endpoint), 8, 'Endpoint');
   }
-  assert.throws(() => api.parseConfig(config.replace('203.0.113.10', 'vpn.example.test')), error => {
-    assert.equal(error.line, 8);
-    assert.match(error.message, /клиент не разрешает имена, укажите IP-адрес/);
-    assert.ok(!error.message.includes('vpn.example.test'));
-    return true;
-  });
+  assert.ok(api.parseConfig(config.replace('203.0.113.10:51820', 'vpn.example.test:51820')));
+  assert.ok(api.parseConfig(config.replace('203.0.113.10:51820', 'vpn.example.test:51820-51900')));
+  assert.ok(api.parseConfig(config.replace('203.0.113.10:51820', '203.0.113.10:51820-51900')));
 });
 
 test('CIDR: оба семейства, лимиты списков и строгий синтаксис', () => {

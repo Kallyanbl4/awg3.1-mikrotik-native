@@ -9,7 +9,7 @@ def main():
     cc=json.loads(a.cc_json)
     if not isinstance(cc,list) or not cc or not all(isinstance(x,str) and x for x in cc):p.error('compiler argv required')
     root=Path(__file__).resolve().parents[2]
-    flags=['-std=c11','-O1','-Wall','-Wextra','-Werror','-pthread']
+    flags=['-std=c11','-O1','-Wall','-Wextra','-Werror','-pthread','-I'+str(root/'include')]
     if a.ubsan:flags+=['-fsanitize=undefined','-fno-sanitize-recover=all']
     if a.profile:flags+=['-DNC_PIPELINE_PROFILE']
     worker=str(root/'src/linux/tun_writer.c')
